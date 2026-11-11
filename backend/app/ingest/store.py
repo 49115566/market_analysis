@@ -1,0 +1,397 @@
+"""Typed, idempotent persistence: observations, health, flags and refresh runs.
+
+Every raw ``sqlite3`` statement about market data lives here so ``app.db`` stays mechanism
+and callers get dataclasses with real types instead of ``sqlite3.Row``.
+"""
+
+from __future__ import annotations
+
+import datetime as dt
+import math
+import sqlite3
+from collections.abc import Iterable, Sequence
+from dataclasses import dataclass
+from decimal import Decimal
+
+from app.db import transaction
+
+# SQLite stores infinities happily and rejects NaN with a misleading NOT NULL error, so
+# finiteness is enforced here, in Python, where the error can say what actually happened.
+Real = Decimal | float | int
+
+
+@dataclass(frozen=True)
+class Observation:
+    """One daily bar for one series."""
+
+    date: dt.date
+    close: float
+    adj_close: float
+
+
+@dataclass(frozen=True)
+class SeriesHealth:
+    """What a completed refresh knows about a series, as stored in ``series_health``."""
+
+    series_id: str
+    source: str
+    rows: int
+    first_date: dt.date | None
+    last_date: dt.date | None
+    gap_count: int
+    worst_gap_days: int | None
+    basis: str | None
+    currency: str | None
+    last_run_id: int | None
+    last_refresh_at: dt.datetime | None
+    last_refresh_status: str | None
+
+
+@dataclass(frozen=True)
+class RefreshRun:
+    """A row of ``refresh_runs``; ``finished_at is None`` marks a run that never ended."""
+
+    id: int
+    started_at: dt.datetime
+    finished_at: dt.datetime | None
+    status: str
+    mode: str
+    series_total: int
+    series_ok: int
+    series_failed: int
+    note: str | None
+
+
+_UPSERT_OBSERVATION = """
+INSERT INTO observations (series_id, date, close, adj_close)
+VALUES (?, ?, ?, ?)
+ON CONFLICT (series_id, date) DO UPDATE SET
+    close = excluded.close,
+    adj_close = excluded.adj_close
+"""
+
+
+def upsert_series(
+    conn: sqlite3.Connection,
+    *,
+    series_id: str,
+    name: str,
+    asset_class: str,
+    measure: str,
+    currency: str,
+    basis_hint: str | None = None,
+    created_at: dt.datetime | None = None,
+) -> None:
+    """Insert or update a series' registry metadata.
+
+    Observations reference ``series.id``, so the parent row must exist before any bar is
+    written; the registry loader calls this once per entry.
+    """
+    if measure not in ("price", "yield"):
+        raise ValueError(f"measure must be 'price' or 'yield', got {measure!r}")
+    stamp = dt.datetime.now(dt.UTC) if created_at is None else created_at
+    with transaction(conn):
+        conn.execute(
+            """
+            INSERT INTO series (id, name, asset_class, measure, currency, basis_hint, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT (id) DO UPDATE SET
+                name = excluded.name,
+                asset_class = excluded.asset_class,
+                measure = excluded.measure,
+                currency = excluded.currency,
+                basis_hint = excluded.basis_hint
+            """,
+            (series_id, name, asset_class, measure, currency, basis_hint, _to_iso_dt(stamp)),
+        )
+
+
+def upsert_observations(
+    conn: sqlite3.Connection,
+    series_id: str,
+    rows: Iterable[tuple[dt.date, Real, Real]],
+) -> int:
+    """Write bars for one series idempotently and return how many were submitted.
+
+    ``(series_id, date)`` is the key: re-submitting a date updates the stored ``close`` and
+    ``adj_close`` in place (the newest value wins), so repeating an ingest leaves the table
+    unchanged. Values are normalised to ``REAL`` here — a ``Decimal`` cannot be bound
+    directly, and ``NaN``/``±inf`` are rejected rather than stored.
+    """
+    payload = [
+        (series_id, _to_iso(day), _to_real(close, field="close"), _to_real(adj, field="adj_close"))
+        for day, close, adj in rows
+    ]
+    if not payload:
+        return 0
+    with transaction(conn):
+        conn.executemany(_UPSERT_OBSERVATION, payload)
+    return len(payload)
+
+
+def read_observations(
+    conn: sqlite3.Connection,
+    series_id: str,
+    start: dt.date | None = None,
+    end: dt.date | None = None,
+) -> list[Observation]:
+    """Return a series' bars in date order, inclusive at both range ends."""
+    start_iso = None if start is None else _to_iso(start)
+    end_iso = None if end is None else _to_iso(end)
+    # One static statement with nullable bounds rather than assembled SQL: a missing bound
+    # makes its clause true, so the same plan serves bounded and unbounded reads.
+    cursor = conn.execute(
+        """
+        SELECT date, close, adj_close
+          FROM observations
+         WHERE series_id = ?
+           AND (? IS NULL OR date >= ?)
+           AND (? IS NULL OR date <= ?)
+         ORDER BY date
+        """,
+        (series_id, start_iso, start_iso, end_iso, end_iso),
+    )
+    return [
+        Observation(
+            date=_from_iso(str(row["date"])),
+            close=float(row["close"]),
+            adj_close=float(row["adj_close"]),
+        )
+        for row in cursor
+    ]
+
+
+def last_observation_date(conn: sqlite3.Connection, series_id: str) -> dt.date | None:
+    """Return the newest stored date for a series, or ``None`` when it holds no bars."""
+    row = conn.execute(
+        "SELECT max(date) AS last FROM observations WHERE series_id = ?", (series_id,)
+    ).fetchone()
+    if row is None or row["last"] is None:
+        return None
+    return _from_iso(str(row["last"]))
+
+
+def count_observations(conn: sqlite3.Connection, series_id: str) -> int:
+    """Return how many bars are stored for a series."""
+    row = conn.execute(
+        "SELECT count(*) AS n FROM observations WHERE series_id = ?", (series_id,)
+    ).fetchone()
+    return 0 if row is None else int(row["n"])
+
+
+def upsert_health(conn: sqlite3.Connection, health: SeriesHealth) -> None:
+    """Insert or replace one series' health record."""
+    with transaction(conn):
+        conn.execute(
+            """
+            INSERT INTO series_health (
+                series_id, source, rows, first_date, last_date, gap_count, worst_gap_days,
+                basis, currency, last_run_id, last_refresh_at, last_refresh_status
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT (series_id) DO UPDATE SET
+                source = excluded.source,
+                rows = excluded.rows,
+                first_date = excluded.first_date,
+                last_date = excluded.last_date,
+                gap_count = excluded.gap_count,
+                worst_gap_days = excluded.worst_gap_days,
+                basis = excluded.basis,
+                currency = excluded.currency,
+                last_run_id = excluded.last_run_id,
+                last_refresh_at = excluded.last_refresh_at,
+                last_refresh_status = excluded.last_refresh_status
+            """,
+            (
+                health.series_id,
+                health.source,
+                health.rows,
+                _to_iso_optional(health.first_date),
+                _to_iso_optional(health.last_date),
+                health.gap_count,
+                health.worst_gap_days,
+                health.basis,
+                health.currency,
+                health.last_run_id,
+                _to_iso_dt_optional(health.last_refresh_at),
+                health.last_refresh_status,
+            ),
+        )
+
+
+def read_health(conn: sqlite3.Connection, series_id: str) -> SeriesHealth | None:
+    """Return a series' health record, or ``None`` if it has never been refreshed."""
+    row = conn.execute("SELECT * FROM series_health WHERE series_id = ?", (series_id,)).fetchone()
+    if row is None:
+        return None
+    return SeriesHealth(
+        series_id=str(row["series_id"]),
+        source=str(row["source"]),
+        rows=int(row["rows"]),
+        first_date=_from_iso_optional(row["first_date"]),
+        last_date=_from_iso_optional(row["last_date"]),
+        gap_count=int(row["gap_count"]),
+        worst_gap_days=_to_int_optional(row["worst_gap_days"]),
+        basis=_to_str_optional(row["basis"]),
+        currency=_to_str_optional(row["currency"]),
+        last_run_id=_to_int_optional(row["last_run_id"]),
+        last_refresh_at=_from_iso_dt_optional(row["last_refresh_at"]),
+        last_refresh_status=_to_str_optional(row["last_refresh_status"]),
+    )
+
+
+def replace_flags(conn: sqlite3.Connection, series_id: str, flags: Iterable[str]) -> None:
+    """Set a series' flag set to exactly ``flags``, dropping any that stopped firing."""
+    unique = sorted(set(flags))
+    with transaction(conn):
+        conn.execute("DELETE FROM series_flag WHERE series_id = ?", (series_id,))
+        conn.executemany(
+            "INSERT INTO series_flag (series_id, flag) VALUES (?, ?)",
+            [(series_id, flag) for flag in unique],
+        )
+
+
+def read_flags(conn: sqlite3.Connection, series_id: str) -> list[str]:
+    """Return a series' flags in sorted order."""
+    return [
+        str(row["flag"])
+        for row in conn.execute(
+            "SELECT flag FROM series_flag WHERE series_id = ? ORDER BY flag", (series_id,)
+        )
+    ]
+
+
+def start_run(conn: sqlite3.Connection, *, mode: str, started_at: dt.datetime) -> int:
+    """Open a refresh run and return its id; it stays ``running`` until ``finish_run``."""
+    if mode not in ("full", "incremental", "offline"):
+        raise ValueError(f"mode must be 'full', 'incremental' or 'offline', got {mode!r}")
+    with transaction(conn):
+        cursor = conn.execute(
+            "INSERT INTO refresh_runs (started_at, status, mode) VALUES (?, 'running', ?)",
+            (_to_iso_dt(started_at), mode),
+        )
+        return int(cursor.lastrowid or 0)
+
+
+def finish_run(
+    conn: sqlite3.Connection,
+    run_id: int,
+    *,
+    status: str,
+    series_total: int = 0,
+    series_ok: int = 0,
+    series_failed: int = 0,
+    note: str | None = None,
+    finished_at: dt.datetime | None = None,
+) -> None:
+    """Close a refresh run with its outcome and per-series counts."""
+    if status not in ("ok", "partial", "failed"):
+        raise ValueError(f"status must be 'ok', 'partial' or 'failed', got {status!r}")
+    stamp = dt.datetime.now(dt.UTC) if finished_at is None else finished_at
+    with transaction(conn):
+        conn.execute(
+            """
+            UPDATE refresh_runs
+               SET finished_at = ?, status = ?, series_total = ?, series_ok = ?,
+                   series_failed = ?, note = ?
+             WHERE id = ?
+            """,
+            (
+                _to_iso_dt(stamp),
+                status,
+                series_total,
+                series_ok,
+                series_failed,
+                note,
+                run_id,
+            ),
+        )
+
+
+def read_run(conn: sqlite3.Connection, run_id: int) -> RefreshRun | None:
+    """Return one refresh run, or ``None`` when the id is unknown."""
+    row = conn.execute("SELECT * FROM refresh_runs WHERE id = ?", (run_id,)).fetchone()
+    if row is None:
+        return None
+    return RefreshRun(
+        id=int(row["id"]),
+        started_at=_from_iso_dt(str(row["started_at"])),
+        finished_at=_from_iso_dt_optional(row["finished_at"]),
+        status=str(row["status"]),
+        mode=str(row["mode"]),
+        series_total=int(row["series_total"]),
+        series_ok=int(row["series_ok"]),
+        series_failed=int(row["series_failed"]),
+        note=_to_str_optional(row["note"]),
+    )
+
+
+def open_runs(conn: sqlite3.Connection) -> Sequence[RefreshRun]:
+    """Return runs that were never closed — the visible trace of a crashed ingest."""
+    rows = conn.execute(
+        "SELECT id FROM refresh_runs WHERE finished_at IS NULL ORDER BY id"
+    ).fetchall()
+    return [run for run in (read_run(conn, int(row["id"])) for row in rows) if run is not None]
+
+
+def _to_real(value: Real, *, field: str) -> float:
+    """Convert to a finite float, rejecting NaN and infinities with a clear message."""
+    if isinstance(value, Decimal) and not value.is_finite():
+        raise ValueError(f"{field} must be a finite number, got {value!r}")
+    number = float(value)
+    if not math.isfinite(number):
+        raise ValueError(f"{field} must be a finite number, got {number!r}")
+    return number
+
+
+def _to_iso(day: dt.date) -> str:
+    """Render a date as ``YYYY-MM-DD``, which sorts chronologically as TEXT.
+
+    Dates are bound as strings rather than through sqlite3's default date adapter, which is
+    deprecated and slated for removal.
+    """
+    return day.isoformat()
+
+
+def _to_iso_optional(day: dt.date | None) -> str | None:
+    """Render an optional date, passing ``None`` through."""
+    return None if day is None else _to_iso(day)
+
+
+def _from_iso(raw: str) -> dt.date:
+    """Parse a stored ``YYYY-MM-DD`` string back into a date."""
+    return dt.date.fromisoformat(raw)
+
+
+def _from_iso_optional(raw: object) -> dt.date | None:
+    """Parse a stored date that may be NULL."""
+    return None if raw is None else _from_iso(str(raw))
+
+
+def _to_iso_dt(stamp: dt.datetime) -> str:
+    """Render a datetime as ISO 8601 so stored timestamps sort chronologically."""
+    return stamp.isoformat()
+
+
+def _to_iso_dt_optional(stamp: dt.datetime | None) -> str | None:
+    """Render an optional datetime, passing ``None`` through."""
+    return None if stamp is None else _to_iso_dt(stamp)
+
+
+def _from_iso_dt(raw: str) -> dt.datetime:
+    """Parse a stored ISO 8601 timestamp back into a datetime."""
+    return dt.datetime.fromisoformat(raw)
+
+
+def _from_iso_dt_optional(raw: object) -> dt.datetime | None:
+    """Parse a stored timestamp that may be NULL."""
+    return None if raw is None else _from_iso_dt(str(raw))
+
+
+def _to_int_optional(raw: object) -> int | None:
+    """Coerce a nullable integer column to ``int | None``."""
+    return None if raw is None else int(str(raw))
+
+
+def _to_str_optional(raw: object) -> str | None:
+    """Coerce a nullable text column to ``str | None``."""
+    return None if raw is None else str(raw)

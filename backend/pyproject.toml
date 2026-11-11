@@ -5,20 +5,27 @@ description = "Local market analysis dashboard backend"
 requires-python = ">=3.12"
 dependencies = [
     "fastapi==0.162.4",
+    "httpx==0.28.1",
+    "pyyaml==6.0.3",
     "uvicorn==0.54.0",
 ]
 
 [dependency-groups]
+# httpx stays in the dev group as well as in `dependencies`: the adapter tests drive it
+# through MockTransport, so a test run needs it even if the runtime extra is trimmed.
 dev = [
     "httpx==0.28.1",
     "mypy==2.4.1",
     "pytest==9.2.0",
     "ruff==0.17.4",
+    "types-pyyaml==6.0.12.20261103",
 ]
 
 [tool.pytest.ini_options]
 pythonpath = ["."]
 testpaths = ["tests"]
+# conftest.py blocks real sockets for every test; this marker is the documented opt-out.
+markers = ["allow_network: opt a test out of the autouse socket block in conftest.py"]
 
 [tool.mypy]
 python_version = "3.12"
