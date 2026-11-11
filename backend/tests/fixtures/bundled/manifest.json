@@ -1,0 +1,23 @@
+{
+  "generated_at": "2026-11-11T07:20:00+00:00",
+  "series": {
+    "sp500": {
+      "file": "demo/sp500.csv.gz",
+      "sha256": "9fb833cb709cd4b6500b031a66fd6d4b876fab21b4bfb4ed21e3f57dbb7e044a",
+      "rows": 15,
+      "first_date": "2026-10-20",
+      "last_date": "2026-11-10",
+      "source": "yahoo",
+      "fetched_at": "2026-11-11T07:20:00+00:00"
+    },
+    "cpi_us": {
+      "file": "reference/cpi_us_monthly.csv",
+      "sha256": "29625b65f93e8986f20bb21ce1e7e4c8f5a1b8fc3533bc534f2c4ca83a037fdb",
+      "rows": 13,
+      "first_date": "2025-09-01",
+      "last_date": "2026-10-01",
+      "source": "fred",
+      "fetched_at": "2026-11-11T07:14:00+00:00"
+    }
+  }
+}
