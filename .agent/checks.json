@@ -1,0 +1,8 @@
+{
+  "version": 1,
+  "tiers": [
+    { "name": "typecheck", "argv": ["make", "typecheck"] },
+    { "name": "lint", "argv": ["make", "lint"] },
+    { "name": "test", "argv": ["make", "test"] }
+  ]
+}
