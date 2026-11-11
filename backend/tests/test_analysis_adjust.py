@@ -1,8 +1,8 @@
-"""Tests for the view adjustments: the deflation anchor, the rebase policy and the trailing window.
+"""Tests for the view adjustments: the deflation anchor, the rebase, the window and USD conversion.
 
 Everything here is a hand-built ``pd.Series`` over dates chosen by hand, so every expected value is
 arithmetic rather than a recorded output; the seam section at the end drives the same functions
-through a real :class:`~app.analysis.series.PriceSeries` built by ``build_series``. Three
+through a real :class:`~app.analysis.series.PriceSeries` built by ``build_series``. Four
 properties are *pins* rather than features, and each is written down because it would be easy to
 "fix" later in a way that breaks the phase's promise:
 
@@ -15,8 +15,11 @@ properties are *pins* rather than features, and each is written down because it 
   fallback to the last bar.
 * **The moving average is trailing and counted in observations.** The leading ``NaN`` is the
   warm-up and is preserved, and a window longer than the series is all ``NaN``.
-
-M10 appends the ``to_usd`` tests to this file.
+* **The FX rate is USD per one foreign unit, carried forward and never inverted here.** ``to_usd``
+  multiplies by the rate it is given and does nothing else: the JPY inversion is M10's
+  ``load_fx``, because plan §7 keeps ``reference`` and ``adjust`` apart. A USD series is the
+  identity, and a price date before the first rate is dropped rather than filled — the same
+  truncation rule deflation has, and a bigger one for a USD DAX (R14).
 """
 
 from __future__ import annotations
@@ -34,6 +37,7 @@ from app.analysis.adjust import (
     moving_average,
     rebase,
     smooth,
+    to_usd,
 )
 from app.analysis.series import build_series
 from app.analysis.settings import SeriesMeta
@@ -367,6 +371,146 @@ def test_deflate_preserves_index_length_name_and_dtype() -> None:
     assert list(result.index) == list(values.index)
 
 
+# --- to_usd: USD per one foreign unit, carried forward --------------------------------
+
+
+def _fx(days: list[dt.date], rates: list[float]) -> pd.Series[float]:
+    """Return a daily rate series as ``load_fx`` hands it over: USD per foreign unit."""
+    index = pd.DatetimeIndex(days, name="date")
+    return pd.Series(rates, index=index, dtype="float64", name="eurusd")
+
+
+def test_to_usd_multiplies_by_the_usd_per_foreign_rate() -> None:
+    """A 1.10 USD-per-EUR rate turns ``[100, 110]`` into ``[110, 121]`` (§8.1's own assertion)."""
+    values = _series([100.0, 110.0], [D1, D2])
+    fx = _fx([D1, D2], [1.10, 1.10])
+
+    result = to_usd(values, fx, quote_currency="EUR")
+
+    assert list(result) == pytest.approx([110.0, 121.0], rel=1e-12)
+
+
+def test_to_usd_inverts_nothing_and_so_a_yen_rate_must_arrive_as_usd_per_yen() -> None:
+    """The 0.00625 rate ``load_fx("JPY")`` produces turns a 20 000 Nikkei into 125.0.
+
+    ``0.00625`` is ``1/160``, which is not binary-exact, so this is a tolerance comparison rather
+    than ``==``: an equality here would be an R13 trap. Dividing instead of multiplying — the shape
+    a "rate" mistake would take — gives 3 200 000 rather than 125.
+    """
+    values = _series([20000.0], [D1])
+    fx = _fx([D1], [0.00625])
+
+    result = to_usd(values, fx, quote_currency="JPY")
+
+    assert float(result.iloc[0]) == pytest.approx(125.0, rel=1e-9)
+
+
+def test_to_usd_on_a_usd_series_is_the_identity_and_ignores_the_rate() -> None:
+    """Converting dollars to dollars changes nothing: index, values and name come back intact."""
+    values = _weekdays_series([100.0, 110.0, 120.0])
+
+    result = to_usd(values, _fx([D1], [99.0]), quote_currency="USD")
+
+    assert_series_equal(result, values)
+    assert result.index.name == "date"
+    assert result.name == "sp500"
+    assert result.dtype == "float64"
+
+
+def test_to_usd_on_a_usd_series_needs_no_rate_at_all() -> None:
+    """The identity branch must not demand what it does not use: a USD series with no FX is fine.
+
+    The pipeline applies this to every series and passes whatever reference data it loaded, so
+    "USD and no rate" is the ordinary case rather than a contradiction to refuse.
+    """
+    values = _weekdays_series([100.0, 110.0])
+
+    assert_series_equal(to_usd(values, None, quote_currency="usd"), values)
+
+
+def test_to_usd_carries_the_rate_forward_and_never_backfills() -> None:
+    """A Tuesday price uses Monday's fixing, not the newer Wednesday one.
+
+    ``reindex(..., method="ffill")`` takes the last rate on or before the price date, so the answer
+    is 1.10. A ``bfill`` would take Wednesday's 1.30 and an interpolation would give something in
+    between; both are rates the price date did not have.
+    """
+    values = _series([100.0], [D2])  # Tuesday
+    fx = _fx([D1, D5], [1.10, 1.30])  # Monday, then Wednesday
+
+    result = to_usd(values, fx, quote_currency="EUR")
+
+    assert float(result.iloc[0]) == pytest.approx(110.0, rel=1e-12)
+
+
+def test_to_usd_uses_the_last_fixing_before_a_weekend_price() -> None:
+    """Saturday's price uses Friday's rate: markets close, the rate does not interpolate."""
+    values = _series([100.0], [SATURDAY])
+    fx = _fx([D1, D2], [1.10, 1.25])
+
+    result = to_usd(values, fx, quote_currency="EUR")
+
+    assert float(result.iloc[0]) == pytest.approx(125.0, rel=1e-12)
+
+
+def test_to_usd_drops_rows_before_the_first_rate() -> None:
+    """A pre-FX price has no rate to apply, so it is dropped rather than multiplied by ``NaN``.
+
+    This is the same truncation :func:`deflate` documents, and the reason a USD DAX is about
+    eleven years shorter than its EUR one: the committed euro rate starts 1999-01-04 while ``dax``
+    starts 1987-12-30. Nothing here warns — that is M12's — so the drop is pinned instead.
+    """
+    values = _series([100.0, 200.0, 300.0], [D1, D2, D3])
+    fx = _fx([D2, D3], [1.10, 1.10])
+
+    result = to_usd(values, fx, quote_currency="EUR")
+
+    assert len(result) == len(values) - 1
+    assert result.index[0] == pd.Timestamp(D2)
+    assert not result.isna().any()
+    assert list(result) == pytest.approx([220.0, 330.0], rel=1e-12)
+
+
+def test_to_usd_with_no_overlap_at_all_is_refused() -> None:
+    """A rate starting after every price date converts nothing, and an empty answer is useless."""
+    values = _series([100.0, 110.0], [D1, D2])
+    fx = _fx([_month(2021, 1)], [1.10])
+
+    with pytest.raises(ValueError, match="no FX coverage"):
+        to_usd(values, fx, quote_currency="EUR")
+
+
+def test_to_usd_without_a_rate_names_the_currency() -> None:
+    """A missing euro rate and a missing yen rate are different operator problems."""
+    values = _series([100.0], [D1])
+
+    with pytest.raises(ValueError, match="JPY"):
+        to_usd(values, None, quote_currency="JPY")
+    with pytest.raises(ValueError, match="JPY"):
+        to_usd(values, _fx([], []), quote_currency="JPY")
+
+
+def test_to_usd_refuses_an_empty_series() -> None:
+    """There is nothing to convert, and an empty series would quietly become an empty result."""
+    empty = _series([], [])
+
+    with pytest.raises(ValueError, match="empty series"):
+        to_usd(empty, _fx([D1], [1.10]), quote_currency="EUR")
+
+
+def test_to_usd_preserves_index_name_and_dtype() -> None:
+    """A converted series is the same series in another currency, so its identity survives."""
+    values = _weekdays_series([100.0, 110.0, 120.0])
+    fx = _fx([D1, D2, D3, D4, D5], [1.10] * 5)
+
+    result = to_usd(values, fx, quote_currency="EUR")
+
+    assert result.dtype == "float64"
+    assert result.name == "sp500"
+    assert result.index.name == "date"
+    assert list(result.index) == list(values.index)
+
+
 # --- the seam: the same functions over a real ``PriceSeries`` -------------------------
 
 
@@ -434,3 +578,13 @@ def test_deflate_over_a_price_series_keeps_its_index() -> None:
 
     assert list(result.index) == list(values.index)
     assert list(result) == pytest.approx([100.0, 110.0, 120.0], rel=1e-12)
+
+
+def test_to_usd_over_a_price_series_keeps_its_index() -> None:
+    """A built series converts row for row, so the seam the pipeline uses is the one tested here."""
+    values = _price_series([100.0, 110.0, 120.0])
+
+    result = to_usd(values, _fx([D1, D2, D3, D4, D5], [1.10] * 5), quote_currency="EUR")
+
+    assert list(result.index) == list(values.index)
+    assert list(result) == pytest.approx([110.0, 121.0, 132.0], rel=1e-12)

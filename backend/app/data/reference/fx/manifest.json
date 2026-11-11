@@ -1,0 +1,32 @@
+{
+  "generated_at": "2026-11-11T23:12:03.884965+00:00",
+  "series": {
+    "eurusd": {
+      "file": "eurusd.csv",
+      "sha256": "4f3f85ae01149d34801f172f3d6e71e27f9e0cc8f18207d15e4f8128c4728eb5",
+      "rows": 6984,
+      "first_date": "1999-01-04",
+      "last_date": "2026-11-06",
+      "source": "fred",
+      "fetched_at": "2026-11-11T23:12:03.901512+00:00"
+    },
+    "gbpusd": {
+      "file": "gbpusd.csv",
+      "sha256": "fd944a0df5689567b0cf3e8f8497832c5961127f9bd608ba8726f3d571c2aba8",
+      "rows": 14005,
+      "first_date": "1971-01-04",
+      "last_date": "2026-11-06",
+      "source": "fred",
+      "fetched_at": "2026-11-11T23:12:03.969573+00:00"
+    },
+    "jpyusd": {
+      "file": "jpyusd.csv",
+      "sha256": "f1731d9b725f8940e51a8b1ac7d892af31d2237ababdcfc944ad540f8f57db5c",
+      "rows": 13999,
+      "first_date": "1971-01-04",
+      "last_date": "2026-11-06",
+      "source": "fred",
+      "fetched_at": "2026-11-11T23:12:04.974966+00:00"
+    }
+  }
+}

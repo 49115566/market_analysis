@@ -14,8 +14,14 @@ once, by hand, so its output can be reviewed and committed. Everything it produc
   row count, the first and last date, the source that answered and when. ``bundled.py`` verifies
   every read against those hashes, so a tampered file is a loud failure rather than a silent
   half-read.
+* ``fx/<pair>.csv`` — the three daily bilateral rates phase 3 needs to convert a GBp/EUR/JPY
+  series to USD, from FRED's keyless ``DEX*`` series, each behind a provenance header that states
+  the **direction the rate is published in**. With ``fx/manifest.json`` beside them, so
+  ``BundledSource``'s checksum verification covers FX too (plan D11: FX is deliberately in
+  neither ``registry.yaml`` nor the bundle ``manifest.json``, whose key set
+  ``test_offline_mode.py`` pins).
 
-Four behaviours are deliberate:
+Five behaviours are deliberate:
 
 * **Polite, via the one HTTP path.** The script builds the same ``HttpClient`` the CLI does, so
   Yahoo keeps its 2 s per-host pacing and every request carries the browser ``User-Agent``.
@@ -35,9 +41,17 @@ Usage, from ``backend/``::
     uv run python -m scripts.build_reference_data            # build or resume
     uv run python -m scripts.build_reference_data --force    # refetch everything
     uv run python -m scripts.build_reference_data --only sp500
+    uv run python -m scripts.build_reference_data --fx         # refetch the three FX pairs
+    uv run python -m scripts.build_reference_data --fx --only jpyusd
 
 The commit is the point: run it with the network on, inspect ``manifest.json`` and the per-file
 row counts, then commit both the data and this script.
+
+``--fx`` is deliberately **not** resumable: a bilateral rate is a three-request refetch, and a
+resume store for it would be a second manifest to keep honest for no benefit. It also never
+touches the bundle ``manifest.json`` — the ``# retrieved:`` line already makes a rebuild
+non-byte-identical, so the only thing a rewrite could add is diff noise in a file whose key set
+is pinned by an existing test (plan D11, R4).
 """
 
 from __future__ import annotations
@@ -71,6 +85,37 @@ CPI_SERIES_ID = "cpi_us"
 CPI_FRED_ID = "CPIAUCSL"
 CPI_FILENAME = "cpi_us_monthly.csv"
 CPI_SERIES_URL = "https://fred.stlouisfed.org/series/CPIAUCSL"
+
+# The FX bundle: one committed file per pair, plus a manifest of its own so the checksum-verified
+# reader can cover it without an entry in the bundle manifest (plan D11). The direction is what
+# the header has to say out loud, because ``DEXJPUS`` is published JPY-per-USD while ``DEXUSEU``
+# and ``DEXUSUK`` are USD-per-foreign — the disagreement plan §2.6 warns about. ``reference.py``
+# holds the same table for the reading side; the two are pinned against each other by a test.
+FX_DIRNAME = "fx"
+FX_MANIFEST_NAME = "manifest.json"
+
+# pair id -> (FRED id, rate direction, what the file's values mean). ``usd_per_foreign`` needs no
+# work at load; ``foreign_per_usd`` is inverted to get USD-per-foreign, the one convention the app
+# stores. The third field is the sentence the file's own header carries, which is the only place a
+# reader who finds ``jpyusd.csv`` alone can learn that its numbers are yen per dollar.
+FX_PAIRS: dict[str, tuple[str, str, str]] = {
+    "eurusd": (
+        "DEXUSEU",
+        "usd_per_foreign",
+        "US dollars per 1 euro (FRED's DEXUSEU, USD per EUR; no inversion on load)",
+    ),
+    "gbpusd": (
+        "DEXUSUK",
+        "usd_per_foreign",
+        "US dollars per 1 pound sterling (FRED's DEXUSUK, USD per GBP; no inversion on load)",
+    ),
+    "jpyusd": (
+        "DEXJPUS",
+        "foreign_per_usd",
+        "Japanese yen per 1 US dollar (FRED's DEXJPUS, JPY per USD; INVERTED on load to "
+        "USD per JPY)",
+    ),
+}
 
 # Level 9 with a fixed mtime is what makes a rebuild byte-identical; gzip otherwise stamps the
 # current time into the header and changes every file's hash on every run.
@@ -119,12 +164,23 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(str(exc), file=sys.stderr)
         return EXIT_BAD_REQUEST
 
-    if args.only is not None and args.only not in {*registry.ids, CPI_SERIES_ID}:
+    if args.only is not None and args.only not in {*registry.ids, CPI_SERIES_ID, *FX_PAIRS}:
         print(f"the registry has no series {args.only!r}", file=sys.stderr)
         return EXIT_BAD_REQUEST
 
-    targets = [entry for entry in registry.entries if args.only in (None, entry.id)]
-    build_cpi = args.only in (None, CPI_SERIES_ID)
+    # ``--fx`` is FX-only on purpose: the FX files have their own manifest, so an FX refresh must
+    # not so much as test the freshness of the twenty-one bundle series (a stale bundle entry would
+    # otherwise turn "refetch the rates" into a twenty-two-request rebuild).
+    try:
+        fx_pairs = _selected_fx_pairs(only=args.only, fx=args.fx)
+    except ValueError as exc:
+        print(str(exc), file=sys.stderr)
+        return EXIT_BAD_REQUEST
+    targets = (
+        [] if fx_pairs else [entry for entry in registry.entries if args.only in (None, entry.id)]
+    )
+    build_cpi = not fx_pairs and args.only in (None, CPI_SERIES_ID)
+    writes_bundle = bool(targets) or build_cpi
     now = dt.datetime.now(dt.UTC)
     manifest_path = root / MANIFEST_NAME
     existing_manifest = _load_manifest(manifest_path)
@@ -136,6 +192,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     failures: list[str] = []
     fetched = 0
+    fx_records: dict[str, Any] = {}
     (root / DEMO_DIRNAME).mkdir(parents=True, exist_ok=True)
 
     http = HttpClient(
@@ -184,6 +241,14 @@ def main(argv: Sequence[str] | None = None) -> int:
                     records[CPI_SERIES_ID] = outcome
                     fetched += 1
                     print(f"[cpi] {CPI_SERIES_ID}: {_describe_record(CPI_FILENAME, outcome)}")
+
+        fx_records = _build_fx(
+            root=root / FX_DIRNAME,
+            sources=sources,
+            pairs=fx_pairs,
+            failures=failures,
+            now=now,
+        )
     finally:
         http.close()
 
@@ -191,13 +256,26 @@ def main(argv: Sequence[str] | None = None) -> int:
     # make every no-op run dirty the working tree, which is exactly the diff noise the fixed gzip
     # mtime exists to prevent — and it would make "did the resume change anything?" unanswerable
     # from git alone.
-    if fetched or not manifest_path.is_file():
+    #
+    # Keyed to the *bundle* writes only: an ``--fx`` run counts its files in ``fx_records``, so the
+    # bundle manifest is byte-identical afterwards even though three files were refetched. That is
+    # the observable proof that FX lives outside the bundle (D11).
+    if writes_bundle and (fetched or not manifest_path.is_file()):
         _write_manifest(manifest_path, generated_at=now, records=records)
-    total_rows = sum(int(record.get("rows", 0)) for record in records.values())
-    print(
-        f"{'wrote' if fetched else 'unchanged:'} {len(records)} series ({total_rows} rows) "
-        f"under {root}, via {manifest_path.name}"
-    )
+    if fx_records:
+        print(
+            f"wrote {len(fx_records)} FX pair(s) "
+            f"({sum(int(record.get('rows', 0)) for record in fx_records.values())} rows) "
+            f"under {root / FX_DIRNAME}"
+        )
+    if not writes_bundle and not fx_records and not failures:
+        print(f"nothing to do: no series matched {args.only!r}", file=sys.stderr)
+    if writes_bundle:
+        total_rows = sum(int(record.get("rows", 0)) for record in records.values())
+        print(
+            f"{'wrote' if fetched else 'unchanged:'} {len(records)} series ({total_rows} rows) "
+            f"under {root}, via {manifest_path.name}"
+        )
     if failures:
         print(f"{len(failures)} series could not be fetched:", file=sys.stderr)
         for failure in failures:
@@ -234,7 +312,18 @@ def _build_parser() -> argparse.ArgumentParser:
         "--only",
         default=None,
         metavar="SLUG",
-        help="build one series by slug (or 'cpi_us'), refetching that series regardless of age",
+        help=(
+            "build one series by slug (or 'cpi_us', or an FX pair id like 'jpyusd'), refetching "
+            "that series regardless of age"
+        ),
+    )
+    parser.add_argument(
+        "--fx",
+        action="store_true",
+        help=(
+            "refetch the three committed FX pairs into app/data/reference/fx/ instead of the "
+            "bundle (their own manifest; the bundle manifest is left untouched)"
+        ),
     )
     parser.add_argument(
         "--force",
@@ -315,6 +404,108 @@ def _cpi_payload(series: SourceSeries) -> bytes:
         "All Items (SA, 1982-84=100)",
         f"# source: {CPI_SERIES_URL} via the keyless fredgraph.csv endpoint, "
         "written by backend/scripts/build_reference_data.py",
+        f"# retrieved: {retrieved}",
+        "date,close",
+    ]
+    lines.extend(
+        f"{point.date.isoformat()},{_decimal_text(point.close)}" for point in series.points
+    )
+    return ("\n".join(lines) + "\n").encode("utf-8")
+
+
+def _selected_fx_pairs(*, only: str | None, fx: bool) -> list[str]:
+    """Return the FX pair ids this run should fetch, refusing a contradictory request.
+
+    Three ways to name FX work and no fourth: ``--fx`` alone means all three pairs, ``--fx --only
+    <pair>`` means one, and ``--only <pair>`` on its own is enough (the operator's intent is
+    unambiguous, and requiring both flags would only be a trap). ``--fx --only sp500`` is a
+    contradiction rather than a preference, so it is a bad request: silently doing one of the two
+    would leave the caller believing the other happened.
+    """
+    if not fx:
+        return [only] if only in FX_PAIRS else []
+    if only is None:
+        return sorted(FX_PAIRS)
+    if only not in FX_PAIRS:
+        raise ValueError(f"--fx builds the FX pairs only, and {only!r} is not one of them")
+    return [only]
+
+
+def _build_fx(
+    *,
+    root: Path,
+    sources: dict[str, Source],
+    pairs: list[str],
+    failures: list[str],
+    now: dt.datetime,
+) -> dict[str, Any]:
+    """Fetch every selected pair, write its file, and rewrite the FX manifest.
+
+    ``root`` is the FX directory itself, and the manifest it writes lives beside the files: that is
+    what lets :class:`~app.sources.bundled.BundledSource` — which resolves a file out of the
+    manifest it was pointed at — verify these reads without an entry in the bundle manifest (D11).
+
+    Each pair is fetched and written independently, so one unreachable rate leaves the other two
+    committed; the failure is appended to ``failures`` and the caller exits ``EXIT_INCOMPLETE``. The
+    manifest is written only if at least one file was: a manifest rewritten by a run that fetched
+    nothing would keep entries whose files it had already failed to refresh.
+    """
+    from app.sources.base import SeriesSpec
+
+    fred = sources.get("fred")
+    records = _existing_records(_load_manifest(root / FX_MANIFEST_NAME))
+    written: dict[str, Any] = {}
+    for index, pair in enumerate(pairs, start=1):
+        label = f"[fx {index}/{len(pairs)}] {pair}"
+        if fred is None:
+            failures.append(f"{pair}: no 'fred' source is configured")
+            continue
+        fred_id, _, _ = FX_PAIRS[pair]
+        spec = SeriesSpec(
+            id=pair,
+            name=f"{pair.upper()} bilateral rate",
+            asset_class="rate",
+            measure="price",
+            currency="USD",
+            symbols={"fred": fred_id},
+            basis_hint="price",
+        )
+        try:
+            series = fred.fetch(spec)
+        except Exception as exc:
+            failures.append(f"{pair}: {type(exc).__name__}: {exc}")
+            continue
+
+        payload = _fx_payload(series, pair=pair)
+        relative = f"{pair}.csv"
+        _write_atomic(root / relative, payload)
+        written[pair] = _record(file=relative, payload=payload, series=series)
+        records[pair] = written[pair]
+        print(f"{label}: {_describe_record(relative, written[pair])}")
+
+    if written:
+        _write_manifest(root / FX_MANIFEST_NAME, generated_at=now, records=records)
+    return written
+
+
+def _fx_payload(series: SourceSeries, *, pair: str) -> bytes:
+    """Render one bilateral rate as a two-column CSV behind a direction-stating header.
+
+    The published direction is written into the first header line rather than left to the pair's
+    name, because ``jpyusd.csv`` holds **JPY per USD** — FRED's ``DEXJPUS`` convention — while the
+    other two hold USD per foreign unit. The name is the pair's identity; the header is the claim
+    about units, and :func:`app.analysis.reference.load_fx` inverts on the strength of it (plan
+    §2.6, R6).
+
+    Two columns, like the CPI file: a rate has no adjusted close, and ``bundled.py`` reads
+    ``date,close`` as "the close is its own adjusted close", which is true of a rate.
+    """
+    fred_id, _, meaning = FX_PAIRS[pair]
+    retrieved = series.fetched_at.astimezone(dt.UTC).isoformat()
+    lines = [
+        f"# FRED series {fred_id} - {meaning}",
+        f"# source: https://fred.stlouisfed.org/series/{fred_id} via the keyless fredgraph.csv "
+        "endpoint, written by backend/scripts/build_reference_data.py",
         f"# retrieved: {retrieved}",
         "date,close",
     ]

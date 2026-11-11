@@ -1,9 +1,9 @@
-"""The four view adjustments: deflation, rebasing, moving average and smoothing.
+"""The five view adjustments: deflation, rebasing, moving average, smoothing and USD conversion.
 
 Every function here is pure: it takes a ``float64`` :class:`pandas.Series` (a
 :class:`~app.analysis.series.PriceSeries`'s ``values``), plus whatever reference data it needs as
-an argument, and returns a new series. Nothing loads the CPI file (M4), converts a currency (M10)
-or decides the order the adjustments run in (M12). Four rules live here, each with a test in
+an argument, and returns a new series. Nothing loads the CPI or FX file (M4, M10) or decides the
+order the adjustments run in (M12). Five rules live here, each with a test in
 ``tests/test_analysis_adjust.py``:
 
 * **``deflate`` is anchored on a CPI month.** ``real = nominal x CPI(base) / CPI(t)``, where the
@@ -26,16 +26,25 @@ or decides the order the adjustments run in (M12). Four rules live here, each wi
   ``window`` rows, not calendar days, ``min_periods=window`` means the first ``window - 1`` rows
   are ``NaN``, and those ``NaN`` are preserved rather than backfilled. A window longer than the
   series yields an all-``NaN`` series of the same shape instead of a partial mean or an exception.
+* **``to_usd`` multiplies by USD per one foreign unit, and is the identity for a USD series.**
+  ``fx`` arrives already in that convention (M10's :func:`~app.analysis.reference.load_fx` inverts
+  the JPY pair at load, because plan §7 forbids this module from importing that one), so the
+  arithmetic is one multiply. The rate is carried forward to each price date with the *same*
+  ``reindex(..., method="ffill")`` :func:`deflate` uses — a Wednesday price takes Monday's fixing
+  and never Tuesday's — and rows before the first rate are dropped rather than filled, exactly as
+  a pre-CPI price is.
 
 Preconditions these functions rely on instead of re-validating (each belongs to the module that
 establishes it): ``values`` has a sorted, unique :class:`~pandas.DatetimeIndex` and finite values,
 which is :class:`~app.analysis.series.PriceSeries`'s invariant and what the store enforces on
-write; ``cpi`` is keyed by month start, sorted and positive, which is M4's loader. Re-checking
-either here would duplicate a rule without being able to keep it in step.
+write; ``cpi`` is keyed by month start, sorted and positive, which is M4's loader; ``fx`` is daily,
+sorted and positive, which is M10's. Re-checking either here would duplicate a rule without being
+able to keep it in step.
 
-What this module deliberately does *not* do: ``to_usd`` (M10), ``load_cpi`` and the FX files
-(M4, M10), and the pipeline's ``rebase_at is None`` means "absolute" branch plus the order the
-adjustments are applied in (M12).
+What this module deliberately does *not* do: ``load_cpi`` and ``load_fx`` or the FX files
+themselves (M4, M10), the pipeline's ``rebase_at is None`` means "absolute" branch, the order the
+adjustments are applied in — including whether ``to_usd`` runs before or after ``deflate`` — and
+the warning for the truncation a conversion causes (M12).
 """
 
 from __future__ import annotations
@@ -48,6 +57,9 @@ import pandas as pd
 REBASE_BASE = 100.0
 # A mean over zero observations is not a mean; a window that small is a caller error, not data.
 MIN_WINDOW = 1
+# The base currency of the app: a series already priced in it needs no rate, which is why
+# ``to_usd`` matches this rather than looking it up in a table it does not have.
+BASE_CURRENCY = "USD"
 
 
 def moving_average(values: pd.Series[float], window: int) -> pd.Series[float]:
@@ -204,3 +216,73 @@ def deflate(
     real: pd.Series[float] = covered * anchor / aligned
     real.name = values.name
     return real
+
+
+def to_usd(
+    values: pd.Series[float],
+    fx: pd.Series[float] | None = None,
+    *,
+    quote_currency: str,
+) -> pd.Series[float]:
+    """Return ``values`` converted to US dollars at ``fx``, the *USD per one foreign unit* rate.
+
+    ``quote_currency`` is the currency ``values`` is priced in. It is matched case-insensitively
+    and **``"USD"`` is the identity**: a dollar series is already in dollars, so it comes back as a
+    copy with its index, name and dtype intact, and ``fx`` is ignored — not validated, not aligned.
+    Ignoring it is deliberate: the pipeline applies this function to every series and passes
+    whatever reference data it loaded, so a USD series handed a rate is the ordinary case rather
+    than a contradiction. A *contradiction* would be a USD series with a missing rate, and the
+    identity branch must not refuse that either, because there is nothing to multiply by.
+
+    Otherwise ``fx`` is required and must be non-empty. It arrives in the app's one convention
+    (M10's :func:`~app.analysis.reference.load_fx` does the JPY inversion at load, because plan §7
+    keeps this module from importing that one), so the arithmetic is one multiply. The rate is
+    carried forward to each price date with the module's single
+    ``reindex(..., method="ffill")``: a Wednesday price uses the last fixing on or before
+    Wednesday, a price on a holiday uses the previous trading day's, and nothing is interpolated or
+    backfilled. The rate is *not* divided out, so a 1.10 rate on ``[100, 110]`` gives
+    ``[110, 121]``.
+
+    Rows before the first rate are **dropped**, exactly as :func:`deflate` drops pre-CPI rows, and
+    a series with no overlap at all is refused. This makes a converted series shorter than the
+    native one, and for FX that gap is large: the committed euro rate starts 1999-01-04 while
+    ``dax`` starts 1987-12-30, and the yen rate starts 1971-01-04 while ``nikkei_225`` starts
+    1965-01-05. A USD DAX is therefore about eleven years shorter than a EUR one. *This function
+    does not report that truncation* — it has no warning channel and no view to check — so the
+    caller is responsible for saying so, as it already is for CPI (R14).
+
+    Raises
+    ------
+    ValueError
+        ``values`` is empty; ``quote_currency`` is not ``"USD"`` and ``fx`` is ``None`` or empty
+        (the message names the currency, because a missing yen rate and a missing euro rate are
+        different operator problems); or the rate covers none of the price dates. Each message
+        names what is missing.
+
+    """
+    if values.empty:
+        raise ValueError("cannot convert an empty series to USD")
+
+    if quote_currency.strip().upper() == BASE_CURRENCY:
+        usd: pd.Series[float] = values.copy()
+        usd.name = values.name
+        return usd
+
+    if fx is None or fx.empty:
+        raise ValueError(
+            f"cannot convert a {quote_currency} series to USD without an FX rate: "
+            "load_fx(quote_currency) supplies one"
+        )
+    fx_start = fx.index[0]
+    covered = values[values.index >= fx_start]
+    if covered.empty:
+        raise ValueError(
+            f"no FX coverage for this series: the {quote_currency} rate starts "
+            f"{fx_start.date().isoformat()}, the series runs "
+            f"{values.index[0].date().isoformat()}..{values.index[-1].date().isoformat()}"
+        )
+
+    aligned = fx.reindex(covered.index, method="ffill")
+    converted: pd.Series[float] = covered * aligned
+    converted.name = values.name
+    return converted
