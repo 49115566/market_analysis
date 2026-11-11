@@ -1,0 +1,14 @@
+{
+  "plugins": ["react", "typescript", "unicorn"],
+  "env": {
+    "browser": true
+  },
+  "categories": {
+    "correctness": "error",
+    "suspicious": "error"
+  },
+  "ignorePatterns": ["dist", "node_modules"],
+  "rules": {
+    "react/react-in-jsx-scope": "off"
+  }
+}
