@@ -81,6 +81,7 @@ from app.ingest.registry import (
 from app.ingest.store import SeriesHealth
 from app.sources import build_sources
 from app.sources.base import Basis, Measure, Source, SourceSeries
+from app.sources.bundled import BundledSource
 from app.sources.fred import API_KEY_ENV as FRED_API_KEY_ENV
 from app.sources.http import HttpClient, build_client
 
@@ -333,7 +334,10 @@ def build_parser() -> argparse.ArgumentParser:
     refresh.add_argument(
         "--offline",
         action="store_true",
-        help="resolve every series from the bundled dataset; no HTTP source may answer",
+        help=(
+            "resolve every series from the bundled dataset with no HTTP source at all; "
+            "OFFLINE=1 in the environment does the same thing"
+        ),
     )
     refresh.add_argument(
         "--max-seconds",
@@ -462,10 +466,18 @@ def _refresh_command(
     Returns 2 only on a run-level failure — an invalid registry, an unusable database, or an
     ``--only`` slug the registry does not hold. A series that no source answered for is printed
     with its reason and counted, and the command still exits 0 (§6.3).
+
+    **Offline wins over the flag's spelling, and the HTTP client is never built.** ``OFFLINE=1``
+    and ``--offline`` mean the same thing, and when either is set this function constructs only
+    :class:`~app.sources.bundled.BundledSource`: no ``build_client``, no ``HttpClient``, no
+    adapter that could reach the network. Doing it here rather than in ``run_refresh`` is what
+    makes "offline mode constructs no HTTP client" a structural fact about the command instead of
+    a promise about a source map someone could get wrong.
     """
     registry_path: Path | None = args.registry
     db_path: Path = settings.db_path if args.db is None else args.db
     max_seconds: float = args.max_seconds
+    offline = bool(args.offline) or bool(settings.offline)
 
     if max_seconds < 0:
         parser.error("--max-seconds must not be negative")
@@ -489,10 +501,14 @@ def _refresh_command(
         err.write(f"cannot prepare the database at {db_path}: {exc}\n")
         return EXIT_RUN_FAILED
 
-    client = build_client()
-    http = HttpClient(client, min_interval_s=settings.source_min_interval_s)
+    http: HttpClient | None = None
     try:
-        sources = build_sources(http, fred_api_key=os.environ.get(FRED_API_KEY_ENV))
+        if offline:
+            sources: Mapping[str, Source] = {BundledSource.name: BundledSource()}
+            out.write(f"offline: resolving every series from {BundledSource.name}\n")
+        else:
+            http = HttpClient(build_client(), min_interval_s=settings.source_min_interval_s)
+            sources = build_sources(http, fred_api_key=os.environ.get(FRED_API_KEY_ENV))
         summary = run_refresh(
             registry,
             sources,
@@ -500,7 +516,7 @@ def _refresh_command(
             full=bool(args.full),
             force=bool(args.force),
             only=args.only,
-            offline=bool(args.offline),
+            offline=offline,
             ttl_hours=settings.refresh_ttl_hours,
             extreme_move_pct=settings.extreme_move_pct,
             stale_business_days=settings.gap_tolerance_days,
@@ -511,7 +527,8 @@ def _refresh_command(
         err.write(f"{exc}\n")
         return EXIT_RUN_FAILED
     finally:
-        http.close()
+        if http is not None:
+            http.close()
         connection.close()
 
     render_summary(summary, out=out)

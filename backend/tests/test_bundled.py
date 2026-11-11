@@ -6,8 +6,11 @@ close is its own adjusted close), each with the SHA-256 of its raw bytes recorde
 ``manifest.json``. The hash-mismatch variant is built in ``tmp_path`` from these files rather
 than committed, so the fixture on disk stays honest.
 
-Nothing here reads ``app/data/reference``: the root is injected, which is what keeps this
-milestone independent of the one that ships the real dataset.
+Almost every test here injects its root, so the fixture bundle is the subject and the tests do not
+depend on what the shipped dataset happens to contain. Two deliberate exceptions read
+``app/data/reference`` through the production default: the two that assert the committed bundle
+covers the registry. Those are the adapter-level half of `test_offline_mode.py`'s guarantee, and
+keeping them here means a bundle missing a series fails in one line rather than inside an ingest.
 """
 
 from __future__ import annotations
@@ -306,10 +309,31 @@ def test_a_missing_manifest_makes_supports_false_without_raising(tmp_path: Path)
 
 
 def test_the_default_root_is_the_apps_reference_directory() -> None:
-    # app/data/reference does not exist yet; that is the state supports() must tolerate.
+    # The dataset ships with the app, so the default root now holds a manifest and every registry
+    # series resolves. Before this milestone the directory did not exist and supports() was False;
+    # that assertion recorded a state the reference-data milestone deliberately ends.
     assert DEFAULT_REFERENCE_ROOT.name == "reference"
     assert DEFAULT_REFERENCE_ROOT.parent.name == "data"
-    assert BundledSource().supports(_spec()) is False
+    assert (DEFAULT_REFERENCE_ROOT / "manifest.json").is_file()
+    source = BundledSource()
+    assert source.supports(_spec()) is True
+    assert source.supports(_spec(series_id="cpi_us")) is True
+
+
+def test_the_default_root_serves_every_registry_series() -> None:
+    """The committed bundle covers the registry, read through the production adapter.
+
+    ``test_offline_mode.py`` asserts the same set from the manifest and then ingests it; this is
+    the cheap adapter-level check that the default root — not an injected fixture — is what
+    answers, so a bundle shipped without a series fails here first and in one line.
+    """
+    from app.ingest.registry import load_registry
+
+    source = BundledSource()
+    registry = load_registry()
+
+    missing = [entry.id for entry in registry.entries if not source.supports(entry.spec)]
+    assert missing == []
 
 
 def test_nothing_here_reads_the_real_reference_directory() -> None:
@@ -471,6 +495,53 @@ def test_a_file_with_four_columns_is_refused(tmp_path: Path) -> None:
     root = _write_bundle(tmp_path, "date,close,adj_close,volume\n2026-11-10,1.0,1.0,5\n")
 
     with pytest.raises(BundledDataError, match="expected 2 or 3"):
+        BundledSource(root).fetch(_spec(series_id="one"))
+
+
+# --- the provenance comment block --------------------------------------------------------
+
+
+def test_a_leading_comment_block_is_skipped_before_the_header(tmp_path: Path) -> None:
+    root = _write_bundle(
+        tmp_path,
+        "# FRED series CPIAUCSL\n"
+        "# source: https://fred.stlouisfed.org/series/CPIAUCSL\n"
+        "# retrieved: 2026-11-11T08:40:00+00:00\n"
+        "date,close\n"
+        "2026-11-09,1.5\n",
+    )
+
+    series = BundledSource(root).fetch(_spec(series_id="one"))
+
+    assert _points(series) == {dt.date(2026, 11, 9): Decimal("1.5")}
+    # The comment lines are not data, so nothing was skipped as unusable.
+    assert "skipped" not in series.note
+
+
+def test_a_comment_block_after_the_header_is_not_skipped(tmp_path: Path) -> None:
+    # Only a *leading* block is commentary. A '#' line inside the data is a row whose date will
+    # not parse, which is the honest reading of a file whose structure has drifted.
+    root = _write_bundle(tmp_path, "date,close\n# a stray comment\n2026-11-09,1.5\n")
+
+    series = BundledSource(root).fetch(_spec(series_id="one"))
+
+    assert sorted(_points(series)) == [dt.date(2026, 11, 9)]
+    assert "skipped" in series.note
+
+
+def test_a_comments_only_file_is_still_empty(tmp_path: Path) -> None:
+    root = _write_bundle(tmp_path, "# nothing\n# but provenance\n")
+
+    with pytest.raises(BundledDataError, match="empty"):
+        BundledSource(root).fetch(_spec(series_id="one"))
+
+
+def test_a_bad_header_after_a_comment_block_is_still_refused(tmp_path: Path) -> None:
+    # The comment skip must not weaken the header check: this is the case that would let a
+    # wrongly-shaped file through if the scan stopped one line too late.
+    root = _write_bundle(tmp_path, "# provenance\nday,close\n2026-11-10,1.0\n")
+
+    with pytest.raises(BundledDataError, match="expected a 'date' header"):
         BundledSource(root).fetch(_spec(series_id="one"))
 
 

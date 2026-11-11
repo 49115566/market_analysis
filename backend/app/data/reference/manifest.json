@@ -1,0 +1,203 @@
+{
+  "generated_at": "2026-11-11T08:48:21.689510+00:00",
+  "series": {
+    "bitcoin": {
+      "file": "demo/bitcoin.csv.gz",
+      "sha256": "3b404e61c7e0e2dc3db61da65ecc1d400c65c69691bf65120949f34ed02d9fc5",
+      "rows": 4439,
+      "first_date": "2014-09-17",
+      "last_date": "2026-11-11",
+      "source": "yahoo",
+      "fetched_at": "2026-11-11T08:48:04.735298+00:00"
+    },
+    "bonds_aggregate": {
+      "file": "demo/bonds_aggregate.csv.gz",
+      "sha256": "91e0a4124a4c4e949f315a48bca1c643178583539493abb8a5ba6d1d4ca133b0",
+      "rows": 10055,
+      "first_date": "1986-12-11",
+      "last_date": "2026-11-10",
+      "source": "yahoo",
+      "fetched_at": "2026-11-11T08:47:48.776695+00:00"
+    },
+    "commodities_broad": {
+      "file": "demo/commodities_broad.csv.gz",
+      "sha256": "62edbebe641909be5b65658c22cb48b9ace2fb7a642c4b0fdd2ceda37daf03ff",
+      "rows": 5224,
+      "first_date": "2006-02-06",
+      "last_date": "2026-11-10",
+      "source": "yahoo",
+      "fetched_at": "2026-11-11T08:47:58.445737+00:00"
+    },
+    "cpi_us": {
+      "file": "cpi_us_monthly.csv",
+      "sha256": "1dd36fa8013d0ad961c1e6826e6125cc5fdb7a95be65ccb96517b2f53673fe09",
+      "rows": 957,
+      "first_date": "1947-01-01",
+      "last_date": "2026-10-01",
+      "source": "fred",
+      "fetched_at": "2026-11-11T08:40:24.903674+00:00"
+    },
+    "crude_wti": {
+      "file": "demo/crude_wti.csv.gz",
+      "sha256": "4fef2cbeb9ed3fed235aa84e18108fd6bd5b0796bd18259a43ee26953116cf27",
+      "rows": 6582,
+      "first_date": "2000-08-22",
+      "last_date": "2026-11-11",
+      "source": "yahoo",
+      "fetched_at": "2026-11-11T08:47:56.531443+00:00"
+    },
+    "dax": {
+      "file": "demo/dax.csv.gz",
+      "sha256": "95a07da4d20d823ffd660649dfef96d2c1aeec9386e3dab18b7f248a961f63c6",
+      "rows": 9830,
+      "first_date": "1987-12-30",
+      "last_date": "2026-11-11",
+      "source": "yahoo",
+      "fetched_at": "2026-11-11T08:47:36.852577+00:00"
+    },
+    "dollar_index": {
+      "file": "demo/dollar_index.csv.gz",
+      "sha256": "cca6b6b716f1f8e9d2f7756c9ae9848a8af4a8015b539250b00fc4912ffea61b",
+      "rows": 14184,
+      "first_date": "1971-01-04",
+      "last_date": "2026-11-11",
+      "source": "yahoo",
+      "fetched_at": "2026-11-11T08:48:02.422297+00:00"
+    },
+    "emerging_markets": {
+      "file": "demo/emerging_markets.csv.gz",
+      "sha256": "cb55d97aaf0802708fbea367b5d968f5e437be19277541dc821802636bce5478",
+      "rows": 5933,
+      "first_date": "2003-04-14",
+      "last_date": "2026-11-10",
+      "source": "yahoo",
+      "fetched_at": "2026-11-11T08:47:44.455316+00:00"
+    },
+    "ethereum": {
+      "file": "demo/ethereum.csv.gz",
+      "sha256": "91c3b78cb664c1c674fc6822de56def983d40327173de5e2ecb2274a77f37edf",
+      "rows": 3290,
+      "first_date": "2017-11-09",
+      "last_date": "2026-11-11",
+      "source": "yahoo",
+      "fetched_at": "2026-11-11T08:48:06.575119+00:00"
+    },
+    "euro_stoxx_50": {
+      "file": "demo/euro_stoxx_50.csv.gz",
+      "sha256": "ff8154851277dabb6141e0bcd42662c93f63731cb7ab6e515974089e3938a745",
+      "rows": 4919,
+      "first_date": "2007-03-30",
+      "last_date": "2026-11-11",
+      "source": "yahoo",
+      "fetched_at": "2026-11-11T08:47:41.147459+00:00"
+    },
+    "ftse_100": {
+      "file": "demo/ftse_100.csv.gz",
+      "sha256": "eb81f4d4f7af94d71518ddc76aa6a087c7af35dd481b284de76b2d08f9a529ae",
+      "rows": 10828,
+      "first_date": "1984-01-03",
+      "last_date": "2026-11-11",
+      "source": "yahoo",
+      "fetched_at": "2026-11-11T08:47:35.006064+00:00"
+    },
+    "gold": {
+      "file": "demo/gold.csv.gz",
+      "sha256": "54b54427606d9d545f88f81a2501442a38424f00aabfa276d9bd6bdce3d1cf8a",
+      "rows": 6575,
+      "first_date": "2000-08-29",
+      "last_date": "2026-11-11",
+      "source": "yahoo",
+      "fetched_at": "2026-11-11T08:47:52.672976+00:00"
+    },
+    "msci_world": {
+      "file": "demo/msci_world.csv.gz",
+      "sha256": "ced82c312ce42de16fdd073ea40fba9d5a3822c2a575604cce7980f9da0b2250",
+      "rows": 3729,
+      "first_date": "2012-01-12",
+      "last_date": "2026-11-10",
+      "source": "yahoo",
+      "fetched_at": "2026-11-11T08:47:42.469586+00:00"
+    },
+    "nasdaq_composite": {
+      "file": "demo/nasdaq_composite.csv.gz",
+      "sha256": "97bf0d020d4abdc74e763b21b2f8b908b243c2866c18c8a285ba562aacef0bbf",
+      "rows": 14059,
+      "first_date": "1971-02-05",
+      "last_date": "2026-11-10",
+      "source": "yahoo",
+      "fetched_at": "2026-11-11T08:47:32.006439+00:00"
+    },
+    "nikkei_225": {
+      "file": "demo/nikkei_225.csv.gz",
+      "sha256": "7f06d4597f2ad5ef268c4c38e9f7354ddf677dd4a77ec053de1413c0a85feff1",
+      "rows": 15204,
+      "first_date": "1965-01-05",
+      "last_date": "2026-11-11",
+      "source": "yahoo",
+      "fetched_at": "2026-11-11T08:47:38.832789+00:00"
+    },
+    "reits": {
+      "file": "demo/reits.csv.gz",
+      "sha256": "6eaeb26e2b916993c35ede9598f7dc57a7e0a214eea08be10f089b992fc9639f",
+      "rows": 5565,
+      "first_date": "2004-09-29",
+      "last_date": "2026-11-10",
+      "source": "yahoo",
+      "fetched_at": "2026-11-11T08:48:00.536692+00:00"
+    },
+    "russell_2000": {
+      "file": "demo/russell_2000.csv.gz",
+      "sha256": "ac1f496c9fe3d312939717f156f0f07b78a2618fb78d958afb8f199f8c8620c9",
+      "rows": 9867,
+      "first_date": "1987-09-10",
+      "last_date": "2026-11-10",
+      "source": "yahoo",
+      "fetched_at": "2026-11-11T08:47:32.972045+00:00"
+    },
+    "silver": {
+      "file": "demo/silver.csv.gz",
+      "sha256": "b0ca3c50464b138bcc7cc19765ebe7d740a8ef56bca96bca3561862086771a3e",
+      "rows": 6576,
+      "first_date": "2000-08-29",
+      "last_date": "2026-11-11",
+      "source": "yahoo",
+      "fetched_at": "2026-11-11T08:47:54.476527+00:00"
+    },
+    "sp500": {
+      "file": "demo/sp500.csv.gz",
+      "sha256": "17970034501277a9baf5d1c8011d3380861a39c32373854174857fb6480494e9",
+      "rows": 24833,
+      "first_date": "1927-12-30",
+      "last_date": "2026-11-10",
+      "source": "yahoo",
+      "fetched_at": "2026-11-11T08:47:29.554356+00:00"
+    },
+    "tips": {
+      "file": "demo/tips.csv.gz",
+      "sha256": "fbe1c7697bea5287ce40b9e6beb681d3e81da292154c443719c57f0fcf798128",
+      "rows": 5769,
+      "first_date": "2003-12-05",
+      "last_date": "2026-11-10",
+      "source": "yahoo",
+      "fetched_at": "2026-11-11T08:47:50.879340+00:00"
+    },
+    "tnx": {
+      "file": "demo/tnx.csv.gz",
+      "sha256": "c56616a9b616b3c2b83a8de558be8336e48281bde0ad3af073b422013162177c",
+      "rows": 16203,
+      "first_date": "1962-01-02",
+      "last_date": "2026-11-10",
+      "source": "yahoo",
+      "fetched_at": "2026-11-11T08:48:08.356987+00:00"
+    },
+    "treasuries_long": {
+      "file": "demo/treasuries_long.csv.gz",
+      "sha256": "aed9772c747a85fb81f5d4cc29f2a761952dd8132ffe23da6bfc5698231044f1",
+      "rows": 10199,
+      "first_date": "1986-05-19",
+      "last_date": "2026-11-10",
+      "source": "yahoo",
+      "fetched_at": "2026-11-11T08:47:46.601247+00:00"
+    }
+  }
+}

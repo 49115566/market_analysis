@@ -125,6 +125,11 @@ MODE_FULL = "full"
 MODE_INCREMENTAL = "incremental"
 MODE_OFFLINE = "offline"
 
+# The one adapter name an offline run may consult. Spelled here rather than imported from
+# ``app.sources.bundled`` so this module keeps its "no adapter imports" property and stays a pure
+# orchestration layer over the injected ``Source`` protocol.
+BUNDLED_SOURCE_NAME = "bundled"
+
 
 class RefreshError(ValueError):
     """The run cannot start at all — an unknown ``--only`` slug, or none of the registry.
@@ -300,8 +305,11 @@ def run_refresh(
     half-updated series is worse than an un-refreshed one).
 
     Raises :class:`RefreshError` only when the request cannot be interpreted — an ``only`` slug
-    the registry does not hold. A per-series failure is recorded and counted, never raised.
-    A database error propagates and leaves the run open, which is R13's visible trace.
+    the registry does not hold, or ``offline=True`` with no ``bundled`` source in ``sources``.
+    The second is a wiring error rather than a data problem: narrowing the map would leave every
+    series failing with "no such source is configured", which reads like twenty-one broken series
+    instead of one broken caller. A per-series failure is recorded and counted, never raised. A
+    database error propagates and leaves the run open, which is R13's visible trace.
     """
     entries = _select_entries(registry, only=only)
     total = len(entries)
@@ -652,10 +660,20 @@ def _available_sources(sources: Mapping[str, Source], *, offline: bool) -> Mappi
     An offline run that silently used an HTTP source would not be offline, so the narrowing
     lives here rather than in the adapters: the walk then reports the removed sources as
     skipped and every series resolves through ``bundled`` or fails.
+
+    An offline run with no ``bundled`` source at all is refused instead of narrowed to an empty
+    map. Narrowing would make every series fail with "no such source is configured", which reads
+    like twenty-one broken series rather than one caller that forgot the bundle, and the run row
+    would record a completed offline run that could never have worked.
     """
     if not offline:
         return sources
-    return {name: source for name, source in sources.items() if name == "bundled"}
+    if BUNDLED_SOURCE_NAME not in sources:
+        raise RefreshError(
+            "offline mode needs a 'bundled' source and none was supplied; "
+            "build the reference dataset and pass BundledSource, or drop offline mode"
+        )
+    return {name: source for name, source in sources.items() if name == BUNDLED_SOURCE_NAME}
 
 
 def _run_mode(*, full: bool, offline: bool) -> str:
