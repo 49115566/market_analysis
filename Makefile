@@ -27,7 +27,11 @@ UV_STAMP := backend/.venv/pyvenv.cfg
 NPM_STAMP := frontend/node_modules/.package-lock.json
 ENV_STAMPS := $(UV_STAMP) $(NPM_STAMP)
 
-.PHONY: setup build run typecheck lint test
+.PHONY: setup build run typecheck lint test ingest ingest-full health offline-ingest
+
+# Extra flags for the refresh targets, empty by default: `INGEST_FLAGS="--only gold" make
+# ingest`, or `make ingest INGEST_FLAGS="--db /tmp/scratch.db"`.
+INGEST_FLAGS ?=
 
 # Install both environments from their committed lockfiles. Idempotent: the work is in
 # the two stamp rules below, so a second `make setup` does nothing.
@@ -70,3 +74,38 @@ lint: | $(ENV_STAMPS)
 test: | $(ENV_STAMPS)
 	$(FE_RUN) test
 	$(UV_RUN) pytest -q
+
+# --- Operator commands: these reach the network, unless the target says otherwise. ---------
+# Every one of them runs the single CLI in `backend/app/ingest/cli.py`; there is no shell logic
+# and no second code path here, so the behaviour a target has is the behaviour the CLI has.
+
+# Bring the stored series up to date. TTL-respecting on purpose: a series refreshed inside
+# `REFRESH_TTL_HOURS` (default 24) is skipped, which is the same plan the phase-5 startup hook
+# will follow. The budget stays at the CLI default (90 s, checked between series) because that is
+# what phase 5 will inherit: a throttled source must not hold the terminal for minutes.
+#
+# A run cut short by the budget is resumable, not lost — run `make ingest` again and the series
+# that already landed are skipped by the TTL while the ones never reached are fetched. The
+# closing `run ... N of 21 series; not attempted: ...` line names them.
+ingest: | $(ENV_STAMPS)
+	$(UV_RUN) python -m app.ingest.cli refresh $(INGEST_FLAGS)
+
+# Re-fetch every series' whole history, ignoring both the TTL and the stored last date. This is
+# the idempotence check: two of these must leave identical `make health` counts.
+#
+# Its purpose is a *complete* re-fetch, so the budget is deliberately generous rather than the
+# CLI's 90 s: twenty-one series at >= 2 s/host against a throttled Yahoo exceeds 90 s on its own,
+# and an idempotence check that quietly stopped at sixteen series would prove nothing. A
+# `--max-seconds` in INGEST_FLAGS overrides it, since argparse keeps the last occurrence.
+ingest-full: | $(ENV_STAMPS)
+	$(UV_RUN) python -m app.ingest.cli refresh --full --max-seconds 600 $(INGEST_FLAGS)
+
+# What is actually stored, per registry series. Read-only: it opens the database but never
+# creates a schema, so before the first ingest it exits 2 naming `make ingest`.
+health: | $(ENV_STAMPS)
+	$(UV_RUN) python -m app.ingest.cli health
+
+# Re-ingest every series from the committed bundle in `backend/app/data/reference/`, with no
+# HTTP client constructed at all. `OFFLINE=1 make ingest` is the same run by environment.
+offline-ingest: | $(ENV_STAMPS)
+	$(UV_RUN) python -m app.ingest.cli refresh --offline
