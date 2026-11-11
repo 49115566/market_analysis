@@ -1,8 +1,8 @@
-"""Tests for the committed CPI reference: the month-start key, the hole, and the refusals.
+"""Tests for the committed reference data: the CPI month-start key and hole, and the FX rates.
 
-Three sections, and the split is the point:
+Four sections, and the split is the point:
 
-* **The committed bundle** is read through the production default, so the numbers phase 7 will
+* **The committed CPI bundle** is read through the production default, so the numbers phase 7 will
   actually deflate against are pinned here: 957 months from 1947-01, the 2025-10 hole reported,
   ``dtype``, index name and series name. The row count is the tripwire for a rebuild that silently
   drops or gains a month.
@@ -11,17 +11,20 @@ Three sections, and the split is the point:
   grow a second one; a test that drove a local aligner would prove the wrong implementation works.
 * **The refusals** run against tampered bundles in ``tmp_path``, each written with the SHA-256 of
   its *own* bytes so the failure under test is the intended one rather than a checksum mismatch.
+* **The committed FX rates** (M10) are read through ``load_fx``, and what is pinned is the
+  *direction*, not the numbers: EUR and GBP above 0.8, JPY below 0.01, and ``inverted`` true for
+  the yen pair alone. That triple is what would catch a Nikkei priced in yen-squared — the trap
+  plan §2.6 names — while leaving the row counts and last values free to move when the rates are
+  refetched (unlike CPI's 957, a rebuild legitimately changes them).
 
 Two properties are *pins* rather than features:
 
-* **A hole is reported, never smoothed.** 2025-10 is genuinely absent from the file, so a price
+* **A CPI hole is reported, never smoothed.** 2025-10 is genuinely absent from the file, so a price
   date inside it takes September's 324.245 carried forward — never an interpolated value and never
   ``NaN`` (R5).
 * **The warning texts are vocabulary.** The missing-month line is asserted through
   ``WARNING_CPI_MISSING_MONTH_TEMPLATE``, and the truncation line is asserted through M2's
   ``WARNING_CPI_TRUNCATION_TEMPLATE``, because phase 7 can only match on text.
-
-M10 appends the ``load_fx`` tests to this file.
 """
 
 from __future__ import annotations
@@ -34,20 +37,23 @@ from pathlib import Path
 import pandas as pd
 import pytest
 
-from app.analysis.adjust import deflate
+from app.analysis.adjust import deflate, to_usd
 from app.analysis.reference import (
     CPI_SERIES_ID,
+    FX_PAIRS,
     WARNING_CPI_MISSING_MONTH_TEMPLATE,
     CpiSeries,
+    FxSeries,
     ReferenceDataError,
     _missing_months,
     _require_positive,
     load_cpi,
+    load_fx,
 )
 from app.analysis.series import WARNING_CPI_TRUNCATION_TEMPLATE, build_warnings
 from app.analysis.settings import SeriesView
 from app.sources.base import SourceEmpty
-from app.sources.bundled import BundledDataError, BundledSource
+from app.sources.bundled import DEFAULT_REFERENCE_ROOT, BundledDataError, BundledSource
 
 # The committed file's own figures, read once by hand from `app/data/reference/cpi_us_monthly.csv`
 # and checked through the adapter before these were written.
@@ -59,24 +65,51 @@ ROW_COUNT = 957
 SEPTEMBER_2025 = 324.245
 NOVEMBER_2025 = 325.063
 
+# The three committed FX files' first dates, read once by hand from `app/data/reference/fx/`. These
+# are pinned because a *first* date is a fact about FRED's coverage rather than about when the file
+# was fetched (DEXUSEU begins with the euro's 1999 introduction); row counts and last dates are
+# floors for the opposite reason.
+FX_FIRST_DATE = {
+    "EUR": dt.date(1999, 1, 4),
+    "GBP": dt.date(1971, 1, 4),
+    "JPY": dt.date(1971, 1, 4),
+}
+# The earliest row count each file legitimately has. A rebuild moves these upward; a truncated or
+# half-fetched file moves them down, which is the failure worth catching.
+FX_MIN_ROWS = {"EUR": 6900, "GBP": 13900, "JPY": 13900}
+
+# Where the committed rates live, and the FRED id behind each — the ids the provenance headers must
+# name, spelled out here rather than imported so a header that stopped naming its source fails here.
+FX_ROOT = DEFAULT_REFERENCE_ROOT / "fx"
+FX_FRED_IDS = {"EUR": "DEXUSEU", "GBP": "DEXUSUK", "JPY": "DEXJPUS"}
+
 
 # --- helpers --------------------------------------------------------------------------
 
 
-def _bundle(tmp_path: Path, rows: str, *, series_id: str = CPI_SERIES_ID) -> Path:
+def _bundle(
+    tmp_path: Path,
+    rows: str,
+    *,
+    series_id: str = CPI_SERIES_ID,
+    filename: str = "cpi_us_monthly.csv",
+    header: str = "date,close",
+) -> Path:
     """Write a one-file bundle under ``tmp_path`` and return its root.
 
     The manifest records the SHA-256 of the bytes written here, so a test's refusal comes from the
-    rule it is about and not from the integrity check.
+    rule it is about and not from the integrity check. ``filename`` and ``header`` are parameters
+    because the FX tests reuse this helper for a rate file; the defaults keep every CPI call site
+    (which passes positionally) exactly as it was.
     """
-    payload = f"date,close\n{rows}" if rows else "date,close\n"
+    payload = f"{header}\n{rows}" if rows else f"{header}\n"
     raw = payload.encode()
-    (tmp_path / "cpi_us_monthly.csv").write_bytes(raw)
+    (tmp_path / filename).write_bytes(raw)
     manifest = {
         "generated_at": "2026-11-11T07:20:00+00:00",
         "series": {
             series_id: {
-                "file": "cpi_us_monthly.csv",
+                "file": filename,
                 "sha256": hashlib.sha256(raw).hexdigest(),
                 "source": "fred",
                 "fetched_at": "2026-11-11T07:20:00+00:00",
@@ -85,6 +118,11 @@ def _bundle(tmp_path: Path, rows: str, *, series_id: str = CPI_SERIES_ID) -> Pat
     }
     (tmp_path / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
     return tmp_path
+
+
+def _fx_bundle(tmp_path: Path, rows: str, *, pair: str = "jpyusd") -> Path:
+    """Write a one-pair FX bundle under ``tmp_path``, in the layout ``load_fx`` reads."""
+    return _bundle(tmp_path, rows, series_id=pair, filename=f"{pair}.csv")
 
 
 def _daily(nominal: float = 100.0) -> pd.Series[float]:
@@ -376,3 +414,198 @@ def test_cpi_series_warnings_are_derived_from_the_month_tuple() -> None:
     assert with_hole.warnings == (
         WARNING_CPI_MISSING_MONTH_TEMPLATE.format(month="2020-02-01", previous="2020-01-01"),
     )
+
+
+# --- the FX reference: the committed rates, in one stated direction -------------------
+#
+# The provenance header is asserted here, in the module that reads the loaders, rather than only in
+# ``test_offline_mode.py``: a file that explains itself lets a reader who finds ``jpyusd.csv``
+# alone learn that its numbers are yen per dollar.
+
+
+@pytest.mark.parametrize("currency", ["EUR", "GBP", "JPY"])
+def test_each_committed_fx_file_carries_a_direction_stating_provenance_header(
+    currency: str,
+) -> None:
+    """Three ``#`` lines naming the FRED id, the source URL and the fetch time, then a header."""
+    pair = currency.lower() + "usd"
+    path = FX_ROOT / f"{pair}.csv"
+    lines = path.read_text(encoding="utf-8").splitlines()
+
+    comments = [line for line in lines if line.startswith("#")]
+    assert len(comments) == 3
+    assert FX_FRED_IDS[currency] in comments[0]
+    assert "fred.stlouisfed.org" in comments[1]
+    assert "retrieved:" in comments[2]
+    assert lines[len(comments)] == "date,close"
+    # The direction is the file's own claim about units, and only the yen pair is the odd one out.
+    assert ("INVERTED" in comments[0]) is (currency == "JPY")
+
+
+@pytest.mark.parametrize("currency", ["EUR", "GBP", "JPY"])
+def test_each_committed_fx_file_loads_in_the_usd_per_foreign_convention(currency: str) -> None:
+    """The shape ``to_usd`` documents as its precondition, plus the direction pin (plan §8.1).
+
+    The *first* date is pinned exactly because it is a fact about FRED's coverage — ``DEXUSEU``
+    begins on the euro's first trading day — while the row count and the last date are floors: a
+    refetch legitimately extends them, so pinning them would turn every bundle rebuild red (unlike
+    CPI's 957, which is a fact about the calendar).
+    """
+    fx = load_fx(currency)
+
+    assert isinstance(fx, FxSeries)
+    assert fx.currency == currency
+    assert fx.pair == f"{currency.lower()}usd"
+    assert fx.values.name == fx.pair
+    assert fx.values.dtype == "float64"
+    assert fx.values.index.name == "date"
+    assert fx.values.index.is_monotonic_increasing
+    assert fx.values.index.is_unique
+    assert (fx.values > 0).all()
+    assert fx.start == FX_FIRST_DATE[currency]
+    assert len(fx.values) >= FX_MIN_ROWS[currency]
+    assert fx.end >= dt.date(2026, 11, 1)
+
+
+def test_the_rate_directions_are_what_distinguishes_a_usd_dax_from_a_yen_squared_nikkei() -> None:
+    """EUR ≈ 1.1 and GBP ≈ 1.3 USD per unit, while the yen is ≈ 0.0063 USD per yen.
+
+    This is the assertion that would catch the plan §2.6 trap: if ``load_fx`` handed back FRED's
+    published direction unchanged, ``JPY`` would be 158.23 and a converted Nikkei would be 158 times
+    *larger* than the yen one rather than 158 times smaller. The bands are wide on purpose — they
+    pin the order of magnitude and the direction, not today's fixing.
+    """
+    eur = float(load_fx("EUR").values.iloc[-1])
+    gbp = float(load_fx("GBP").values.iloc[-1])
+    jpy = float(load_fx("JPY").values.iloc[-1])
+
+    assert 0.8 < eur < 1.6
+    assert 0.8 < gbp < 2.0
+    assert 0.0 < jpy < 0.01
+    # The pair only inverts, and says so.
+    assert load_fx("JPY").inverted is True
+    assert load_fx("EUR").inverted is False
+    assert load_fx("GBP").inverted is False
+
+
+def test_the_pair_table_agrees_with_the_generator_that_wrote_the_files() -> None:
+    """``reference.py`` reads and ``build_reference_data.py`` writes; both must name the same pairs.
+
+    Two tables is one too many, but plan §7 keeps the analysis layer from importing a script, so the
+    agreement is pinned by a test: a FRED id or a direction captured in only one place would make
+    ``load_fx`` invert a file the generator wrote the other way round.
+    """
+    from scripts.build_reference_data import FX_PAIRS as WRITER_PAIRS
+
+    assert set(WRITER_PAIRS) == {pair.pair for pair in FX_PAIRS.values()}
+    for code, pair in FX_PAIRS.items():
+        fred_id, direction, _ = WRITER_PAIRS[pair.pair]
+        assert (pair.fred_id, pair.direction) == (fred_id, direction), code
+
+
+def test_the_jpy_file_holds_yen_per_dollar_while_the_loader_returns_dollars_per_yen() -> None:
+    """The file is FRED's direction and the loader's answer is the app's: both are asserted.
+
+    ``jpyusd.csv`` holding ``158.23`` is not a bug — inverting at *write* time would put a derived
+    number in a file whose header names FRED as its source. The inversion belongs at load, and this
+    pins both halves so neither side can be "fixed" alone.
+    """
+    lines = (FX_ROOT / "jpyusd.csv").read_text(encoding="utf-8").splitlines()
+    on_disk = float(lines[-1].split(",")[1])
+
+    assert on_disk > 100.0
+    assert float(load_fx("JPY").values.iloc[-1]) == pytest.approx(1.0 / on_disk, rel=1e-12)
+
+
+def test_a_converted_nikkei_is_smaller_than_the_yen_one_and_not_yen_squared() -> None:
+    """The end-to-end direction check: 20 000 yen at ≈0.00632 is ≈126 dollars, not ≈3 164 000.
+
+    Driven through the committed rate rather than a hand-built one so the *pair of real files* is
+    what is proved together; the exact 0.00625 arithmetic is ``test_analysis_adjust.py``'s.
+    """
+    yen_prices = pd.Series(
+        [20000.0],
+        index=pd.DatetimeIndex([dt.date(2026, 11, 5)], name="date"),
+        dtype="float64",
+        name="nikkei_225",
+    )
+    rate = float(load_fx("JPY").values.loc[pd.Timestamp(dt.date(2026, 11, 5))])
+
+    usd = to_usd(yen_prices, load_fx("JPY").values, quote_currency="JPY")
+
+    assert float(usd.iloc[0]) == pytest.approx(20000.0 * rate, rel=1e-12)
+    assert 50.0 < float(usd.iloc[0]) < 300.0
+
+
+def test_an_unknown_currency_is_refused_by_name() -> None:
+    """No committed rate means no conversion, and the message says which pairs do exist."""
+    with pytest.raises(ReferenceDataError, match=r"CHF.*EUR, GBP, JPY"):
+        load_fx("CHF")
+
+
+def test_usd_is_refused_rather_than_answered_with_a_series_of_ones() -> None:
+    """A 1.0 rate invites a caller to align and multiply by it; the base currency has no rate."""
+    with pytest.raises(ReferenceDataError, match="base currency"):
+        load_fx("USD")
+
+
+def test_the_currency_lookup_is_case_insensitive() -> None:
+    """``"eur"`` and ``"EUR"`` are the same request: an ISO code is not case-sensitive input."""
+    assert load_fx("eur").pair == "eurusd"
+
+
+def test_a_tampered_fx_file_is_refused_by_the_checksum(tmp_path: Path) -> None:
+    """The FX manifest is checked exactly like the bundle's, because it is the same reader."""
+    root = _fx_bundle(tmp_path, "2020-01-02,158.23\n")
+    (root / "jpyusd.csv").write_bytes(b"date,close\n2020-01-02,1.0\n")
+
+    with pytest.raises(BundledDataError, match="checksum mismatch"):
+        load_fx("JPY", source=BundledSource(root))
+
+
+def test_an_unbuilt_fx_bundle_is_refused(tmp_path: Path) -> None:
+    """No FX manifest is the state of a checkout before ``--fx`` has been run; say so."""
+    with pytest.raises(BundledDataError, match="no bundle at"):
+        load_fx("JPY", source=BundledSource(tmp_path))
+
+
+def test_an_fx_manifest_without_the_pair_is_refused(tmp_path: Path) -> None:
+    """The bundle names other series and not this pair: no entry, no rate."""
+    root = _bundle(tmp_path, "2020-01-02,1.10\n", series_id="eurusd")
+
+    with pytest.raises(ValueError, match="not in the bundled manifest"):
+        load_fx("JPY", source=BundledSource(root))
+
+
+def test_a_non_positive_rate_is_reached_by_the_validator() -> None:
+    """The positivity rule for a rate, driven directly: the adapter drops such a row first."""
+    values = pd.Series(
+        [158.23, 0.0],
+        index=pd.DatetimeIndex([dt.date(2020, 1, 2), dt.date(2020, 1, 3)], name="date"),
+        dtype="float64",
+        name="jpyusd",
+    )
+
+    with pytest.raises(ReferenceDataError, match=r"jpyusd.*2020-01-03 is 0\.0"):
+        _require_positive(values, series_id="jpyusd", consequence="a rate must be positive")
+
+
+def test_an_empty_fx_file_propagates_the_adapters_refusal(tmp_path: Path) -> None:
+    """Every row unusable parses to no points, which is the adapter's verdict rather than ours."""
+    root = _fx_bundle(tmp_path, "2020-01-02,0\n")
+
+    with pytest.raises(SourceEmpty):
+        load_fx("JPY", source=BundledSource(root))
+
+
+def test_the_bundle_manifest_still_names_only_the_registry_and_cpi() -> None:
+    """The one line that makes D11 safe: FX is in neither the registry nor the bundle manifest.
+
+    Asserted here so a future "just add the pairs to the manifest" edit fails in the milestone
+    that would make it, rather than as an unrelated count assertion in ``test_offline_mode.py``.
+    """
+    from app.ingest.registry import load_registry
+
+    manifest = json.loads((DEFAULT_REFERENCE_ROOT / "manifest.json").read_text(encoding="utf-8"))
+
+    assert set(manifest["series"]) == {*load_registry().ids, CPI_SERIES_ID}
