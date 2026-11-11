@@ -13,12 +13,25 @@ NPM := npm
 FE_DIR := --prefix frontend
 FE_RUN := $(NPM) $(FE_DIR) run
 
-.PHONY: setup typecheck lint test
+# Defaults mirror DEFAULT_HOST/DEFAULT_PORT in backend/app/config.py; override with
+# `PORT=9000 make run`.
+HOST ?= 127.0.0.1
+PORT ?= 8000
+
+.PHONY: setup build run typecheck lint test
 
 # Install both environments from their committed lockfiles.
 setup:
 	$(UV) sync $(UV_DIR) $(UV_FLAGS)
 	$(NPM) $(FE_DIR) install
+
+# Produce frontend/dist for the FastAPI process to serve.
+build:
+	$(FE_RUN) build
+
+# One command: build the frontend, then serve both halves from one uvicorn process.
+run: build
+	$(UV_RUN) uvicorn app.main:app --host $(HOST) --port $(PORT)
 
 # Static types over the app and the tests. The frontend half runs first so a
 # broken JS/TS config fails before the slower Python pass.
