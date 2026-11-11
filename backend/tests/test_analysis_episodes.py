@@ -1,4 +1,4 @@
-"""Tests for drawdown, the underwater curve and percentage-threshold crash episodes.
+"""Tests for drawdown, the underwater curve and both crash-episode definitions.
 
 Every series here is hand-built on **consecutive calendar days**, so the day arithmetic is exact
 and ``step`` and ``day`` coincide where the plan's §8.1 numbers say they should; the one fixture
@@ -21,28 +21,44 @@ to "fix" later in a way that breaks the phase's promise:
   ``peak_to_trough_days + trough_to_recovery_days`` for a recovered episode. The weekend-gap test
   is the tripwire for an implementation that counts steps.
 
-M6 appends the volatility-scaled episode tests to this file.
+The volatility-scaled sections at the end add the phase's second pin: **the yardstick is the
+series' own trailing volatility**, so the same fall that is a crash for bitcoin is nothing for a
+bond series. Those fixtures are built from *designed log returns* (:func:`_returns_series`) rather
+than listed prices, so the annualised volatility of a prefix is a closed-form number the test
+writes down itself (:func:`_alternating_vol`) instead of a number read off the implementation — a
+wrong window, ``ddof`` or annualisation in the code cannot make such a test agree with itself.
+Every volatile prefix alternates ``+up, -down`` with ``up > down``, so each up-tick is a *strict*
+new high: with a symmetric zig-zag the peak would sit on an equal high, clause 2 would keep the
+earliest one, and the threshold would be read from a window the fixture did not intend.
 """
 
 from __future__ import annotations
 
 import datetime as dt
 import itertools
+import math
 
+import numpy as np
 import pandas as pd
 import pytest
 from pandas.testing import assert_series_equal
 
 from app.analysis.episodes import (
     DEFAULT_CRASH_THRESHOLDS,
+    DEFAULT_VOLATILITY_K,
     FALLBACK_CRASH_THRESHOLD,
+    SESSIONS_PER_YEAR,
+    VOLATILITY_WINDOW,
     Episode,
     current_drawdown,
     deepest_drawdown,
     default_threshold,
     drawdown,
     episodes,
+    episodes_by_volatility,
+    volatility_thresholds,
 )
+from app.analysis.settings import SeriesView
 from app.ingest.registry import ASSET_CLASSES, load_registry
 
 # A Thursday, so consecutive days walk through a weekend inside a five-point fixture.
@@ -78,6 +94,113 @@ def _two_cycles() -> pd.Series[float]:
     need.
     """
     return _series([100.0, 120.0, 90.0, 60.0, 130.0, 140.0, 100.0, 120.0])
+
+
+def _returns_series(returns: list[float], name: str = "sp500") -> pd.Series[float]:
+    """Return prices whose successive log returns are exactly ``returns``.
+
+    Built as ``100 * exp(cumsum(returns))`` with a leading ``100.0``, so ``log(prices).diff()``
+    recovers the designed returns to ~1e-16 and a fixture's volatility is a number this file can
+    compute in closed form rather than read back off the implementation.
+    """
+    path = np.concatenate(([0.0], np.cumsum(np.asarray(returns, dtype="float64"))))
+    return _series((100.0 * np.exp(path)).tolist(), name=name)
+
+
+def _alternating(count: int, up: float, down: float) -> list[float]:
+    """Return ``count`` of each of ``+up`` then ``-down`` as log returns, with ``up > down``.
+
+    ``up > down`` is load-bearing: every up-tick is then a *strict* new high, so the running peak
+    is always the most recent up-tick. A symmetric zig-zag would return to the same price, and
+    docstring clause 2 keeps the *earliest* equal high — which would put the peak inside the warm-up
+    and make a fixture pass for the wrong reason. The threshold-arithmetic tests, which care only
+    about the rolling stdev and never about a peak, use :func:`_zigzag` instead.
+    """
+    assert up > down, "up must exceed down, or the peak stops advancing"
+    return [value for _ in range(count) for value in (up, -down)]
+
+
+def _zigzag(count: int, step: float) -> list[float]:
+    """Return ``count`` of each of ``+step`` then ``-step``: a symmetric window with zero mean.
+
+    For the tests that pin the *stdev arithmetic* only. Its deviations from the mean are all
+    ``±step``, so the ``ddof=1`` annualised value is a closed-form number. It is deliberately not
+    used by any episode fixture: a symmetric zig-zag returns to the same price, so the earliest
+    equal high wins and the peak may land inside the warm-up.
+    """
+    return [value for _ in range(count) for value in (step, -step)]
+
+
+def _alternating_vol(up: float, down: float) -> float:
+    """Return the annualised sample stdev of an ``_alternating`` prefix, written out by hand.
+
+    A window of ``_alternating(126, up, down)`` holds equal numbers of ``+up`` and ``-down``, so
+    its mean return is ``(up - down) / 2`` and each observation is that mean plus or minus
+    ``(up + down) / 2``. The deviations are therefore all ``±(up + down) / 2``, the sum of squares
+    is ``252 * ((up + down) / 2) ** 2``, and the ``ddof=1`` sample variance is that over ``251``.
+    Annualising multiplies by ``sqrt(252)``. Nothing here calls pandas, so this is an independent
+    formula rather than a mirror of :func:`volatility_thresholds`.
+    """
+    deviations = (up + down) / 2.0
+    return math.sqrt(VOLATILITY_WINDOW * deviations**2 / (VOLATILITY_WINDOW - 1)) * math.sqrt(
+        SESSIONS_PER_YEAR
+    )
+
+
+def _calm_returns(up: float, down: float) -> list[float]:
+    """Return one full window of designed calm: 252 alternating returns plus a closing up-tick."""
+    return [*_alternating(VOLATILITY_WINDOW // 2, up, down), up]
+
+
+def _volatile_prefix(up: float, down: float) -> pd.Series[float]:
+    """Return a 254-row series whose only measurable threshold sits on its final (peak) row.
+
+    ``_calm_returns`` gives 253 returns, and the series carries a leading ``100.0``, so it holds 254
+    observations: the first 252 are warm-up, and row 253 is both the first date with a full window
+    behind it and — because every up-tick is a strict new high — the running peak. A fall planted
+    after this prefix is therefore judged against the designed volatility and nothing else.
+    """
+    return _returns_series(_calm_returns(up, down))
+
+
+def _calm_prices(start: float, up: float, down: float) -> list[float]:
+    """Return the price path of one designed-calm window beginning at ``start``.
+
+    The prices rather than the returns, so a caller can splice several windows and the designed
+    falls between them into one series.
+    """
+    prices = [start]
+    for log_return in _calm_returns(up, down):
+        prices.append(prices[-1] * math.exp(log_return))
+    return prices[1:]
+
+
+def _fall_series(prefix: pd.Series[float], fall: float) -> pd.Series[float]:
+    """Return ``prefix`` followed by exactly one fall of ``fall`` from its last (peak) price.
+
+    Appended as a price ratio rather than a log return so ``depth`` is the designed fraction
+    ``fall``; the single appended row is the trough and the series then ends, leaving the episode
+    open — which is all the depth and the start rule need.
+    """
+    peak = float(prefix.iloc[-1])
+    return _series([float(value) for value in prefix.tolist()] + [peak * (1.0 - fall)])
+
+
+def _fall_ladder(falls: list[float], up: float, down: float) -> pd.Series[float]:
+    """Return a calm window, each fall in ``falls``, then a recovery and a calm window.
+
+    The calm window between two falls is what makes the ladder monotone in ``K``: without it the
+    recovery jump would land inside the next peak's 252-return window and inflate that peak's
+    threshold, so a deeper fall would sit against a looser yardstick and the counts would stop
+    decreasing. Each fall is exactly as designed and recovers to its own peak, so every episode is
+    recovered and each peak's window is pure calm.
+    """
+    prices = [100.0, *_calm_prices(100.0, up, down)]
+    for fall in falls:
+        peak = prices[-1]
+        prices.extend([peak * (1.0 - fall), peak])
+        prices.extend(_calm_prices(peak, up, down))
+    return _series(prices)
 
 
 # --- the canonical series: the plan's §8.1 answers ------------------------------------
@@ -388,6 +511,260 @@ def test_episodes_leaves_its_input_unchanged_and_is_deterministic() -> None:
 
     first = episodes(values, threshold=THRESHOLD)
     second = episodes(values, threshold=THRESHOLD)
+
+    assert_series_equal(values, before)
+    assert first == second
+    assert all(isinstance(episode, Episode) for episode in first)
+
+
+# --- volatility thresholds: the arithmetic and its warm-up ----------------------------
+#
+# A calm prefix of alternating ±1 % log returns has a closed-form annualised stdev of
+# 0.01 * sqrt(252 / 251) * sqrt(252) ≈ 0.1590610; the top of this section computes it by hand
+# rather than asking pandas, so a wrong window, ddof or annualisation cannot agree with itself.
+CALM = 0.01
+# The annualised stdev of an alternating ±CALM window: every deviation from the zero mean is ±CALM,
+# so the ddof=1 sample variance over 252 returns is 252 * CALM**2 / 251, annualised by sqrt(252).
+CALM_ANNUALISED_VOL = (
+    CALM * math.sqrt(VOLATILITY_WINDOW / (VOLATILITY_WINDOW - 1)) * math.sqrt(SESSIONS_PER_YEAR)
+)
+
+
+def test_volatility_thresholds_has_the_hand_computed_annualised_value() -> None:
+    """``iloc[252]`` is ``0.01 * sqrt(252/251) * sqrt(252)``, and the tail is that constant."""
+    values = _returns_series(_zigzag(150, CALM))
+
+    thresholds = volatility_thresholds(values, k=1.0)
+
+    assert float(thresholds.iloc[252]) == pytest.approx(CALM_ANNUALISED_VOL, rel=1e-12)
+    assert float(thresholds.iloc[-1]) == pytest.approx(CALM_ANNUALISED_VOL, rel=1e-12)
+    # Every alternating window is the same window, so a per-date threshold cannot drift.
+    assert float(thresholds.iloc[252:].max() - thresholds.iloc[252:].min()) == 0.0
+
+
+def test_volatility_thresholds_warm_up_shape_is_nan_then_defined() -> None:
+    """252 leading ``NaN``s — one per warm-up observation — then one value per remaining date."""
+    values = _returns_series(_zigzag(150, CALM))
+
+    thresholds = volatility_thresholds(values)
+
+    assert int(thresholds.isna().sum()) == VOLATILITY_WINDOW
+    assert int(thresholds.notna().sum()) == len(values) - VOLATILITY_WINDOW
+    assert len(thresholds) == len(values)
+    assert list(thresholds.index) == list(values.index)
+    assert thresholds.index.name == "date"
+    assert thresholds.name == "sp500"
+    assert thresholds.dtype == "float64"
+
+
+def test_volatility_thresholds_scales_linearly_in_k() -> None:
+    """``k`` is a plain multiplier: doubling it doubles every defined threshold, exactly."""
+    values = _returns_series(_zigzag(150, CALM))
+
+    single = volatility_thresholds(values, k=1.0)
+    doubled = volatility_thresholds(values, k=2.0)
+
+    assert_series_equal(doubled.iloc[VOLATILITY_WINDOW:], single.iloc[VOLATILITY_WINDOW:] * 2.0)
+
+
+def test_an_empty_series_has_no_volatility_thresholds() -> None:
+    """Nothing to measure is a caller error: the refusal names "empty", like the curve functions."""
+    with pytest.raises(ValueError, match="empty"):
+        volatility_thresholds(_series([]))
+    with pytest.raises(ValueError, match="empty"):
+        episodes_by_volatility(_series([]))
+
+
+@pytest.mark.parametrize("k", [0.0, -1.5, float("nan"), float("inf")])
+def test_a_multiplier_that_is_not_finite_and_positive_is_refused(k: float) -> None:
+    """``k=0`` asks for no yardstick and ``k<0`` for a *rise*: both are caller bugs naming ``k``."""
+    with pytest.raises(ValueError, match="k="):
+        volatility_thresholds(_series([100.0, 70.0]), k=k)
+
+
+def test_a_series_too_short_to_measure_has_no_thresholds_and_no_episodes() -> None:
+    """252 returns need 253 prices: a shorter series is *not measurable*, not an error."""
+    values = _returns_series(_zigzag(VOLATILITY_WINDOW // 2, CALM))
+
+    thresholds = volatility_thresholds(values, k=1.0)
+
+    assert len(values) == VOLATILITY_WINDOW + 1  # the last row is the first measurable date
+    assert float(thresholds.iloc[-1]) == pytest.approx(CALM_ANNUALISED_VOL, rel=1e-12)
+    # One row shorter and there is no full window anywhere in the series.
+    stunted = values.iloc[:-1]
+    assert bool(volatility_thresholds(stunted).isna().all())
+    assert episodes_by_volatility(stunted) == []
+
+
+# --- the warm-up rule: no peak, no threshold, no episode ------------------------------
+#
+# The pair of tests below is what makes the rule assertable: the *same* 50 % fall yields nothing
+# inside the warm-up and one episode after it, so a passing test cannot be explained by the fall
+# being too small.
+
+
+def test_a_fall_inside_the_warm_up_starts_no_episode() -> None:
+    """The peak has no measurable volatility behind it, so nothing can be compared to it."""
+    values = _returns_series(_alternating(50, 0.02, 0.01))
+
+    assert int(volatility_thresholds(values).isna().sum()) == len(values)
+    assert episodes_by_volatility(_fall_series(values, 0.5)) == []
+
+
+def test_the_same_fall_after_a_settling_prefix_starts_one_episode() -> None:
+    """Only the warm-up differed: this is the other half of the rule, and it must fire."""
+    found = episodes_by_volatility(_fall_series(_volatile_prefix(0.02, 0.01), 0.5))
+
+    assert len(found) == 1
+    assert found[0].depth == pytest.approx(-0.5, rel=1e-12)
+
+
+# --- zero volatility never triggers (§8.1) --------------------------------------------
+
+
+def test_a_flat_series_has_a_zero_threshold_and_starts_no_episode() -> None:
+    """No yardstick means no episode — not "the fall of 50 % was nevertheless a crash"."""
+    values = _series([100.0] * 300 + [50.0])
+
+    thresholds = volatility_thresholds(values)
+
+    assert float(thresholds.iloc[260]) == 0.0
+    assert float(thresholds.iloc[-2]) == 0.0
+    assert episodes_by_volatility(values) == []
+    # The percentage definition disagrees, which is the point: it needs no yardstick to fire.
+    assert len(episodes(values, threshold=THRESHOLD)) == 1
+
+
+# --- the milestone's headline: one yardstick for every asset class --------------------
+
+
+def test_the_same_yardstick_judges_a_sleepy_and_a_wild_series() -> None:
+    """0.9 sigma is nothing and 1.1 sigma is a crash for *both*: one ``k``, mirrored verdicts."""
+    sleepy = _volatile_prefix(0.0013, 0.0012)
+    wild = _volatile_prefix(0.032, 0.030)
+
+    sleepy_sigma = _alternating_vol(0.0013, 0.0012)
+    wild_sigma = _alternating_vol(0.032, 0.030)
+    # The two volatilities differ by a factor of ~25, so "same yardstick" is not a coincidence here.
+    assert wild_sigma > 20.0 * sleepy_sigma
+
+    for prefix, sigma in ((sleepy, sleepy_sigma), (wild, wild_sigma)):
+        threshold = DEFAULT_VOLATILITY_K * sigma
+        just_short = episodes_by_volatility(_fall_series(prefix, 0.9 * threshold))
+        just_past = episodes_by_volatility(_fall_series(prefix, 1.1 * threshold))
+
+        assert just_short == [], f"a 0.9 sigma fall is not a crash at k={DEFAULT_VOLATILITY_K}"
+        assert len(just_past) == 1
+        assert just_past[0].depth == pytest.approx(-1.1 * threshold, rel=1e-12)
+
+
+def test_the_percentage_definition_ignores_scale_where_the_volatility_one_does_not() -> None:
+    """The proof the headline needs: a 15 % fall is a crash for bonds and nothing for bitcoin."""
+    sleepy = _fall_series(_volatile_prefix(0.0013, 0.0012), 0.15)
+    wild = _fall_series(_volatile_prefix(0.032, 0.030), 0.15)
+
+    # The flat 20 % is blind to scale: neither series falls far enough, whatever its volatility.
+    assert episodes(sleepy, threshold=THRESHOLD) == []
+    assert episodes(wild, threshold=THRESHOLD) == []
+    # Its own volatility separates them: 15 % is 7.5 sigma for bonds and 0.3 sigma for bitcoin.
+    assert len(episodes_by_volatility(sleepy)) == 1
+    assert episodes_by_volatility(wild) == []
+
+
+# --- K monotonicity (R9) -------------------------------------------------------------
+
+
+def test_the_episode_count_decreases_strictly_as_k_rises() -> None:
+    """Falls at 1.5, 2.5 and 3.5 sigma drop out one at a time: ``[3, 2, 1, 0]``.
+
+    Strictly decreasing rather than merely non-increasing, so a flipped comparison — which would
+    make the counts *increase* — fails here instead of passing a one-sided assertion.
+    """
+    sigma = _alternating_vol(0.02, 0.01)
+    values = _fall_ladder([1.5 * sigma, 2.5 * sigma, 3.5 * sigma], up=0.02, down=0.01)
+
+    counts = [len(episodes_by_volatility(values, k=k)) for k in (1, 2, 3, 4)]
+
+    assert counts == [3, 2, 1, 0]
+
+
+# --- the threshold is read at the peak, not at each observation ----------------------
+
+
+def test_a_wild_mid_fall_does_not_un_fire_the_episode() -> None:
+    """The at-peak reading: volatility *inside* the fall cannot change the threshold judging it.
+
+    A per-observation implementation would re-read a soaring threshold mid-crash and drop this
+    episode, which is why the test exists: it is the distinguishing case between the two readings.
+    """
+    prefix = _volatile_prefix(0.02, 0.01)
+    peak = float(prefix.iloc[-1])
+    trough = peak * (1.0 - 2.0 * _alternating_vol(0.02, 0.01))
+    # ±40 % daily swings on the way down, all still below the peak, so the episode stays open.
+    prices = [*prefix.tolist(), trough * math.exp(0.4), trough, trough * math.exp(0.4), trough]
+
+    found = episodes_by_volatility(_series(prices))
+
+    assert len(found) == 1
+    assert found[0].depth == pytest.approx(-2.0 * _alternating_vol(0.02, 0.01), rel=1e-12)
+
+
+# --- switching definitions never touches the episode fields --------------------------
+
+
+def test_both_definitions_return_equal_episodes_when_each_fires() -> None:
+    """Same ``Episode`` records, so a view can switch ``crash`` without the table changing shape.
+
+    Exact equality rather than field-by-field comparison: ``Episode`` is frozen and
+    ``_make_episode`` is its only constructor, so equality is what proves the two paths agree on
+    every field at once.
+    """
+    values = _fall_series(_volatile_prefix(0.0013, 0.0012), 0.20)
+
+    by_percentage = episodes(values, threshold=0.10)
+    by_volatility = episodes_by_volatility(values)
+
+    assert by_percentage == by_volatility
+    assert len(by_volatility) == 1
+
+
+# --- the remaining clauses hold on the volatility path too ---------------------------
+
+
+def test_two_cycles_on_the_volatility_path_reset_and_satisfy_the_invariant() -> None:
+    """Peak reset, non-overlap and the interval invariant are the shared scan's, not one path's."""
+    sigma = _alternating_vol(0.02, 0.01)
+    values = _fall_ladder([3.0 * sigma, 3.0 * sigma], up=0.02, down=0.01)
+
+    found = episodes_by_volatility(values)
+
+    assert len(found) == 2
+    assert all(episode.recovered for episode in found)
+    assert all(
+        episode.recovery_date is not None
+        and episode.trough_to_recovery_days is not None
+        and episode.underwater_days == episode.peak_to_trough_days + episode.trough_to_recovery_days
+        for episode in found
+    )
+    assert all(
+        earlier.recovery_date is not None and earlier.recovery_date <= later.peak_date
+        for earlier, later in itertools.pairwise(found)
+    )
+
+
+def test_the_default_k_is_the_one_the_view_carries() -> None:
+    """One source of truth: M12 must not be able to resolve a different number from the module's."""
+    assert DEFAULT_VOLATILITY_K == 1.5
+    assert SeriesView().volatility_k == DEFAULT_VOLATILITY_K
+
+
+def test_the_volatility_path_leaves_its_input_unchanged_and_is_deterministic() -> None:
+    """No mutation of the caller's series, and the same list twice: pure by construction."""
+    values = _fall_series(_volatile_prefix(0.02, 0.01), 0.5)
+    before = values.copy(deep=True)
+
+    first = episodes_by_volatility(values)
+    second = episodes_by_volatility(values)
 
     assert_series_equal(values, before)
     assert first == second
