@@ -1,21 +1,30 @@
-"""The ingest command line: ``verify`` today, ``refresh`` and ``health`` in later milestones.
+"""The ingest command line: ``refresh``, ``health`` and ``verify`` (plan §6.3).
 
-Phase 2's contract (§6.3) is ``python -m app.ingest.cli <command>``. Only ``verify`` exists at
-this milestone; the subparser structure is in place so the later commands register themselves
-without restructuring anything.
+Three commands, one per question an operator asks:
 
-``verify`` exists because "each symbol was fetched and verified" should be a command rather
-than a claim. It loads the registry, seeds the ``series`` table, fetches every entry through
-its own source priority and prints one row per series — including the ones that failed, which
-is the whole point of the table.
+* ``verify`` — "was each symbol fetched and verified?" It loads the registry, seeds the
+  ``series`` table, fetches every entry through its own source priority and prints one row per
+  series, including the ones that failed, which is the whole point of the table. It writes no
+  observations: writing bars with no health record is the half-state ``refresh_runs`` exists to
+  prevent, and seeding ``series`` is metadata, not data.
+* ``refresh`` — "bring the database up to date." The decisions live in
+  :mod:`app.ingest.refresh`; this module owns the flags, the wiring (registry, database, HTTP
+  client, sources) and the progress printer that turns a :class:`~app.ingest.refresh.RefreshEvent`
+  into one line on stdout.
+* ``health`` — "what do we actually hold?" A read-only left join of the registry against
+  ``series_health`` and ``series_flag``, so a series that never landed still prints a row. It
+  opens the database but never initialises it: a table of nothing is not a health report, so a
+  database without a schema is a run-level failure naming ``make ingest``.
 
 Two boundaries this module holds:
 
-* **It writes no observations.** ``refresh`` owns persistence (M6); writing bars here would
-  create a table of prices with no health record, which is the half-state ``refresh_runs``
-  exists to prevent. Seeding ``series`` is metadata, not data.
 * **A per-series failure is not a run failure.** Exit is non-zero only when the run itself
-  could not proceed: an invalid registry or an unusable database.
+  could not proceed: an invalid registry, an unknown ``--only`` slug, or an unusable database.
+  §6.3 makes that explicit, and it is what "tolerates per-series failure" means.
+* **The source walk is not defined here.** :func:`app.ingest.refresh.walk_priority` owns it and
+  is imported back, so ``verify`` and ``refresh`` can never disagree about why a series failed.
+  M5's local copy of the flag vocabulary is gone for the same reason: the names are now aliases
+  of :mod:`app.ingest.health`'s, which owns the closed set.
 """
 
 from __future__ import annotations
@@ -33,6 +42,34 @@ from typing import TextIO
 
 from app.config import settings
 from app.db import connect, init_db
+from app.ingest import store
+
+# Six flag names are re-exported rather than used: ``verify`` no longer decides them itself (it
+# delegates to ``health.basis_flags``, now the single definition of each rule), but its report and
+# the tests that pin the vocabulary still read them from here. ``__all__`` below is what marks
+# them as re-exports, so the relocation cannot silently leave dead imports behind.
+from app.ingest.health import (
+    FLAG_ALL_SOURCES_FAILED,
+    FLAG_PRICE_ONLY,
+    FLAG_SHORT_HISTORY,
+    FLAG_TRUNCATED_SOURCE,
+    FLAG_UNVERIFIED,
+    FLAG_YIELD_SERIES,
+    basis_flags,
+)
+from app.ingest.refresh import (
+    DEFAULT_MAX_SECONDS,
+    EVENT_SERIES_DONE,
+    EVENT_SERIES_FAILED,
+    EVENT_SERIES_START,
+    OUTCOME_OK,
+    Attempt,
+    RefreshError,
+    RefreshEvent,
+    RefreshSummary,
+    run_refresh,
+    walk_priority,
+)
 from app.ingest.registry import (
     DEFAULT_REGISTRY_PATH,
     Registry,
@@ -41,52 +78,49 @@ from app.ingest.registry import (
     load_registry,
     seed_series,
 )
+from app.ingest.store import SeriesHealth
 from app.sources import build_sources
-from app.sources.base import Source, SourceEmpty, SourceSeries, SourceUnavailable
+from app.sources.base import Basis, Measure, Source, SourceSeries
 from app.sources.fred import API_KEY_ENV as FRED_API_KEY_ENV
 from app.sources.http import HttpClient, build_client
 
+__all__ = [
+    "EXIT_OK",
+    "EXIT_RUN_FAILED",
+    "FLAG_ALL_SOURCES_FAILED",
+    "FLAG_PRICE_ONLY",
+    "FLAG_SHORT_HISTORY",
+    "FLAG_TRUNCATED_SOURCE",
+    "FLAG_UNVERIFIED",
+    "FLAG_YIELD_SERIES",
+    "Attempt",
+    "HealthRow",
+    "VerifyRow",
+    "build_parser",
+    "collect_health",
+    "format_health_table",
+    "format_notes",
+    "format_summary",
+    "format_table",
+    "main",
+    "print_progress",
+    "render_health_report",
+    "render_report",
+    "render_summary",
+    "run_verify",
+    "verify_flags",
+]
+
 EXIT_OK = 0
 EXIT_RUN_FAILED = 2
-
-# The flag vocabulary of plan §6.2, as far as it is decidable from one SourceSeries. M5's
-# app/ingest/health.py becomes the owner of this set; until then it is a local copy, pinned by
-# a test, so that a typo cannot quietly invent a flag the UI will never know how to render.
-FLAG_ALL_SOURCES_FAILED = "all_sources_failed"
-FLAG_PRICE_ONLY = "price_only"
-FLAG_SHORT_HISTORY = "short_history"
-FLAG_TRUNCATED_SOURCE = "truncated_source"
-FLAG_UNVERIFIED = "unverified"
-FLAG_YIELD_SERIES = "yield_series"
 
 # Ground truth for "how many years is this series", close enough for a threshold of whole
 # years: 4 439 daily rows of BTC is 11.9 years, not 12.2.
 DAYS_PER_YEAR = 365.25
 
-# Attempt outcomes, as printed in ``--json``. ``skipped`` means the source had no symbol for
-# the series, so it was never asked; that is not a failure of the source.
-OUTCOME_OK = "ok"
-OUTCOME_UNAVAILABLE = "unavailable"
-OUTCOME_EMPTY = "empty"
-OUTCOME_ERROR = "error"
-OUTCOME_SKIPPED = "skipped"
-
 # Missing values in the table. ASCII only, because a box-drawing dash turns into mojibake in
 # exactly the terminal someone is using to diagnose a data problem.
 MISSING = "-"
-
-
-@dataclass(frozen=True)
-class Attempt:
-    """One source's turn at one series, whether it answered or not."""
-
-    source: str
-    outcome: str
-    error: str = ""
-
-    def as_dict(self) -> dict[str, str]:
-        """Render the attempt for the JSON form of the report."""
-        return {"source": self.source, "outcome": self.outcome, "error": self.error}
 
 
 @dataclass(frozen=True)
@@ -144,14 +178,14 @@ def run_verify(
     ``sources`` is injected so the structure of ``verify`` can be tested offline against fake
     adapters. ``min_years`` overrides every entry's own threshold when it is given.
 
-    The walk mirrors what ``refresh`` will do (M6), deliberately: ``SourceUnavailable`` falls
-    through to the next source, ``SourceEmpty`` is recorded and the walk continues, and any
-    other exception ends this series' walk as a failure. Nothing is written to the database.
+    The walk is :func:`app.ingest.refresh.walk_priority` — the same function ``refresh`` uses,
+    so the two commands cannot disagree about why a series failed. Nothing is written to the
+    database beyond the series table the command already seeded.
     """
     rows: list[VerifyRow] = []
     for entry in registry.entries:
         threshold = entry.min_years if min_years is None else min_years
-        series, attempts = _walk_priority(entry, sources)
+        series, attempts = walk_priority(entry, sources)
         row = _build_row(entry, series=series, attempts=attempts, threshold=threshold)
         rows.append(row)
     return rows
@@ -271,6 +305,89 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="PATH",
         help="database to seed the series table in (default: the configured DB_PATH)",
     )
+
+    refresh = subparsers.add_parser(
+        "refresh",
+        help="bring the stored series up to date and print progress per series",
+        description=(
+            "Refresh every registry series, incrementally where possible, and record the run. "
+            "A per-series failure is printed and recorded but does not fail the run."
+        ),
+    )
+    refresh.add_argument(
+        "--full",
+        action="store_true",
+        help="re-fetch every series' whole history instead of appending since the last date",
+    )
+    refresh.add_argument(
+        "--force",
+        action="store_true",
+        help="refresh even a series whose last successful refresh is inside the TTL",
+    )
+    refresh.add_argument(
+        "--only",
+        default=None,
+        metavar="SLUG",
+        help="refresh one registry series by slug instead of all of them",
+    )
+    refresh.add_argument(
+        "--offline",
+        action="store_true",
+        help="resolve every series from the bundled dataset; no HTTP source may answer",
+    )
+    refresh.add_argument(
+        "--max-seconds",
+        type=float,
+        default=DEFAULT_MAX_SECONDS,
+        metavar="N",
+        help=(
+            "stop cleanly between series after this many seconds, leaving the rest for the next "
+            f"run (default: {DEFAULT_MAX_SECONDS:g}; 0 means no limit)"
+        ),
+    )
+    refresh.add_argument(
+        "--registry",
+        type=Path,
+        default=None,
+        metavar="PATH",
+        help=f"registry file to read (default: {DEFAULT_REGISTRY_PATH})",
+    )
+    refresh.add_argument(
+        "--db",
+        type=Path,
+        default=None,
+        metavar="PATH",
+        help="database to refresh (default: the configured DB_PATH)",
+    )
+
+    health = subparsers.add_parser(
+        "health",
+        help="print one row per registry series with what is actually stored",
+        description=(
+            "Read the stored health record and flags for every registry series, in registry "
+            "order, including series that never landed. Read-only."
+        ),
+    )
+    health.add_argument(
+        "--json",
+        action="store_true",
+        dest="as_json",
+        help="print the rows as JSON instead of a table",
+    )
+    health.add_argument(
+        "--registry",
+        type=Path,
+        default=None,
+        metavar="PATH",
+        help=f"registry file to read (default: {DEFAULT_REGISTRY_PATH})",
+    )
+    health.add_argument(
+        "--db",
+        type=Path,
+        default=None,
+        metavar="PATH",
+        help="database to read (default: the configured DB_PATH)",
+    )
     return parser
 
 
@@ -280,7 +397,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parser.parse_args(argv)
     if args.command == "verify":
         return _verify_command(args, parser=parser, out=sys.stdout, err=sys.stderr)
-    # Unreachable while ``verify`` is the only subparser; kept explicit so a future command
+    if args.command == "refresh":
+        return _refresh_command(args, parser=parser, out=sys.stdout, err=sys.stderr)
+    if args.command == "health":
+        return _health_command(args, out=sys.stdout, err=sys.stderr)
+    # Unreachable while the subparsers above are exhaustive; kept explicit so a future command
     # cannot be silently accepted and ignored.
     parser.error(f"unknown command {args.command!r}")  # pragma: no cover
     return EXIT_RUN_FAILED  # pragma: no cover
@@ -333,43 +454,300 @@ def _verify_command(
     return EXIT_OK
 
 
-def _walk_priority(
-    entry: RegistryEntry, sources: Mapping[str, Source]
-) -> tuple[SourceSeries | None, tuple[Attempt, ...]]:
-    """Try each source in the entry's priority order until one answers.
+def _refresh_command(
+    args: argparse.Namespace, *, parser: argparse.ArgumentParser, out: TextIO, err: TextIO
+) -> int:
+    """Run ``refresh``: load, connect, fetch through the sources, print progress per series.
 
-    Returns the first usable series and every attempt made, in order. A source missing from
-    ``sources`` or without a symbol for this series is recorded as ``skipped`` rather than as
-    a failure: the registry validator should make that impossible, so a skip here is a
-    reachable-only-by-bug state that the table still has to show honestly.
+    Returns 2 only on a run-level failure — an invalid registry, an unusable database, or an
+    ``--only`` slug the registry does not hold. A series that no source answered for is printed
+    with its reason and counted, and the command still exits 0 (§6.3).
     """
-    attempts: list[Attempt] = []
-    for name in entry.priority:
-        source = sources.get(name)
-        if source is None:
-            attempts.append(Attempt(name, OUTCOME_SKIPPED, "no such source is configured"))
-            continue
-        if not source.supports(entry.spec):
-            # Not "no symbol": ``bundled`` resolves by id and manifest, so the honest wording
-            # covers both routes rather than describing one adapter's mechanism.
-            attempts.append(Attempt(name, OUTCOME_SKIPPED, "nothing configured for this series"))
-            continue
-        try:
-            series = source.fetch(entry.spec)
-        except SourceUnavailable as exc:
-            attempts.append(Attempt(name, OUTCOME_UNAVAILABLE, str(exc)))
-            continue
-        except SourceEmpty as exc:
-            attempts.append(Attempt(name, OUTCOME_EMPTY, str(exc)))
-            continue
-        except Exception as exc:
-            # Deliberately broad: an adapter bug or a corrupt bundled file is a fact about one
-            # series, and §6.3 says the run continues and reports it.
-            attempts.append(Attempt(name, OUTCOME_ERROR, f"{type(exc).__name__}: {exc}"))
-            break
-        attempts.append(Attempt(name, OUTCOME_OK, series.note))
-        return series, tuple(attempts)
-    return None, tuple(attempts)
+    registry_path: Path | None = args.registry
+    db_path: Path = settings.db_path if args.db is None else args.db
+    max_seconds: float = args.max_seconds
+
+    if max_seconds < 0:
+        parser.error("--max-seconds must not be negative")
+
+    try:
+        registry = load_registry(registry_path)
+    except RegistryError as exc:
+        err.write(f"{exc}\n")
+        return EXIT_RUN_FAILED
+
+    connection: sqlite3.Connection
+    try:
+        connection = connect(db_path)
+    except (OSError, sqlite3.Error) as exc:
+        err.write(f"cannot open the database at {db_path}: {exc}\n")
+        return EXIT_RUN_FAILED
+    try:
+        init_db(connection)
+    except (OSError, sqlite3.Error, ValueError) as exc:
+        connection.close()
+        err.write(f"cannot prepare the database at {db_path}: {exc}\n")
+        return EXIT_RUN_FAILED
+
+    client = build_client()
+    http = HttpClient(client, min_interval_s=settings.source_min_interval_s)
+    try:
+        sources = build_sources(http, fred_api_key=os.environ.get(FRED_API_KEY_ENV))
+        summary = run_refresh(
+            registry,
+            sources,
+            connection,
+            full=bool(args.full),
+            force=bool(args.force),
+            only=args.only,
+            offline=bool(args.offline),
+            ttl_hours=settings.refresh_ttl_hours,
+            extreme_move_pct=settings.extreme_move_pct,
+            stale_business_days=settings.gap_tolerance_days,
+            max_seconds=None if max_seconds == 0 else max_seconds,
+            emit=lambda event: print_progress(event, out=out),
+        )
+    except RefreshError as exc:
+        err.write(f"{exc}\n")
+        return EXIT_RUN_FAILED
+    finally:
+        http.close()
+        connection.close()
+
+    render_summary(summary, out=out)
+    return EXIT_OK
+
+
+def print_progress(event: RefreshEvent, *, out: TextIO) -> None:
+    """Write one progress line for an event — the CLI half of the phase-5 contract.
+
+    Every terminal event is printed, including a series that failed: §8.2 step 3 requires a
+    broken series to appear with its reason rather than be omitted, and a progress printer that
+    swallowed failures would make the run look cleaner than it was.
+    """
+    prefix = f"[{event.index}/{event.total}] {event.slug}"
+    if event.kind == EVENT_SERIES_START:
+        out.write(f"{prefix}: fetching\n")
+    elif event.kind == EVENT_SERIES_FAILED:
+        out.write(f"{prefix}: FAILED {event.message}\n")
+    elif event.kind == EVENT_SERIES_DONE:
+        if event.skipped:
+            out.write(f"{prefix}: {event.message}\n")
+        else:
+            flags = f" flags={','.join(event.flags)}" if event.flags else ""
+            detail = f" ({event.message})" if event.message else ""
+            out.write(f"{prefix}: {event.rows} rows from {event.source}{flags}{detail}\n")
+    else:
+        # ``run_done``: the counts are already in the summary line that follows it, so the event
+        # line carries the note (or the same counts) and nothing else.
+        out.write(f"run {event.index}/{event.total}: {event.message}\n")
+
+
+def render_summary(summary: RefreshSummary, *, out: TextIO) -> None:
+    """Write the closing line: the run's id, mode, status and per-series counts."""
+    out.write(
+        f"run {summary.run_id} ({summary.mode}) {summary.status}: "
+        f"{summary.ok} ok, {summary.failed} failed, {summary.skipped} skipped "
+        f"of {summary.total} series; {summary.seeded} seeded\n"
+    )
+
+
+@dataclass(frozen=True)
+class HealthRow:
+    """One line of the ``health`` table: the registry entry joined with what is stored.
+
+    ``health`` is ``None`` for a series that never landed — the registry entry is still a row,
+    which is the point: a missing series must be visible rather than absent. ``source`` and
+    ``rows`` therefore fall back to ``None``/``0``, and the table renders ``-``.
+    """
+
+    slug: str
+    name: str
+    measure: str
+    currency: str
+    health: SeriesHealth | None = None
+    flags: tuple[str, ...] = ()
+
+    @property
+    def source(self) -> str | None:
+        """Return the source that last answered for this series, if any."""
+        return None if self.health is None else self.health.source
+
+    def as_dict(self) -> dict[str, object]:
+        """Render the row as JSON-serialisable data, with the same keys as the table."""
+        stored = self.health
+        return {
+            "slug": self.slug,
+            "name": self.name,
+            "source": self.source,
+            "rows": None if stored is None else stored.rows,
+            "first": None
+            if stored is None or stored.first_date is None
+            else (stored.first_date.isoformat()),
+            "last": None
+            if stored is None or stored.last_date is None
+            else (stored.last_date.isoformat()),
+            "gap_count": None if stored is None else stored.gap_count,
+            "worst_gap_days": None if stored is None else stored.worst_gap_days,
+            "basis": None if stored is None else stored.basis,
+            "measure": self.measure,
+            "currency": self.currency,
+            "last_refresh_at": None
+            if stored is None or stored.last_refresh_at is None
+            else stored.last_refresh_at.isoformat(),
+            "last_refresh_status": None if stored is None else stored.last_refresh_status,
+            "flags": list(self.flags),
+        }
+
+
+def collect_health(registry: Registry, conn: sqlite3.Connection) -> list[HealthRow]:
+    """Join the registry against the stored health and flags, in registry order.
+
+    A left join rather than a walk of ``series_health``: ``series_health.source`` is ``NOT NULL``
+    and a series no source answered for has no row at all, so reading the table alone would hide
+    exactly the series an operator most needs to see.
+    """
+    rows: list[HealthRow] = []
+    for entry in registry.entries:
+        rows.append(
+            HealthRow(
+                slug=entry.id,
+                name=entry.name,
+                measure=entry.measure,
+                currency=entry.currency,
+                health=store.read_health(conn, entry.id),
+                flags=tuple(store.read_flags(conn, entry.id)),
+            )
+        )
+    return rows
+
+
+def render_health_report(rows: Sequence[HealthRow], *, as_json: bool, out: TextIO) -> None:
+    """Write the health table and its count line, or the JSON array."""
+    if as_json:
+        json.dump([row.as_dict() for row in rows], out, indent=2)
+        out.write("\n")
+        return
+    out.write(format_health_table(rows))
+    stored = sum(1 for row in rows if row.health is not None)
+    flagged = sum(1 for row in rows if row.flags)
+    out.write(f"{len(rows)} series: {stored} with data, {flagged} flagged\n")
+
+
+def format_health_table(rows: Sequence[HealthRow]) -> str:
+    """Render the fixed-width health table, one line per registry entry, sized to the data."""
+    headers = (
+        "slug",
+        "source",
+        "rows",
+        "first",
+        "last",
+        "gaps",
+        "worst",
+        "basis",
+        "measure",
+        "currency",
+        "last_refresh",
+        "flags",
+    )
+    cells = [_health_cells(row) for row in rows]
+    widths = [
+        max(len(header), *(len(cell[index]) for cell in cells)) if cells else len(header)
+        for index, header in enumerate(headers)
+    ]
+    lines = [_render_line(headers, widths)]
+    lines.extend(_render_line(cell, widths) for cell in cells)
+    return "\n".join(lines) + "\n"
+
+
+def _health_cells(row: HealthRow) -> list[str]:
+    """Render one health row's cells, in the column order of :func:`format_health_table`."""
+    stored = row.health
+    return [
+        row.slug,
+        row.source or MISSING,
+        str(stored.rows) if stored is not None else MISSING,
+        _date_cell(None if stored is None else stored.first_date),
+        _date_cell(None if stored is None else stored.last_date),
+        str(stored.gap_count) if stored is not None else MISSING,
+        str(stored.worst_gap_days)
+        if stored is not None and stored.worst_gap_days is not None
+        else MISSING,
+        MISSING if stored is None or stored.basis is None else stored.basis,
+        row.measure,
+        row.currency,
+        _refresh_cell(None if stored is None else stored),
+        ",".join(row.flags) if row.flags else MISSING,
+    ]
+
+
+def _date_cell(day: dt.date | None) -> str:
+    """Render a date cell, or the missing marker."""
+    return MISSING if day is None else day.isoformat()
+
+
+def _refresh_cell(stored: SeriesHealth | None) -> str:
+    """Render the last-attempt cell: its timestamp and its status, or the missing marker.
+
+    The status is shown beside the timestamp because the two together are what the TTL reads: a
+    ``failed`` row keeps the older timestamp on purpose, so showing only the timestamp would
+    suggest a freshness the run has not achieved.
+    """
+    if stored is None or stored.last_refresh_at is None:
+        return MISSING
+    status = stored.last_refresh_status or MISSING
+    return f"{stored.last_refresh_at.isoformat()} {status}"
+
+
+def _health_command(args: argparse.Namespace, *, out: TextIO, err: TextIO) -> int:
+    """Run ``health``: load the registry, read the store, render. Never writes, never migrates.
+
+    A database with no schema is a run-level failure with a pointed message rather than a table
+    of blanks: ``init_db`` is deliberately not called, because a report that creates its own
+    empty tables would say "0 rows" about data that was simply never ingested.
+    """
+    registry_path: Path | None = args.registry
+    db_path: Path = settings.db_path if args.db is None else args.db
+    as_json: bool = bool(args.as_json)
+
+    try:
+        registry = load_registry(registry_path)
+    except RegistryError as exc:
+        err.write(f"{exc}\n")
+        return EXIT_RUN_FAILED
+
+    if not db_path.exists():
+        err.write(f"no database at {db_path}; run `make ingest` first\n")
+        return EXIT_RUN_FAILED
+
+    connection: sqlite3.Connection
+    try:
+        connection = connect(db_path)
+    except (OSError, sqlite3.Error) as exc:
+        err.write(f"cannot open the database at {db_path}: {exc}\n")
+        return EXIT_RUN_FAILED
+    try:
+        if not _has_schema(connection):
+            err.write(f"the database at {db_path} has no schema yet; run `make ingest` first\n")
+            return EXIT_RUN_FAILED
+        rows = collect_health(registry, connection)
+    except (OSError, sqlite3.Error) as exc:
+        err.write(f"cannot read the health records in {db_path}: {exc}\n")
+        return EXIT_RUN_FAILED
+    finally:
+        connection.close()
+
+    render_health_report(rows, as_json=as_json, out=out)
+    return EXIT_OK
+
+
+def _has_schema(conn: sqlite3.Connection) -> bool:
+    """Return whether the database has the tables a health report needs."""
+    row = conn.execute(
+        "SELECT count(*) AS n FROM sqlite_master WHERE type = 'table' AND name IN (?, ?)",
+        ("series_health", "series_flag"),
+    ).fetchone()
+    return row is not None and int(row["n"]) == 2
 
 
 def _build_row(
@@ -433,20 +811,40 @@ def verify_flags(
     """Return the §6.2 flags that one fetched series earns on its own evidence.
 
     ``price_only`` is suppressed for a yield: the flag means "the adjusted column carries no
-    dividends", which is vacuous on a series that is not a price at all. Gap, staleness and
-    adjustment-drift flags need stored history and belong to M5/M6, so they are absent here
-    rather than absent-minded.
+    dividends", which is vacuous on a series that is not a price at all. That rule now lives in
+    :func:`app.ingest.health.basis_flags`, which owns the flag vocabulary, and this function
+    delegates to it rather than keeping a second opinion: M5's docstring cued exactly this
+    relocation, and two implementations of one rule is a drift waiting to happen.
+
+    The two flags below are added here rather than there because they are statements about *this
+    fetch* — a truncated source, a span under the threshold — which a stored record decides from
+    its own bars (``health.build_health`` takes ``truncated`` and ``min_years`` for that).
     """
-    flags: list[str] = []
-    if measure == "yield":
-        flags.append(FLAG_YIELD_SERIES)
-    elif basis == "price":
-        flags.append(FLAG_PRICE_ONLY)
+    flags = list(basis_flags(measure=_as_measure(measure), basis=_as_basis(basis)))
     if truncated:
         flags.append(FLAG_TRUNCATED_SOURCE)
     if threshold is not None and years < threshold:
         flags.append(FLAG_SHORT_HISTORY)
     return tuple(flags)
+
+
+def _as_measure(value: str) -> Measure:
+    """Narrow an adapter-reported measure string to the ``Measure`` literal.
+
+    The adapters already produce only ``price`` or ``yield`` (``SourceSeries`` types it that
+    way); this keeps that fact explicit at the one boundary where a plain ``str`` reaches
+    ``health``, rather than widening the owner's signature to accept anything.
+    """
+    return "yield" if value == "yield" else "price"
+
+
+def _as_basis(value: str) -> Basis | None:
+    """Narrow an adapter-reported basis string to the ``Basis`` literal, or ``None``."""
+    if value == "total_return":
+        return "total_return"
+    if value == "price":
+        return "price"
+    return None
 
 
 def _table_cells(row: VerifyRow) -> list[str]:
