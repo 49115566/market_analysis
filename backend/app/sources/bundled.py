@@ -34,6 +34,13 @@ here rather than in ``base.py`` so the adapter contract itself stays unchanged.
 The files themselves are CSV with two or three columns: ``date,close`` or
 ``date,close,adj_close``. The CPI reference file is the two-column case, where the close is
 its own adjusted close.
+
+A file may open with a **comment block**: contiguous lines beginning with ``#`` before the
+``date`` header. That is how ``reference/cpi_us_monthly.csv`` carries its provenance (the FRED
+series id, the source URL and the retrieval date) inside the file rather than only beside it, so
+a reader who finds the file alone still knows where it came from. Only a *leading* block is
+skipped: a ``#`` line after the header is a data row that fails to parse, which is the honest
+reading of a file whose structure has drifted.
 """
 
 from __future__ import annotations
@@ -56,8 +63,10 @@ from app.sources.base import (
     sorted_unique_points,
 )
 
-# Where the committed dataset lives. app/data/reference/ is created by the milestone that
-# ships the data; until then this path simply does not exist and supports() is False.
+# Where the committed dataset lives. `scripts/build_reference_data.py` writes it; the files are
+# committed, so this path is present in a checkout and offline mode can resolve every registry
+# series from it. A build without the data simply has no manifest here, which is why
+# ``supports()`` tolerates that state instead of raising.
 DEFAULT_REFERENCE_ROOT = Path(__file__).parents[1] / "data" / "reference"
 DEFAULT_MANIFEST_NAME = "manifest.json"
 
@@ -307,8 +316,12 @@ def _parse_csv(text: str, *, series_id: str) -> tuple[list[Point], int]:
     Two columns mean the file carries no adjusted close, so ``adj_close`` mirrors ``close`` —
     which is the CPI case. Three columns are read as given, and the basis is then decided by
     comparing the columns rather than by their presence.
+
+    A leading block of ``#`` comment lines is skipped before the header is examined. Only the
+    leading block: a file of nothing but comments is still empty, and a non-comment first line
+    that is not a ``date`` header is still refused, so the header check keeps its teeth.
     """
-    lines: Iterable[str] = (line for line in text.splitlines() if line.strip())
+    lines: Iterable[str] = (line for line in _strip_leading_comments(text) if line.strip())
     rows = [line.split(",") for line in lines]
     if not rows:
         raise BundledDataError(f"{series_id}: bundled file is empty")
@@ -341,6 +354,25 @@ def _parse_csv(text: str, *, series_id: str) -> tuple[list[Point], int]:
             adjusted = close
         points.append(Point(date=day, close=close, adj_close=adjusted))
     return points, skipped
+
+
+def _strip_leading_comments(text: str) -> list[str]:
+    """Return ``text``'s lines with the leading commentary removed.
+
+    Comments (``#`` as the first non-blank character) and blank lines are skipped while they
+    still form a prefix; the first line that is neither ends the scan and everything from there
+    on is returned untouched. A comments-only file therefore comes back empty and still reaches
+    the "empty" refusal, while a non-comment first line is never skipped — which is what keeps
+    the ``date`` header check authoritative.
+    """
+    lines = text.splitlines()
+    index = 0
+    while index < len(lines):
+        stripped = lines[index].strip()
+        if stripped and not stripped.startswith("#"):
+            break
+        index += 1
+    return lines[index:]
 
 
 def _parse_date(raw: str) -> dt.date | None:
