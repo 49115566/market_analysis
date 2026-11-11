@@ -1,0 +1,312 @@
+# The curated market registry: the 20 markets of phase-2 plan §2.6 plus the 10-year
+# Treasury yield as a `measure: yield` context series.
+#
+# This file is the source of truth for what the app tracks. `app/ingest/registry.py` loads
+# and validates it, `verify` fetches every symbol in it, and later milestones take the source
+# priority from it per series.
+#
+# Fields, all required unless marked otherwise:
+#   id          stable slug; also the primary key of the `series` table
+#   name        human-readable name
+#   asset_class equity | bond | commodity | real_asset | currency | crypto | rate
+#   measure     price | yield — a yield is NOT a price series (see the ^TNX note below)
+#   currency    ISO code the prices are denominated in
+#   symbols     source name -> that source's symbol; only sources listed here are usable
+#   basis_hint  price | total_return | null (null means "no claim"; a hint, not a fact)
+#   priority    source names in the order a fetch should try them
+#   min_years   history this market needs before its long-horizon maths is trusted
+#   note        one line on why this is a reliable long-term market
+#
+# The traps this file must not trip, each verified while planning:
+#
+# 1. Stooq is behind a JavaScript proof-of-work wall (§2.2), so no Stooq symbols are listed.
+#    The adapter exists and is fixture-tested; it gains registry entries only once someone can
+#    confirm its symbols against a real CSV answer. A guessed symbol cannot fail safe.
+# 2. FRED is deliberately not a fallback for ^TNX. Keyless FRED `DGS10` quotes the yield in
+#    percent (4.88), while Yahoo's ^TNX quotes it x10 (48.8). Mixing them would make the
+#    stored number depend on which source answered, so ^TNX has exactly one symbol.
+# 3. ^TNX is a yield x10, so it is `measure: yield` and carries no `basis_hint`. It must never
+#    go through price validation or drawdown maths: a yield has no drawdown in the price
+#    sense. (`Point` also rejects non-positive values, so a 0.00% print would be dropped.)
+# 4. For indices Yahoo's `adjclose` equals `close` exactly (Trap B), so `basis_hint:
+#    total_return` on the fund/ETF entries is a statement about the instrument, not about the
+#    payload; `verify` prints any disagreement rather than believing either side.
+# 5. `bundled` is a legitimate priority entry without a symbol: BundledSource keys off `id`
+#    and the manifest, not off `symbols`.
+#
+# Provenance: every symbol below appears in the verified probe table of §2.1 except VUSTX and
+# TIP, which were not probed. Both are flagged here rather than silently assumed good; if
+# `verify` reports either unusable, the fix is a one-line change in this file.
+version: 1
+updated: 2026-11-11
+
+series:
+  # --- equities ------------------------------------------------------------------------
+  - id: sp500
+    name: S&P 500
+    asset_class: equity
+    measure: price
+    currency: USD
+    symbols:
+      yahoo: "^GSPC"
+    basis_hint: price
+    priority: [yahoo, bundled]
+    min_years: 15
+    note: "the default yardstick for US large-cap equity; has survived every drawdown since 1927 and still compounds"
+
+  - id: nasdaq_composite
+    name: Nasdaq Composite
+    asset_class: equity
+    measure: price
+    currency: USD
+    symbols:
+      yahoo: "^IXIC"
+    basis_hint: price
+    priority: [yahoo, bundled]
+    min_years: 15
+    note: "the technology-heavy US growth index, and the cleanest long record of the innovation-led part of the market"
+
+  - id: russell_2000
+    name: Russell 2000
+    asset_class: equity
+    measure: price
+    currency: USD
+    symbols:
+      yahoo: "^RUT"
+    basis_hint: price
+    priority: [yahoo, bundled]
+    min_years: 15
+    note: "US small caps; a separately traded risk premium rather than a diluted version of large caps"
+
+  - id: ftse_100
+    name: FTSE 100
+    asset_class: equity
+    measure: price
+    currency: GBP
+    symbols:
+      yahoo: "^FTSE"
+    basis_hint: price
+    priority: [yahoo, bundled]
+    min_years: 15
+    note: "the UK's large-cap index, dominated by globally earning companies and priced in sterling"
+
+  - id: dax
+    name: DAX
+    asset_class: equity
+    measure: price
+    currency: EUR
+    symbols:
+      yahoo: "^GDAXI"
+    basis_hint: price
+    priority: [yahoo, bundled]
+    min_years: 15
+    note: "Germany's export-led blue-chip index, the euro area's most traded equity benchmark"
+
+  - id: nikkei_225
+    name: Nikkei 225
+    asset_class: equity
+    measure: price
+    currency: JPY
+    symbols:
+      yahoo: "^N225"
+    basis_hint: price
+    priority: [yahoo, bundled]
+    min_years: 15
+    note: "Japan's price-weighted blue-chip index; the longest continuous record of a developed Asian market"
+
+  - id: euro_stoxx_50
+    name: Euro Stoxx 50
+    asset_class: equity
+    measure: price
+    currency: EUR
+    symbols:
+      yahoo: "^STOXX50E"
+    basis_hint: price
+    priority: [yahoo, bundled]
+    min_years: 15
+    note: "fifty euro-area blue chips in one index, so European equity is one exposure rather than twenty"
+
+  - id: msci_world
+    name: MSCI World (URTH)
+    asset_class: equity
+    measure: price
+    currency: USD
+    symbols:
+      yahoo: "URTH"
+    basis_hint: total_return
+    priority: [yahoo, bundled]
+    # URTH only starts in 2012, so a blanket 15 would flag a series that is complete for what
+    # it is. 12 is the honest threshold for a world tracker with this inception date.
+    min_years: 12
+    note: "developed-market equity in a single fund, the passive baseline every other sleeve is judged against"
+
+  - id: emerging_markets
+    name: Emerging Markets (EEM)
+    asset_class: equity
+    measure: price
+    currency: USD
+    symbols:
+      yahoo: "EEM"
+    basis_hint: total_return
+    priority: [yahoo, bundled]
+    min_years: 15
+    note: "fast-growing economies bought at market prices; the diversifier that behaves nothing like developed equity"
+
+  # --- bonds ---------------------------------------------------------------------------
+  - id: treasuries_long
+    name: Long-Term Treasuries
+    asset_class: bond
+    measure: price
+    currency: USD
+    symbols:
+      yahoo: "VUSTX"
+    basis_hint: total_return
+    priority: [yahoo, bundled]
+    # Not in §2.1's probe table. VUSTX is a 1986 mutual fund that matches VBMFX's share class
+    # and gives the longest clean record; TLT (2002 ETF) is the better-known alternative if
+    # `verify` reports this unusable.
+    min_years: 15
+    note: "long-duration US government debt: the asset that historically rallies when growth scares hit equities"
+
+  - id: bonds_aggregate
+    name: US Aggregate Bonds
+    asset_class: bond
+    measure: price
+    currency: USD
+    symbols:
+      yahoo: "VBMFX"
+    basis_hint: total_return
+    priority: [yahoo, bundled]
+    min_years: 15
+    note: "the whole US investment-grade bond market in one fund, the ballast in a conventional balanced portfolio"
+
+  - id: tips
+    name: US TIPS
+    asset_class: bond
+    measure: price
+    currency: USD
+    symbols:
+      yahoo: "TIP"
+    basis_hint: total_return
+    priority: [yahoo, bundled]
+    # Not in §2.1's probe table; flagged rather than assumed. Classed as `bond` because TIPS
+    # are Treasuries and the asset class drives phase 3's per-class crash thresholds.
+    min_years: 15
+    note: "inflation-protected Treasuries, the one asset whose coupon is repriced by realised CPI"
+
+  # --- commodities ---------------------------------------------------------------------
+  - id: gold
+    name: Gold
+    asset_class: commodity
+    measure: price
+    currency: USD
+    symbols:
+      yahoo: "GC=F"
+    basis_hint: price
+    priority: [yahoo, bundled]
+    min_years: 15
+    note: "the monetary metal; holds purchasing power across centuries of currency regimes"
+
+  - id: silver
+    name: Silver
+    asset_class: commodity
+    measure: price
+    currency: USD
+    symbols:
+      yahoo: "SI=F"
+    basis_hint: price
+    priority: [yahoo, bundled]
+    min_years: 15
+    note: "a monetary metal that is also an industrial input, so it moves harder than gold in both directions"
+
+  - id: crude_wti
+    name: WTI Crude
+    asset_class: commodity
+    measure: price
+    currency: USD
+    symbols:
+      yahoo: "CL=F"
+    basis_hint: price
+    priority: [yahoo, bundled]
+    min_years: 15
+    note: "the reference barrel of oil, and the clearest single read on energy-driven inflation"
+
+  - id: commodities_broad
+    name: Broad Commodities (DBC)
+    asset_class: commodity
+    measure: price
+    currency: USD
+    symbols:
+      yahoo: "DBC"
+    basis_hint: total_return
+    priority: [yahoo, bundled]
+    min_years: 15
+    note: "energy, metals and agriculture held together, which is how commodities actually cushion a portfolio"
+
+  # --- real assets and currency --------------------------------------------------------
+  - id: reits
+    name: US REITs (VNQ)
+    asset_class: real_asset
+    measure: price
+    currency: USD
+    symbols:
+      yahoo: "VNQ"
+    basis_hint: total_return
+    priority: [yahoo, bundled]
+    min_years: 15
+    note: "listed property: real assets with a dividend yield, and the equity-like half of the real-asset sleeve"
+
+  - id: dollar_index
+    name: US Dollar Index
+    asset_class: currency
+    measure: price
+    currency: USD
+    symbols:
+      yahoo: "DX-Y.NYB"
+    basis_hint: price
+    priority: [yahoo, bundled]
+    min_years: 15
+    note: "the dollar against a trade-weighted basket; the denominator almost every other market is quoted in"
+
+  # --- crypto --------------------------------------------------------------------------
+  # Yahoo covers both coins back to their first print, and CoinGecko's keyless tier stops at
+  # 365 days (§2.3), so Yahoo stays first for these two as it does everywhere else.
+  - id: bitcoin
+    name: Bitcoin
+    asset_class: crypto
+    measure: price
+    currency: USD
+    symbols:
+      yahoo: "BTC-USD"
+    basis_hint: price
+    priority: [yahoo, bundled]
+    min_years: 10
+    note: "the first and deepest crypto market; its cycles are short enough that a decade is a full history"
+
+  - id: ethereum
+    name: Ethereum
+    asset_class: crypto
+    measure: price
+    currency: USD
+    symbols:
+      yahoo: "ETH-USD"
+    basis_hint: price
+    priority: [yahoo, bundled]
+    min_years: 8
+    note: "the second crypto market by depth, and the settlement layer most of the token economy runs on"
+
+  # --- rate context (not a market) -----------------------------------------------------
+  # Ten years is the maturity the rest of the analysis reasons with. A yield is not a price:
+  # storing 48.8 as a price would report a 4 880% gain, and price validation would flag a
+  # perfectly healthy series. One symbol only — see trap 2 in the header.
+  - id: tnx
+    name: 10-Year Treasury Yield (context)
+    asset_class: rate
+    measure: yield
+    currency: USD
+    symbols:
+      yahoo: "^TNX"
+    basis_hint: null
+    priority: [yahoo, bundled]
+    min_years: 15
+    note: "the risk-free rate the whole book is priced against, in tenths of a percent as Yahoo quotes it"
