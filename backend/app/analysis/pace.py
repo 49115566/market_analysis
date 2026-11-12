@@ -6,7 +6,7 @@ of inputs, each carrying its current value, the threshold it was compared agains
 that comparison, whether it fired and the weight it carries; one integer-weighted sum over those
 flags; and one of a closed set of named bands. Every number a band was derived from is in the
 payload, so phase 7 can explain a level without re-deriving it and a reader can disagree with a
-threshold rather than with a verdict. Fourteen decisions are written down because the code cannot
+threshold rather than with a verdict. Fifteen decisions are written down because the code cannot
 explain them on its own, and each has a test in ``tests/test_analysis_pace.py``:
 
 1. **Four inputs, one fixed order, one arithmetic.** The inputs are, in this order and no other,
@@ -116,9 +116,12 @@ explain them on its own, and each has a test in ``tests/test_analysis_pace.py``:
 7. **``as_of`` is the last observation's date, never today.** Nothing here reads a clock (plan D3),
    so a series that ends in 2019 reports the date it ends at: the
    :func:`~app.analysis.peaks.all_time_high` / :func:`~app.analysis.episodes.current_drawdown`
-   convention, and the one that keeps a rendered read from claiming to be current. M5 adds the
-   *parameter* ``as_of`` with the prefix slice that makes it causal; this milestone reads the last
-   observation, so every input is a function of the whole series it is handed.
+   convention, and the one that keeps a rendered read from claiming to be current. The two engines
+   therefore take no date at all: :func:`buy_pace` and :func:`sell_urgency` answer "how does the
+   series you handed me read at its own end?". The *causal* question — "how did it read on this
+   date?" — is :func:`read_pace`'s and :func:`read_urgency`'s, which take ``as_of`` and slice the
+   prefix before delegating (clause 15). Two plainly different functions rather than one parameter
+   that changes what the others measure.
 
 8. **``recent_slope`` is delegation, not a second fit.** It is
    ``metrics.linear_trend(values.iloc[-window:]).annualised_slope``, so the closed-form OLS on
@@ -228,10 +231,54 @@ explain them on its own, and each has a test in ``tests/test_analysis_pace.py``:
     The alternative, taking the crash answer as a pre-computed value from the caller, would put the
     view resolution at every call site and let two of them disagree.
 
-What this module deliberately does *not* do: ``read_pace``/``read_urgency``, the ``as_of`` prefix
-slice and the no-look-ahead test (M5); resolve, validate or persist a threshold (M1 and M2 own that,
-and this module reads a resolved set); turn a band into a multiplier or a trade (M6 owns that
-table); and render, cache, store or explain any of it, or read a clock, a file or a database
+15. **The resolved read: ``read_pace``/``read_urgency`` are the causal doors, and the prefix is the
+    causality.** They are what the CLI, the backtest and phase 5 call; the two engines above answer
+    "how does this series read at its own end", these answer "how did it read on ``as_of``?".
+
+    * **Prefix-only by construction.** ``as_of`` selects the observations at or before it —
+      ``index.searchsorted(Timestamp(as_of).normalize(), side="right")``, the house
+      ``searchsorted`` idiom from :func:`app.analysis.peaks.window_start_positions`, with
+      ``side="right"`` making ``as_of`` inclusive and ``normalize()`` making it a *date* rather than
+      an instant. The prefix is then handed to :func:`buy_pace`/:func:`sell_urgency` unchanged, so
+      a later observation is not masked out of the read — it is not in the data structure at all
+      (plan §2.3, D14). There is no second copy of the input builders and no vectorised path.
+    * **Two names for one read, deliberately.** The equivalence is a *test*
+      (``read_pace(values, …) == buy_pace(values, …)``), which it could not be if one were an alias
+      of the other. Threading ``as_of`` into :func:`buy_pace` would instead give one function whose
+      meaning depends on whether an argument was passed, and it would move a milestone's worth of
+      behaviour under 1103 tests that pin the whole-series read.
+    * **``as_of=None`` is the last observation, never a clock** (clause 7, plan D3). The
+      whole-series case is exactly :func:`buy_pace`, and the read's own ``as_of`` is the **effective
+      observation date** rather than the date requested: a read requested as of a Saturday reports
+      the Friday, because every input printed beside it was measured at that observation and the
+      warning text is dated from it. That is load-bearing for M7's ``--lump-sum-date``, which a user
+      types as an arbitrary date.
+    * **A date before the series starts is refused, not reported as unmeasurable.** A backtest
+      asking for a decision date before its series begins is an integration bug, and the message
+      names the request, the first observation and how many observations precede the request;
+      letting it fall through to the engines' "empty series" refusal would send a reader looking at
+      the data.
+    * **Three measurability states, and only two are reachable through these doors.** *Partially
+      measurable* (a short prefix leaves ``slope`` and/or ``volatility_ratio`` unknown, named in
+      ``warnings``, score normalised over the known weights) and *fully measurable* are both
+      ordinary prefix reads. *Not measurable* — ``band is None`` — is not reachable through
+      :func:`read_pace`/:func:`read_urgency` on a non-empty prefix, because
+      ``drawdown``/``recovery`` (and urgency's ``crash``) are measurable from a single observation.
+      It stays reachable through clause 9's seam, which is where phase 5's seam-level path will meet
+      it. *Refused* is the empty series and the too-early date above.
+    * **The names do not mean "resolve".** These functions take an **already-resolved** set; they do
+      not resolve, validate or read ``rule_threshold``, and they persist nothing (plan D4, M1/M2).
+      A call to the store from here would invert the ``app.ingest → app.analysis`` dependency and
+      break plan §7's purity walk.
+    * **The causality is asserted twice**, structurally (the slice above) and in
+      ``tests/test_analysis_pace.py``: a read at a date equals the read of the series truncated at
+      that date, and appending later observations leaves every earlier read unchanged — paired with
+      a negative control on a fixture the future *would* move, so the assertion cannot pass on a
+      series the future cannot touch.
+
+What this module deliberately does *not* do: resolve, validate or persist a threshold (M1 and M2
+own that, and this module reads a resolved set); turn a band into a multiplier or a trade (M6 owns
+that table); and render, cache, store or explain any of it, or read a clock, a file or a database
 (plan D3 — M8 and phase 7 own the surface). It references no ``sqlite3``, ``pathlib``, ``open`` or
 ``datetime.now``, so plan §7's purity walk passes it unchanged.
 """
@@ -591,11 +638,12 @@ def buy_pace(values: pd.Series[float], *, thresholds: ResolvedThresholds) -> Pac
       "still at least this far below the high".
 
     The score, the band and the warnings are :func:`pace_read_from_inputs`' (docstring clause 9).
-    ``as_of`` is the last observation's date (clause 7); this milestone takes no date parameter, so
-    every input is a function of the whole series it is handed. At the shipped thresholds
-    ``drawdown`` and ``recovery`` are complements — the running peak at the last observation is the
-    all-time high — so a deep and still-falling read fires both and scores ``0.5``, which is
-    ``steady`` (clause 4).
+    ``as_of`` is the last observation's date (clause 7) and this function takes no date: every input
+    is a function of the whole series it is handed. The causal question — "how did it read on this
+    date?" — is :func:`read_pace`'s, which slices the prefix and calls this (clause 15). At the
+    shipped thresholds ``drawdown`` and ``recovery`` are complements — the running peak at the last
+    observation is the all-time high — so a deep and still-falling read fires both and scores
+    ``0.5``, which is ``steady`` (clause 4).
 
     Raises
     ------
@@ -615,6 +663,42 @@ def buy_pace(values: pd.Series[float], *, thresholds: ResolvedThresholds) -> Pac
         _recovery_input(values, thresholds),
     )
     return pace_read_from_inputs(inputs, as_of=as_of, thresholds=thresholds)
+
+
+def read_pace(
+    values: pd.Series[float], *, thresholds: ResolvedThresholds, as_of: dt.date | None = None
+) -> PaceRead:
+    """Read the buy pace **as of ``as_of``**, from the observations at or before it only.
+
+    The entry point the CLI, the backtest and phase 5 call (docstring clause 15). It adds exactly
+    one thing to :func:`buy_pace` — the prefix slice — and then delegates: ``as_of`` is inclusive,
+    ``as_of=None`` means the last observation (never today, clause 7), and the return value is
+    :func:`buy_pace`'s own read, field for field, on the prefix. That equivalence is a test, so the
+    two doors cannot drift into two implementations.
+
+    The causality is structural rather than a mask: ``values.iloc[:k]`` for the number of
+    observations at or before ``as_of`` means a later observation is not hidden from the read, it is
+    absent from it (plan §2.3, D14), and appending later data therefore cannot change an earlier
+    read. Every input is a whole-prefix statistic — ``trend_deviation`` and the crash episode scan
+    included — so a read at an early date and the same read a year later measure different fits.
+    That is intended, and it is why a backtest's early decisions are noisier than its late ones.
+
+    ``read.thresholds`` is the set passed in, not a re-resolution: this function does not resolve,
+    validate or read ``rule_threshold`` (clause 15, plan D4). ``read.as_of`` is the **effective
+    observation date** — a request as of a Saturday reports the Friday — because every input value
+    beside it was measured at that observation and the warning text is dated from it.
+
+    Raises
+    ------
+    ValueError
+        ``values`` is empty (through :func:`buy_pace`'s own refusal), or ``as_of`` is earlier than
+        the first observation — a decision date before the series starts is an integration bug, and
+        the message names the request, the first observation and the count at or before it.
+
+    """
+    if as_of is None:
+        return buy_pace(values, thresholds=thresholds)
+    return buy_pace(_prefix_values(values, as_of), thresholds=thresholds)
 
 
 def _drawdown_input(values: pd.Series[float], thresholds: ResolvedThresholds) -> RuleInput:
@@ -706,9 +790,9 @@ def sell_urgency(
       (clause 13). Always measurable on a non-empty series.
 
     The score, the band and the warnings are :func:`urgency_read_from_inputs`' (clause 9).
-    ``as_of`` is the last observation's date (clause 7); this milestone takes no date parameter, so
-    every input is a function of the whole series it is handed — M5 adds the prefix slice that makes
-    it causal.
+    ``as_of`` is the last observation's date (clause 7) and this function takes no date: every input
+    is a function of the whole series it is handed. The causal read — "how urgent was it on this
+    date?" — is :func:`read_urgency`'s, which slices the prefix and calls this (clause 15).
 
     ``view`` reaches only the crash input: a crash is defined relative to it, so
     :func:`~app.analysis.correlation.episodes_for` resolves the view's ``crash`` kind,
@@ -733,6 +817,46 @@ def sell_urgency(
         _crash_input(series, view=view, thresholds=thresholds),
     )
     return urgency_read_from_inputs(inputs, as_of=as_of, thresholds=thresholds)
+
+
+def read_urgency(
+    series: PriceSeries,
+    *,
+    view: SeriesView,
+    thresholds: ResolvedThresholds,
+    as_of: dt.date | None = None,
+) -> UrgencyRead:
+    """Read the sell urgency **as of ``as_of``**, from the observations at or before it only.
+
+    :func:`read_pace`'s urgency twin (docstring clause 15), and the same shape: it slices the prefix
+    and delegates to :func:`sell_urgency`, so the arithmetic stays single-implementation and
+    ``read_urgency(series, …, as_of=None) == sell_urgency(series, …)``.
+
+    ``view.start``/``view.end`` keep their display-only meaning and do **not** bound the read: a
+    crash is defined relative to the view's ``crash`` kind, ``crash_threshold`` and
+    ``volatility_k``, and :func:`~app.analysis.correlation.episodes_for`'s recorded stance is that
+    the episode scan reads the history it is given. So a view with a restrictive ``end`` and a later
+    ``as_of`` still reads to ``as_of`` — the window governs what is shown, not what is measured
+    (clause 14).
+
+    The prefix carries the *same* ``meta`` (so an equity view still gets the equity crash default
+    rather than the fallback), the same ``basis``, the prefix's own ``index``/``values`` and the
+    prefix's own ``source_span`` — that field is "the span of the observations handed to the
+    constructor", so reporting the full original span would contradict its own words. Nothing on the
+    read path consults it (``build_warnings`` is its only consumer and this module never calls it),
+    which is why it is a consistency point rather than a behavioural one.
+
+    Raises
+    ------
+    ValueError
+        ``series`` is empty (through :func:`sell_urgency`'s own refusal), ``as_of`` is earlier than
+        the first observation, or ``view`` asks for a crash definition
+        :mod:`app.analysis.episodes` refuses.
+
+    """
+    if as_of is None:
+        return sell_urgency(series, view=view, thresholds=thresholds)
+    return sell_urgency(_prefix_series(series, as_of), view=view, thresholds=thresholds)
 
 
 def _trend_stretch_input(values: pd.Series[float], thresholds: ResolvedThresholds) -> RuleInput:
@@ -863,6 +987,85 @@ def _rule_input(
 def _fires(value: float, threshold: float, comparison: Comparison) -> bool:
     """Return whether ``value`` meets ``threshold`` in the direction ``comparison`` names."""
     return value >= threshold if comparison == "at_least" else value <= threshold
+
+
+def _prefix_position(index: pd.DatetimeIndex, as_of: dt.date) -> int:
+    """Return how many observations sit at or before ``as_of`` (docstring clause 15).
+
+    One rule, one place: ``searchsorted`` on the normalised date with ``side="right"`` *is* "the
+    observations at or before ``as_of``", and it is the idiom
+    :func:`app.analysis.peaks.window_start_positions` already uses. ``side="right"`` makes ``as_of``
+    inclusive — an observation *on* the requested date belongs to the read — and ``normalize()``
+    makes it a date rather than an instant, which also neutralises the ``datetime``-is-a-``date``
+    subclass case: a requested ``2024-03-01 15:30`` is the first of March, not a moment after it.
+    The index is wrapped in a ``DatetimeIndex`` first so mypy strict sees a typed ``searchsorted``
+    rather than ``Any``, the same boundary :func:`app.analysis.peaks.window_start_positions` takes.
+
+    A date before the series starts is refused rather than returned as an unmeasurable read: a
+    backtest asking for a decision date before its own history begins is an integration bug, and the
+    message names the request, the first observation and the count at or before it. An *empty*
+    index is not refused here — it yields position ``0`` so the engines' own empty-series refusal
+    speaks, which keeps one message for one mistake.
+    """
+    if index.empty:
+        return 0
+
+    target = pd.Timestamp(as_of).normalize()
+    position = int(pd.DatetimeIndex(index).searchsorted(target, side="right"))
+    if position == 0:
+        first = pd.Timestamp(index[0]).date()
+        raise ValueError(
+            f"cannot read as of {target.date().isoformat()}: the series' first observation is "
+            f"{first.isoformat()}, so {position} observations sit at or before the requested date"
+        )
+    return position
+
+
+def _prefix_values(values: pd.Series[float], as_of: dt.date) -> pd.Series[float]:
+    """Return ``values`` truncated after the last observation at or before ``as_of`` (clause 15).
+
+    A positional ``iloc`` slice, so the result is a *new* series holding only the prefix: no label
+    slice whose end-inclusivity a reader has to know, and no later observation left in place for an
+    input to reach past. That is what makes the causality structural rather than a convention.
+    """
+    return values.iloc[: _prefix_position(pd.DatetimeIndex(values.index), as_of)]
+
+
+def _prefix_series(series: PriceSeries, as_of: dt.date) -> PriceSeries:
+    """Return ``series`` truncated at ``as_of``, as a :class:`~app.analysis.series.PriceSeries`.
+
+    :func:`sell_urgency` takes a carrier rather than a bare series, so the urgency door has to build
+    one. Every field but the data is carried through unchanged, and ``meta`` especially: the crash
+    input resolves its default from ``meta.asset_class``, so a dropped class would silently swap an
+    equity's 20 % for the fallback. ``source_span`` is recomputed from the *prefix's* own first and
+    last observation rather than copied, because the field's own words are "the span of the
+    observations handed to the constructor" — copying the full span would make the carrier
+    contradict its docstring. Nothing on the read path consults it (``build_warnings`` is its only
+    consumer and this module never calls it), so this is consistency, not behaviour.
+    """
+    position = _prefix_position(series.index, as_of)
+    index = pd.DatetimeIndex(series.index[:position], name=series.index.name)
+    values = series.values.iloc[:position]
+    if values.empty:
+        # No prefix at all: there is no span to report, and the caller's own empty-series refusal
+        # is what should speak. Carrying the full span keeps the carrier self-consistent until then.
+        return PriceSeries(
+            meta=series.meta,
+            index=index,
+            values=values,
+            basis=series.basis,
+            source_span=series.source_span,
+        )
+    return PriceSeries(
+        meta=series.meta,
+        index=index,
+        values=values,
+        basis=series.basis,
+        source_span=(
+            pd.Timestamp(index[0]).date(),
+            pd.Timestamp(index[-1]).date(),
+        ),
+    )
 
 
 def _select_band[BandType: str](

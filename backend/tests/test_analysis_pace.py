@@ -51,9 +51,24 @@ clause 11 and 13 give:
   proves the ``crash`` flag comes from ``episodes_for`` and not from a second, scalar copy of the
   crash rule (clause 13).
 
-What this file deliberately does *not* test: ``read_pace``/``read_urgency`` and the causal prefix
-slice (M5 owns them), the threshold vocabulary and its defaults (M1), and any band-to-multiplier or
-trading arithmetic (M6). Nothing here needs a database, a fixture from ``conftest.py`` or a clock.
+What this file deliberately does *not* test: the threshold vocabulary and its defaults (M1), and any
+band-to-multiplier or trading arithmetic (M6). Nothing here needs a database, a fixture from
+``conftest.py`` or a clock.
+
+The final section pins docstring clause 15 — the resolved read. Its two fixtures exist because the
+obvious fixture would make the no-look-ahead assertion **vacuous**:
+
+* **A dip followed by a new high** (:func:`_dip_then_new_high_values`) falls for half its length and
+  then climbs past its old high. The depth below the *running* peak at an early date is genuinely
+  different once the tail exists, so appending really does change what a whole-series measurement
+  would say — which is what gives the causality tests teeth.
+* **A crash that recovers** (:func:`_crash_then_recovery_values`), ``100 → 70 → … → 110``:
+  unrecovered through the fall, recovered by the end, so the ``crash`` flag at a date inside the
+  fall is genuinely flipped by the later recovery.
+
+The causality assertion and its negative control are written as a pair, deliberately: an assertion
+that later data changes nothing passes on any fixture the future cannot touch, and a look-ahead bug
+would hide behind it.
 """
 
 from __future__ import annotations
@@ -82,6 +97,8 @@ from app.analysis.pace import (
     UrgencyRead,
     buy_pace,
     pace_read_from_inputs,
+    read_pace,
+    read_urgency,
     recent_slope,
     sell_urgency,
     urgency_read_from_inputs,
@@ -1210,3 +1227,360 @@ def test_the_crash_input_reports_a_depth_in_the_buy_engines_own_unit() -> None:
     assert crash.value is not None
     assert drawdown.value == crash.value
     assert crash.value > 0.0
+
+
+# --- clause 15: the resolved read, the prefix and no look-ahead ------------------------
+
+
+def _dip_then_new_high_values() -> pd.Series[float]:
+    """Return a long fall, then a tail that soars past the old high (clause 15).
+
+    The fixture the causality tests need, and the reason the obvious fixture would make them
+    vacuous: for the first 150 observations the series falls steadily from 100 to 70, so a read
+    *there* is deep below its running peak; the next 150 climb past the old high to 160, so the
+    full series ends at its high with a depth of zero. A whole-series measurement and a prefix
+    measurement therefore genuinely disagree, which is what a look-ahead bug would produce — a
+    fixture whose future could not move an early read would let such a bug pass.
+
+    Calendar days rather than business days: the only thing this fixture has to make disagree is
+    the drawdown, and a plain daily index keeps the arithmetic checkable by hand.
+    """
+    index = pd.DatetimeIndex(
+        [dt.date(2020, 1, 1) + dt.timedelta(days=offset) for offset in range(300)], name="date"
+    )
+    values = [
+        100.0 - 0.2 * offset if offset < 150 else 70.0 + 0.6 * (offset - 150)
+        for offset in range(300)
+    ]
+    return pd.Series(values, index=index, dtype="float64")
+
+
+def _crash_then_recovery_values() -> list[float]:
+    """Return ``100 → 70 → … → 110``: unrecovered through the fall, recovered by the end.
+
+    The urgency counterpart of :func:`_dip_then_new_high_values`, and it has the same job. At
+    observation 12 (the 70) the episode is unrecovered, so the ``crash`` flag is ``True``; by the
+    end the price is a new high, the episode is recovered and the flag is ``False``. A read that
+    looked ahead would report the recovered state at the earlier date, and the prefix read is what
+    keeps the flag honest (clause 13).
+    """
+    return [100.0] * 10 + [90.0, 80.0, 70.0] + [80.0, 90.0, 100.0, 110.0]
+
+
+def test_the_resolved_read_is_the_plain_read_on_the_whole_series() -> None:
+    """``as_of=None`` is the last observation, and the read is the engine's own, field for field.
+
+    ``buy_pace``/``sell_urgency`` answer "how does the series you handed me read at its own end";
+    the resolved doors add the prefix and nothing else (clause 15). Asserted as dataclass equality
+    over every field — band, score, inputs, cut, date, thresholds and warnings — so a second
+    implementation creeping in behind one of the two names fails here.
+    """
+    thresholds = resolve_thresholds()
+    values = _dip_then_new_high_values()
+    rises = _price_series(_crash_then_recovery_values())
+
+    assert read_pace(values, thresholds=thresholds) == buy_pace(values, thresholds=thresholds)
+    assert read_urgency(rises, view=SeriesView(), thresholds=thresholds) == sell_urgency(
+        rises, view=SeriesView(), thresholds=thresholds
+    )
+
+
+def test_a_read_at_a_date_is_the_read_of_the_series_truncated_there() -> None:
+    """The causality, structurally: the read at ``t`` *is* the read of the prefix ending at ``t``.
+
+    The equality that makes "computed from the prefix only" an assertion rather than a comment.
+    A date is inclusive, so the prefix is observations ``0..k-1`` where ``k`` is the count at or
+    before it — the read must not stop one short, and must not take one extra.
+    """
+    thresholds = resolve_thresholds()
+    full = _dip_then_new_high_values()
+
+    for position in (0, 5, 60, 119, 120, 240, len(full) - 1):
+        day = pd.Timestamp(full.index[position]).date()
+        assert read_pace(full, thresholds=thresholds, as_of=day) == buy_pace(
+            full.iloc[: position + 1], thresholds=thresholds
+        )
+
+    rises = _price_series(_crash_then_recovery_values())
+    for position in (0, 9, 12, 13, len(rises.values) - 1):
+        day = pd.Timestamp(rises.index[position]).date()
+        prefix = _price_series_from(rises.values.iloc[: position + 1])
+        assert read_urgency(
+            rises, view=SeriesView(), thresholds=thresholds, as_of=day
+        ) == sell_urgency(prefix, view=SeriesView(), thresholds=thresholds)
+
+
+def test_appending_later_observations_changes_no_earlier_read() -> None:
+    """The no-look-ahead assertion: extending the series and re-reading an old date changes nothing.
+
+    Plan D14 as an assertion. Each date is read three times — on the series cut at that date, on the
+    series extended by fifty observations, and on the full series — and the three reads must be
+    equal. The dates include ones *before* :data:`SLOPE_WINDOW` observations have accumulated, so
+    the partially-measurable state is exercised on a prefix and not only on a whole series.
+
+    Paired with :func:`test_a_look_ahead_read_would_report_the_future` deliberately: this assertion
+    alone would pass on any fixture the future cannot touch, which is exactly how a look-ahead bug
+    survives a suite.
+    """
+    thresholds = resolve_thresholds()
+    full = _dip_then_new_high_values()
+    length = len(full)
+
+    for position in (0, 5, 20, 60, 119, 150, 210, length - 1):
+        day = pd.Timestamp(full.index[position]).date()
+        expected = read_pace(full.iloc[: position + 1], thresholds=thresholds, as_of=day)
+        for extension in (position + 1, min(position + 50, length), length):
+            assert read_pace(full.iloc[:extension], thresholds=thresholds, as_of=day) == expected
+
+    rises = _price_series(_crash_then_recovery_values())
+    size = len(rises.values)
+    for position in (0, 9, 12, 13):
+        day = pd.Timestamp(rises.index[position]).date()
+        expected_urgency = read_urgency(
+            _price_series_from(rises.values.iloc[: position + 1]),
+            view=SeriesView(),
+            thresholds=thresholds,
+            as_of=day,
+        )
+        for extension in (position + 1, size):
+            extended = _price_series_from(rises.values.iloc[:extension])
+            assert (
+                read_urgency(extended, view=SeriesView(), thresholds=thresholds, as_of=day)
+                == expected_urgency
+            )
+
+
+def test_a_look_ahead_read_would_report_the_future() -> None:
+    """The negative control that gives the no-look-ahead test teeth (clause 15).
+
+    On this fixture the future genuinely moves the numbers, so a read that measured the whole
+    series and merely stamped an earlier date on it would be a *different* read — and these two
+    assertions name the difference:
+
+    * the depth below the running peak at an early date is deep, while the whole-series read ends
+      at a new high with none;
+    * the ``crash`` flag inside the fall is ``True``, while the whole-series urgency read has the
+      episode recovered and reads ``hold``.
+    """
+    thresholds = resolve_thresholds()
+    full = _dip_then_new_high_values()
+
+    look_ahead = buy_pace(full, thresholds=thresholds)
+    # 2020-01-01 + 119 days = 2020-04-29, inside the fall, where the depth is 23.8 %.
+    early = read_pace(full, thresholds=thresholds, as_of=dt.date(2020, 4, 29))
+    assert early.inputs[0].value == pytest.approx(0.238)
+    assert look_ahead.inputs[0].value == pytest.approx(0.0, abs=1e-12)
+    assert early.inputs[0].value != look_ahead.inputs[0].value
+    assert early.band == "fast"
+    assert look_ahead.band == "steady"
+
+    rises = _price_series(_crash_then_recovery_values())
+    # 2020-01-01 + 12 days = 2020-01-13, the 80 on the way down to the 70.
+    inside_the_fall = read_urgency(
+        rises, view=SeriesView(), thresholds=thresholds, as_of=dt.date(2020, 1, 13)
+    )
+    recovered = sell_urgency(rises, view=SeriesView(), thresholds=thresholds)
+    assert inside_the_fall.inputs[2].fired is True
+    assert recovered.inputs[2].fired is False
+    assert inside_the_fall.band == "trim_faster"
+    assert recovered.band == "hold"
+
+
+def test_a_request_between_observations_reads_the_preceding_one() -> None:
+    """A date with no observation snaps back to the last one at or before it (clause 15).
+
+    Load-bearing for M7's ``--lump-sum-date``, which a user types as an arbitrary date: a Saturday
+    must read as the Friday, and the read's own ``as_of`` must *be* the Friday, because every input
+    beside it was measured then and the warning text is dated from it.
+    """
+    thresholds = resolve_thresholds()
+    values = _exponential_series(GROWTH_10_PCT_PER_YEAR, 40)
+    friday = dt.date(2020, 2, 28)
+    assert pd.Timestamp(values.index[-1]).date() == friday
+
+    saturday = read_pace(values, thresholds=thresholds, as_of=dt.date(2020, 2, 29))
+    assert saturday.as_of == friday
+    assert saturday == read_pace(values, thresholds=thresholds, as_of=friday)
+
+    # A mid-series weekend behaves the same way, so this is not an artefact of reading the end.
+    sunday = read_pace(values, thresholds=thresholds, as_of=dt.date(2020, 1, 19))
+    assert sunday.as_of == dt.date(2020, 1, 17)
+    assert sunday == read_pace(values, thresholds=thresholds, as_of=dt.date(2020, 1, 17))
+
+    # A ``datetime`` is a ``date`` subclass; it is normalised, so the time component is not read
+    # as "later that day".
+    midday = read_pace(values, thresholds=thresholds, as_of=dt.datetime(2020, 2, 29, 15, 30))
+    assert midday.as_of == friday
+    assert midday == saturday
+
+
+def test_a_date_before_the_series_starts_is_refused() -> None:
+    """A decision date before the history begins is an integration bug, not a data finding.
+
+    The message must name the request and the first observation, so a reader is not sent looking
+    at the data for an empty series this function never received.
+    """
+    thresholds = resolve_thresholds()
+
+    with pytest.raises(ValueError, match=r"as of 2019-12-31.*first observation is 2020-01-01"):
+        read_pace(_dip_then_new_high_values(), thresholds=thresholds, as_of=dt.date(2019, 12, 31))
+    with pytest.raises(ValueError, match=r"as of 2019-12-31.*first observation is 2020-01-01"):
+        read_urgency(
+            _price_series(_crash_then_recovery_values()),
+            view=SeriesView(),
+            thresholds=thresholds,
+            as_of=dt.date(2019, 12, 31),
+        )
+
+    # One day later is a real read: the boundary is the first observation, not anything before it.
+    assert read_pace(
+        _dip_then_new_high_values(), thresholds=thresholds, as_of=dt.date(2020, 1, 1)
+    ).as_of == dt.date(2020, 1, 1)
+
+
+def test_an_empty_series_is_refused_through_both_resolved_reads() -> None:
+    """Clause 6's refusal reaches the resolved doors unchanged, with and without a date."""
+    thresholds = resolve_thresholds()
+    empty_series = PriceSeries(
+        meta=SP500_META,
+        index=pd.DatetimeIndex([], name="date"),
+        values=_empty_series(),
+        basis="price",
+        source_span=(dt.date(2020, 1, 1), dt.date(2020, 1, 1)),
+    )
+
+    with pytest.raises(ValueError, match="empty series"):
+        read_pace(_empty_series(), thresholds=thresholds)
+    with pytest.raises(ValueError, match="empty series"):
+        read_pace(_empty_series(), thresholds=thresholds, as_of=AS_OF)
+    with pytest.raises(ValueError, match="empty series"):
+        read_urgency(empty_series, view=SeriesView(), thresholds=thresholds)
+    with pytest.raises(ValueError, match="empty series"):
+        read_urgency(empty_series, view=SeriesView(), thresholds=thresholds, as_of=AS_OF)
+
+
+def test_a_prefix_reads_partially_or_fully_measurably_and_never_unmeasurably() -> None:
+    """Both reachable measurability states, and the honest statement of the limit (clause 15).
+
+    A 200-observation prefix cannot hold a 252-session volatility, so ``volatility_ratio`` is
+    unknown, fires nothing, is named in the warning **dated at the prefix's own end**, and the score
+    is normalised over the known weights (``2/6``). A 10-observation prefix also has no one-month
+    slope, so two inputs are unknown and the score is over four.
+
+    The sweep then states the limit rather than leaving a reader to infer it: no prefix of a
+    non-empty series reads as unmeasurable, because ``drawdown`` and ``recovery`` are measurable
+    from a single observation. ``band is None`` remains reachable through the seam only.
+    """
+    thresholds = resolve_thresholds()
+    values = _exponential_series(GROWTH_10_PCT_PER_YEAR, 300)
+
+    two_hundred = read_pace(
+        values, thresholds=thresholds, as_of=pd.Timestamp(values.index[199]).date()
+    )
+    assert [rule_input.known for rule_input in two_hundred.inputs] == [True, True, False, True]
+    assert [rule_input.fired for rule_input in two_hundred.inputs] == [False, True, False, False]
+    assert two_hundred.score == pytest.approx(2 / 6)
+    assert two_hundred.band == "slow"
+    assert two_hundred.as_of == dt.date(2020, 10, 9)
+    assert two_hundred.warnings == (
+        f"pace input volatility_ratio is not measurable as of {two_hundred.as_of.isoformat()}",
+    )
+
+    ten = read_pace(values, thresholds=thresholds, as_of=pd.Timestamp(values.index[9]).date())
+    assert [rule_input.known for rule_input in ten.inputs] == [True, False, False, True]
+    assert [rule_input.fired for rule_input in ten.inputs] == [False, False, False, False]
+    assert ten.score == 0.0
+    assert ten.band == "very_slow"
+    assert ten.warnings == (
+        f"pace input slope is not measurable as of {ten.as_of.isoformat()}",
+        f"pace input volatility_ratio is not measurable as of {ten.as_of.isoformat()}",
+    )
+
+    bands = {
+        position: read_pace(
+            values, thresholds=thresholds, as_of=pd.Timestamp(values.index[position]).date()
+        ).band
+        for position in range(len(values))
+    }
+    assert all(band is not None for band in bands.values())
+
+
+def test_a_market_override_moves_one_market_and_a_global_one_moves_them_all() -> None:
+    """Thresholds applied per market and globally, with the provenance M8 will print (clause 15).
+
+    One name, three resolutions, one date. ``pace_drawdown = 0.30`` globally makes the 23.8 % dip
+    read as *not* a drawdown for every market; the same name scoped to ``sp500`` at ``0.10`` moves
+    only ``sp500``'s band and leaves another market on the global value. Plan §8.1 read literally:
+    a market override changes that market's band, a global override changes every market's, and
+    ``sources`` is what lets the report say whose edit produced the band.
+    """
+    thresholds = resolve_thresholds({"pace_drawdown": 0.30})
+    sp500 = resolve_thresholds({"pace_drawdown": 0.30}, {"pace_drawdown": 0.10}, series_id="sp500")
+    untouched = resolve_thresholds({"pace_drawdown": 0.30}, {}, series_id="gold")
+    full = _dip_then_new_high_values()
+    day = dt.date(2020, 4, 29)
+
+    global_read = read_pace(full, thresholds=thresholds, as_of=day)
+    market_read = read_pace(full, thresholds=sp500, as_of=day)
+    other_read = read_pace(full, thresholds=untouched, as_of=day)
+
+    assert global_read.inputs[0].threshold == 0.30
+    assert global_read.inputs[0].fired is False
+    assert global_read.score == pytest.approx(1 / 3)
+    assert global_read.band == "slow"
+
+    # The market value disagrees with the global one and wins, and its provenance says so.
+    assert market_read.inputs[0].threshold == 0.10
+    assert market_read.inputs[0].fired is True
+    assert market_read.score == pytest.approx(2 / 3)
+    assert market_read.band == "fast"
+    assert market_read.thresholds.sources["pace_drawdown"] == "market"
+    assert global_read.thresholds.sources["pace_drawdown"] == "global"
+
+    # A market with no row of its own keeps the global value and therefore the global band.
+    assert other_read == global_read
+    assert untouched.sources["pace_drawdown"] == "global"
+
+    # The echoed object is the one passed in, so the difference above is the override and not a
+    # fresh resolution that happens to agree.
+    assert market_read.thresholds is sp500
+
+
+def test_a_resolved_read_echoes_the_thresholds_it_was_given() -> None:
+    """``read.thresholds is thresholds`` through both doors, so a renderer can print the rule.
+
+    These functions do not resolve, validate or read a threshold (clause 15, plan D4): the set
+    arrives already resolved and is carried, not reconstructed.
+    """
+    thresholds = resolve_thresholds({"pace_drawdown": 0.15})
+
+    pace_read = read_pace(
+        _dip_then_new_high_values(), thresholds=thresholds, as_of=dt.date(2020, 4, 29)
+    )
+    urgency_read = read_urgency(
+        _price_series(_crash_then_recovery_values()),
+        view=SeriesView(),
+        thresholds=thresholds,
+        as_of=dt.date(2020, 1, 13),
+    )
+
+    assert pace_read.thresholds is thresholds
+    assert urgency_read.thresholds is thresholds
+    assert pace_read.inputs[0].threshold == 0.15
+
+
+def test_a_view_window_does_not_bound_the_read() -> None:
+    """``view.start``/``view.end`` govern what is displayed, not what is measured (clause 15).
+
+    :func:`app.analysis.correlation.episodes_for` records that stance, and this is the resolved
+    read living by it: a view whose ``end`` is years before ``as_of`` still reads to ``as_of``.
+    """
+    thresholds = resolve_thresholds()
+    series = _price_series(_crash_then_recovery_values())
+    windowed = SeriesView(start=dt.date(2020, 1, 1), end=dt.date(2020, 1, 5))
+    last = pd.Timestamp(series.index[-1]).date()
+
+    read = read_urgency(series, view=windowed, thresholds=thresholds, as_of=last)
+
+    assert read.as_of == last
+    assert read == sell_urgency(series, view=windowed, thresholds=thresholds)
