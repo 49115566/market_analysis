@@ -62,6 +62,7 @@ from app.api.health import router as health_router
 from app.api.markets import router as markets_router
 from app.api.rules import router as rules_router
 from app.api.series import router as series_router
+from app.api.settings import router as settings_router
 from app.config import FRONTEND_DIST, settings
 from app.ingest.registry import Registry, load_registry
 from app.sources.base import Source
@@ -105,6 +106,7 @@ def create_app(
     application.include_router(markets_router)
     application.include_router(series_router)
     application.include_router(rules_router)
+    application.include_router(settings_router)
     application.include_router(health_router)
     _mount_frontend(application, FRONTEND_DIST if frontend_dist is None else frontend_dist)
     return application

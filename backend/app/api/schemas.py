@@ -120,6 +120,8 @@ __all__ = [
     "SettingsResponse",
     "StatsResponse",
     "ThresholdsOut",
+    "ThresholdsResetOut",
+    "ThresholdsWrittenOut",
     "envelope",
 ]
 
@@ -1038,3 +1040,39 @@ class SettingsResponse(_Model):
     backtest: BacktestAssumptionsOut
     thresholds: ThresholdsOut
     keys: list[MaskedKeyOut] = Field(default_factory=list)
+
+
+class ThresholdsWrittenOut(_Model):
+    """One threshold write's answer: which scope was written, how many rows, and the state it left.
+
+    ``thresholds`` is the **re-read** resolved set rather than the candidate the route validated,
+    so a screen that renders it is showing what the database holds. That is the same choice the
+    CLI's ``thresholds`` command makes when it re-reads after a write, and it is why this model
+    exists at all: a write that answered only ``{"written": 2}`` would leave the caller to a second
+    ``GET`` to find out whether its edit is the one in force.
+
+    ``market`` is ``None`` for a global write and the slug for a market override, so the answer
+    names the scope it changed — and ``written`` is the number of names the request carried, all of
+    which landed, because a refusal at the validation gate persists nothing.
+    """
+
+    market: str | None
+    written: int
+    thresholds: ThresholdsOut
+
+
+class ThresholdsResetOut(_Model):
+    """One reset's answer: which scope was cleared, how many rows went, and the state it left.
+
+    ``removed`` is the row count, which distinguishes the two questions a reset can answer: with no
+    ``market`` every row goes (``removed`` counts both scopes) and every threshold reads source
+    ``default``; with a market only that market's rows go, so ``removed`` counts those and the
+    market's thresholds fall back to the **global** values with source ``global``.
+
+    ``removed: 0`` with a 200 is a real answer — a reset with nothing stored has already been
+    satisfied — and is why the count is reported rather than the response being a bare 204.
+    """
+
+    market: str | None
+    removed: int
+    thresholds: ThresholdsOut
