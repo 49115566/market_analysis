@@ -115,22 +115,78 @@ decisions are written down because the code cannot explain them on its own, and 
     decision whose pace read was unmeasurable. The order is fixed so a renderer can print the tuple
     as it stands.
 
-11. **The view is a display setting here, and this module says so instead of pretending.** The buy
-    pace engine takes a bare ``pd.Series``; nothing in the contributions loop resolves a crash
-    definition, so ``view`` reaches only the window warning of decision 10. It is taken anyway
-    because plan §6.4 fixes the signature and M7's lump-sum mode *does* need it for
-    :func:`~app.analysis.pace.read_urgency`, and both modes being callable with the same keyword
-    arguments is what lets M8 write one call site.
+11. **The view is a display setting for the contributions mode and a live input for the lump-sum
+    one.** The buy pace engine takes a bare ``pd.Series``; nothing in the contributions loop
+    resolves a crash definition, so there ``view`` reaches only the window warning of decision 10.
+    The lump-sum mode is different: its decisions are sell-urgency reads, and
+    :func:`~app.analysis.pace.read_urgency` resolves the crash input through the view's ``crash``
+    kind, ``crash_threshold`` and ``volatility_k``. Both modes are therefore callable with the same
+    keyword arguments — which is what lets M8 write one call site — while the value differs because
+    the question does.
 
-    ``start`` is the backtest's own window and is not read from the view: a chart's window and a
-    backtest's start are different questions, and one parameter cannot answer both.
+    ``start`` is the contributions backtest's own window and is not read from the view: a chart's
+    window and a backtest's start are different questions, and one parameter cannot answer both.
 
-What this module deliberately does *not* do: the lump-sum mode, the sell fractions and re-entry
-(plan D11, M7's ``run_lump_sum``); any threshold resolution, validation or persistence (M1/M2 own
-those, and this module reads a resolved set); rendering, caching or explaining any of it (M8 and
-phase 7). It reads no clock, opens no file and touches no database — the plan §7 purity walk's
-deny-list — so a backtest can be driven from a hand-built series and a test never needs a fixture
-from ``conftest.py``.
+12. **The sell-fraction table is four exact fractions of the units held, and it is not a notional.**
+    ``hold 0.0``, ``trim_slowly 0.25``, ``trim_faster 0.5``, ``sell_all 1.0``, written as literals
+    for decision 4's reason: each non-zero entry is an exact binary fraction, and ``sell_all``'s
+    ``1.0`` times the units held is *exactly* those units, so
+    :meth:`Ledger.sell`'s "cannot sell more than held" is unreachable rather than merely unlikely
+    (plan §2.2). The fraction is taken of ``ledger.units`` and never of a money amount, because a
+    fraction of value would have to be re-priced at the trade's own price and the two readings
+    would drift apart.
+
+    A consequence worth stating because it looks like a bug and is not: repeated trims leave a
+    residue that never reaches zero. Eleven ``trim_slowly`` decisions keep ``0.75 ** 11`` of the
+    original holding — a real, small, positive position. Only ``sell_all`` empties the ledger.
+
+13. **An unmeasurable urgency read holds, and says so per date.** ``band is None`` falls back to
+    :data:`BASELINE_URGENCY` — ``hold``, selling nothing — and the date joins the warnings, exactly
+    as an unmeasurable *pace* read falls back to the baseline multiplier in decision 4. The
+    asymmetry is the point: "I could not read the urgency" is emphatically not "sell everything",
+    and a fallback that emptied the holding on a measurement failure would be the most expensive
+    possible default. As with the pace read, this state is unreachable from
+    :func:`~app.analysis.pace.read_urgency` on a non-empty prefix, so the tests reach it by
+    ``monkeypatch``.
+
+14. **A lump sum enters on the first observation at or after the requested date, and both modes are
+    one loop over one ledger.** ``at`` is a request rather than a date the calendar may honour
+    literally: before the series it invests at the first observation (``start``'s stance in decision
+    3), between observations it invests at the next one (a plan cannot buy on a day the market did
+    not trade), and after the last observation it is refused, naming that observation.
+
+    Sale decisions are the month-first observations **strictly after** the entry, so the entry month
+    is the entry and can never attempt a sale against an empty holding — prevented structurally
+    rather than by a check. A lump sum entered in the final month therefore has no sale decision at
+    all, and a bought-and-held result with ``rule_moves == 0`` is a legitimate answer rather than an
+    error: unlike the contributions mode, nothing was left undone.
+
+    Both modes are the same walk: :class:`_Decision` carries ``amount``, ``multiplier`` and
+    ``sell_fraction``, so a contributions decision buys a fraction of a month's budget and a
+    lump-sum decision sells a fraction of the holding, through one :class:`Ledger`. Neither mode
+    has a budget-match check to make except the contributions one (decision 1): both lump-sum plans
+    deposit ``lump_sum_amount`` exactly once, in the same decision, so their totals are equal by
+    construction.
+
+15. **The one-way sell rule is printed unconditionally, and the paired record is built in one
+    place.** ``warnings`` is in-sample, then the terms, then — for every lump-sum result, whether or
+    not a sale ever fired — the caveat that cash raised by a sale is never re-invested (plan D11).
+    It is a property of the mode rather than of the run, so making it conditional would let a
+    reader conclude that re-entry happened. The order is then the view's window and one line per
+    unmeasurable read, in date order.
+
+    :func:`_summary` builds all thirteen fields of :class:`BacktestSummary` from the two
+    :class:`_PlanRun` objects, so "completes the record for both modes" is one construction rather
+    than two that can drift. The mode-specific part is one argument: the observation the portfolio's
+    life begins at — the first contribution's month, or the lump sum's entry — which is what
+    drawdown and exposure are measured from (decision 8).
+
+What this module deliberately does *not* do: re-entry after a sale (plan D11 — the rule is one-way
+by decision, and the caveat above is how the limitation travels with the numbers); any threshold
+resolution, validation or persistence (M1/M2 own those, and this module reads a resolved set);
+rendering, caching or explaining any of it (M8 and phase 7). It reads no clock, opens no file and
+touches no database — the plan §7 purity walk's deny-list — so a backtest can be driven from a
+hand-built series and a test never needs a fixture from ``conftest.py``.
 """
 
 from __future__ import annotations
@@ -145,7 +201,7 @@ import pandas as pd
 
 from app.analysis.episodes import drawdown
 from app.analysis.metrics import DAYS_PER_YEAR
-from app.analysis.pace import PaceBand, read_pace
+from app.analysis.pace import PaceBand, UrgencyBand, read_pace, read_urgency
 from app.analysis.rules import ResolvedThresholds
 from app.analysis.series import PriceSeries
 from app.analysis.settings import SeriesView
@@ -172,6 +228,24 @@ CONTRIBUTION_MULTIPLIERS: dict[PaceBand, float] = {
 # month's budget" is one rule and it must not be spelled 1.0 in three places.
 BASELINE_MULTIPLIER = 1.0
 
+# The fraction of the held units a sell-urgency band sells, per band (docstring clause 12). All
+# three non-zero entries are exact binary fractions and the fourth is the identity on zero, which is
+# what makes "sell a quarter of the holding" exact and "sell all of it" *exactly* the units held
+# (``1.0 * units == units``), so ``Ledger.sell``'s "cannot sell more than held" stays unreachable
+# rather than merely unlikely (plan §2.2).
+LUMP_SUM_SELL_FRACTIONS: dict[UrgencyBand, float] = {
+    "hold": 0.0,
+    "trim_slowly": 0.25,
+    "trim_faster": 0.5,
+    "sell_all": 1.0,
+}
+
+# The band a sale decision falls back to when its urgency read is not measurable (docstring clause
+# 13), and therefore the fraction it sells. ``hold`` rather than nothing or ``sell_all``:
+# "I could not read the urgency" is emphatically not "sell everything" — the mirror of
+# :data:`BASELINE_MULTIPLIER`, and for the same reason.
+BASELINE_URGENCY: UrgencyBand = "hold"
+
 # The money-weighted return's solver: a fixed iteration count over a fixed bracket (docstring
 # clause 7). 200 halvings take the bracket ``10.0 - (-0.9999)`` to below ``1e-60``, which is far
 # past float64's resolution, so the answer is the exact root of the bracket's arithmetic rather
@@ -191,6 +265,13 @@ WARNING_ASSUMPTIONS_TEMPLATE = (
 )
 WARNING_UNMEASURED_PACE_TEMPLATE = (
     "pace read as of {as_of} is not measurable; the fixed {multiplier:g}x budget was invested"
+)
+WARNING_UNMEASURED_URGENCY_TEMPLATE = (
+    "urgency read as of {as_of} is not measurable; the holding was held (0% sold)"
+)
+WARNING_ONE_WAY_TEMPLATE = (
+    "the sell rule is one-way: cash raised from a sale is never re-invested, so a sold holding "
+    "stays sold"
 )
 WARNING_VIEW_WINDOW_TEMPLATE = (
     "the view's display window ({start} to {end}) is ignored: the backtest ran over {span_start} "
@@ -462,16 +543,26 @@ class BacktestResult:
 
 @dataclass(frozen=True)
 class _Decision:
-    """One contribution: where it happens, what the plan invests, and the date its pace was read at.
+    """One decision: where it happens, what it moves, and the date its rule was read at.
 
-    ``multiplier`` is the whole decision — the baseline's decisions carry
-    :data:`BASELINE_MULTIPLIER` and the rule's carry the band's, so the two plans are one loop over
-    one ledger with different numbers (docstring clauses 1 and 4).
+    The record is shared by both modes and says everything either of them needs: ``amount`` is what
+    the plan is given at that observation (a month's budget, or the one lump sum), ``multiplier`` is
+    what fraction of it the buy pace invests, and ``sell_fraction`` is what fraction of the *held
+    units* the sell urgency sells. A contributions decision therefore carries a non-zero ``amount``
+    and ``sell_fraction == 0.0``, and a lump-sum sale decision carries ``amount == 0.0`` and a
+    non-zero ``sell_fraction`` — so one loop over one ledger serves both modes instead of a second
+    ledger loop (docstring clauses 1, 12 and 14).
+
+    Both new fields are plain floats with ``0.0`` defaults rather than ``float | None``: "this
+    decision buys nothing" is a quantity of zero, not a missing quantity, and a three-way optional
+    record is the kind of union mypy ``--strict`` fights over for no gain.
     """
 
     position: int
     as_of: dt.date
     multiplier: float
+    amount: float = 0.0
+    sell_fraction: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -653,8 +744,13 @@ def run_contributions(
             f"contribute in; the last observation is {last.isoformat()}"
         )
 
-    rule_calendar = _rule_calendar(series, thresholds=thresholds, positions=positions)
-    baseline_calendar = _fixed_calendar(series, positions=positions)
+    rule_calendar = _funded(
+        _rule_calendar(series, thresholds=thresholds, positions=positions),
+        amount=assumptions.monthly_amount,
+    )
+    baseline_calendar = _funded(
+        _fixed_calendar(series, positions=positions), amount=assumptions.monthly_amount
+    )
 
     rule_run = _run_plan(series, assumptions=assumptions, decisions=rule_calendar.decisions)
     baseline_run = _run_plan(series, assumptions=assumptions, decisions=baseline_calendar.decisions)
@@ -666,30 +762,13 @@ def run_contributions(
         )
 
     first_position = positions[0]
-    last_price = float(series.values.iloc[-1])
-    summary = BacktestSummary(
-        final_value=float(rule_run.curve.iloc[-1]),
-        baseline_final_value=float(baseline_run.curve.iloc[-1]),
-        total_contributed=rule_run.contributed,
-        baseline_total_contributed=baseline_run.contributed,
-        money_weighted_return=_plan_money_weighted_return(
-            series, assumptions=assumptions, decisions=rule_calendar.decisions, final=rule_run
-        ),
-        baseline_money_weighted_return=_plan_money_weighted_return(
-            series,
-            assumptions=assumptions,
-            decisions=baseline_calendar.decisions,
-            final=baseline_run,
-        ),
-        max_drawdown=_max_drawdown(rule_run.curve, first_position=first_position),
-        baseline_max_drawdown=_max_drawdown(baseline_run.curve, first_position=first_position),
-        time_in_market=_time_in_market(rule_run.exposures, first_position=first_position),
-        baseline_time_in_market=_time_in_market(
-            baseline_run.exposures, first_position=first_position
-        ),
-        rule_moves=rule_run.moves,
-        cash_value=rule_run.ledger.cash,
-        invested_value=rule_run.ledger.invested(price=last_price),
+    summary = _summary(
+        series,
+        rule_run,
+        baseline_run,
+        rule_decisions=rule_calendar.decisions,
+        baseline_decisions=baseline_calendar.decisions,
+        first_position=first_position,
     )
     return BacktestResult(
         mode="contributions",
@@ -705,6 +784,241 @@ def run_contributions(
             series=series,
             unmeasured=rule_calendar.unmeasured,
         ),
+    )
+
+
+def run_lump_sum(
+    series: PriceSeries,
+    *,
+    view: SeriesView,
+    thresholds: ResolvedThresholds,
+    assumptions: BacktestAssumptions,
+    at: dt.date,
+) -> BacktestResult:
+    """Run the one-way lump-sum sell rule against a buy-and-hold baseline (plan §6.4, D11).
+
+    One amount goes in, once, at the first observation on or after ``at``; after that the plan only
+    ever *sells*. At the first observation of each calendar month strictly after the entry,
+    :func:`~app.analysis.pace.read_urgency` is read **as of that date** (the prefix door, never the
+    ``as_of``-less engine — plan D14) and the band selects a fraction of the held units to move to
+    cash through :data:`LUMP_SUM_SELL_FRACTIONS` (docstring clause 12). The cash is never
+    re-invested: the rule is one-way by decision (plan D11), and that limitation is printed with the
+    results rather than left for a reader to infer.
+
+    The baseline is "buy and hold from the same date" — one decision, the same amount, the same
+    date, with no sale ever — so the two plans differ in exactly the sell rule and in nothing else.
+
+    Why the entry is "on or after" (docstring clause 14): ``at`` is a *request*, not a date the
+    calendar may honour literally. An ``at`` before the series is the first observation, matching
+    ``start``'s stance in :func:`run_contributions`; an ``at`` between two observations is the next
+    one, because a plan cannot buy on a day the market did not trade; and an ``at`` after the last
+    observation is refused, because there is no bar at which the money could go in.
+
+    Sale decisions are the month-first observations **strictly after** the entry, so a sale can
+    never be attempted against an empty holding: the entry month's decision *is* the entry, and it
+    buys. A lump sum entered in the last month therefore has no sale decision at all, which is a
+    legitimate bought-and-held result rather than an error.
+
+    Returns
+    -------
+    BacktestResult
+        ``mode="lump_sum"``, both curves, the paired summary and the warnings, which always begin
+        with the in-sample line, the assumptions line and the one-way caveat (docstring clause 15).
+
+    Raises
+    ------
+    ValueError
+        ``at`` is after the last observation, ``assumptions`` refuses its terms, or an urgency read
+        refuses its view's crash definition.
+
+    """
+    entry = _entry_position(series, at=at)
+    rule_calendar = _lump_sum_calendar(
+        series, view=view, thresholds=thresholds, assumptions=assumptions, entry=entry
+    )
+    baseline_calendar = _lump_sum_baseline_calendar(series, assumptions=assumptions, entry=entry)
+
+    rule_run = _run_plan(series, assumptions=assumptions, decisions=rule_calendar.decisions)
+    baseline_run = _run_plan(series, assumptions=assumptions, decisions=baseline_calendar.decisions)
+    # No budget-match check here, unlike ``run_contributions``: both plans deposit
+    # ``lump_sum_amount`` exactly once, in the same decision, so the equality is structural rather
+    # than an invariant to enforce (docstring clause 14).
+
+    summary = _summary(
+        series,
+        rule_run,
+        baseline_run,
+        rule_decisions=rule_calendar.decisions,
+        baseline_decisions=baseline_calendar.decisions,
+        first_position=entry,
+    )
+    return BacktestResult(
+        mode="lump_sum",
+        series_id=series.meta.id,
+        assumptions=assumptions,
+        in_sample=True,
+        rule_curve=rule_run.curve,
+        baseline_curve=baseline_run.curve,
+        summary=summary,
+        warnings=_warnings(
+            assumptions=assumptions,
+            view=view,
+            series=series,
+            unmeasured=(),
+            unmeasured_urgency=rule_calendar.unmeasured,
+            one_way=True,
+        ),
+    )
+
+
+def _entry_position(series: PriceSeries, *, at: dt.date) -> int:
+    """Return the position of the first observation on or after ``at`` (docstring clause 14).
+
+    ``searchsorted`` with ``side="left"`` on the normalised date is exactly "the first observation
+    at or after ``at``", and it is the idiom :func:`app.analysis.peaks.window_start_positions`
+    already uses. ``normalize`` makes a requested instant read as its own date, so a ``datetime``
+    handed in where a ``date`` was wanted cannot slip into the next day.
+
+    Two edges, both chosen rather than incidental: a position of ``0`` means ``at`` was before the
+    series, which invests at the series' own first observation (the stance ``start`` takes in
+    :func:`run_contributions`); a position at or past the end means ``at`` left no bar to invest at,
+    which is refused and names the last observation — the mirror of "leaves no month to contribute
+    in".
+    """
+    index = pd.DatetimeIndex(series.index)
+    target = pd.Timestamp(at).normalize()
+    position = int(index.searchsorted(target, side="left"))
+    if position >= len(index):
+        last = pd.Timestamp(index[-1]).date()
+        raise ValueError(
+            f"{series.meta.id}: at {target.date().isoformat()} is after the last observation, "
+            f"{last.isoformat()}, so there is no observation to invest the lump sum at"
+        )
+    return position
+
+
+def _lump_sum_calendar(
+    series: PriceSeries,
+    *,
+    view: SeriesView,
+    thresholds: ResolvedThresholds,
+    assumptions: BacktestAssumptions,
+    entry: int,
+) -> _Calendar:
+    """Read the urgency after the entry and turn each band into a sell fraction (clause 12).
+
+    One read per sale decision, each through :func:`~app.analysis.pace.read_urgency` with ``as_of``
+    set to the decision's own date, so the prefix discipline is the pace module's and this module
+    cannot look ahead even by accident (plan D14). A read that is not measurable falls back to
+    :data:`BASELINE_URGENCY` — ``hold``, selling nothing — and its date is collected for the
+    warnings, because "I could not read the urgency" is emphatically not "sell everything".
+
+    ``view`` reaches this read rather than the crash definition alone: ``read_urgency`` resolves the
+    crash input through it, which is the reading docstring clause 11 always promised this mode would
+    need.
+    """
+    entry_day = pd.Timestamp(series.index[entry]).date()
+    decisions: list[_Decision] = [
+        _Decision(
+            position=entry,
+            as_of=entry_day,
+            multiplier=BASELINE_MULTIPLIER,
+            amount=assumptions.lump_sum_amount,
+        )
+    ]
+    unmeasured: list[dt.date] = []
+    for position in decision_positions(series.index):
+        if position <= entry:
+            # The entry month is the entry: a sale here would sell an empty holding, so the
+            # "strictly after" is structural rather than a guard against it (clause 14).
+            continue
+        as_of = pd.Timestamp(series.index[position]).date()
+        read = read_urgency(series, view=view, thresholds=thresholds, as_of=as_of)
+        if read.band is None:
+            unmeasured.append(as_of)
+            band = BASELINE_URGENCY
+        else:
+            band = read.band
+        decisions.append(
+            _Decision(
+                position=position,
+                as_of=as_of,
+                multiplier=BASELINE_MULTIPLIER,
+                sell_fraction=LUMP_SUM_SELL_FRACTIONS[band],
+            )
+        )
+    return _Calendar(decisions=tuple(decisions), unmeasured=tuple(unmeasured))
+
+
+def _lump_sum_baseline_calendar(
+    series: PriceSeries, *, assumptions: BacktestAssumptions, entry: int
+) -> _Calendar:
+    """Return the lump-sum baseline: buy at the entry and hold, with no decision after it.
+
+    "Buy and hold from the same date" (plan §6.4) is one decision and nothing else, so the baseline
+    cannot drift into a second calendar the rule is compared against — the same reason
+    :func:`_fixed_calendar` builds from the rule's own positions.
+    """
+    return _Calendar(
+        decisions=(
+            _Decision(
+                position=entry,
+                as_of=pd.Timestamp(series.index[entry]).date(),
+                multiplier=BASELINE_MULTIPLIER,
+                amount=assumptions.lump_sum_amount,
+            ),
+        ),
+        unmeasured=(),
+    )
+
+
+def _last_price(series: PriceSeries) -> float:
+    """Return the final observation's price, which the summary's split is valued at."""
+    return float(series.values.iloc[-1])
+
+
+def _summary(
+    series: PriceSeries,
+    rule: _PlanRun,
+    baseline: _PlanRun,
+    *,
+    rule_decisions: Sequence[_Decision],
+    baseline_decisions: Sequence[_Decision],
+    first_position: int,
+) -> BacktestSummary:
+    """Return the paired record both modes return, field for field (plan §6.4, clause 10).
+
+    One construction for two modes: the thirteen fields are the plan's own list, the ``baseline_``
+    twins are filled from the second run rather than fetched later by a renderer, and
+    ``first_position`` is the observation the portfolio's life begins at — the first contribution's
+    month, or the lump sum's entry — so drawdown and exposure are measured over the plan's life and
+    not over the leading run of zeros (clause 8). Deriving it here is what keeps the two modes from
+    disagreeing about what a summary is.
+
+    ``cash_value`` and ``invested_value`` are the last observation's split of the rule plan's final
+    value; the baseline needs no split because its ``baseline_final_value`` is fully invested by
+    construction. The two money-weighted returns are each plan's own flows, which is what makes the
+    lump sum's a single deposit and the contributions plan's a calendar of them.
+    """
+    last_price = _last_price(series)
+    return BacktestSummary(
+        final_value=float(rule.curve.iloc[-1]),
+        baseline_final_value=float(baseline.curve.iloc[-1]),
+        total_contributed=rule.contributed,
+        baseline_total_contributed=baseline.contributed,
+        money_weighted_return=_plan_money_weighted_return(
+            series, decisions=rule_decisions, final=rule
+        ),
+        baseline_money_weighted_return=_plan_money_weighted_return(
+            series, decisions=baseline_decisions, final=baseline
+        ),
+        max_drawdown=_max_drawdown(rule.curve, first_position=first_position),
+        baseline_max_drawdown=_max_drawdown(baseline.curve, first_position=first_position),
+        time_in_market=_time_in_market(rule.exposures, first_position=first_position),
+        baseline_time_in_market=_time_in_market(baseline.exposures, first_position=first_position),
+        rule_moves=rule.moves,
+        cash_value=rule.ledger.cash,
+        invested_value=rule.ledger.invested(price=last_price),
     )
 
 
@@ -753,22 +1067,49 @@ def _fixed_calendar(series: PriceSeries, *, positions: Sequence[int]) -> _Calend
     )
 
 
+def _funded(calendar: _Calendar, *, amount: float) -> _Calendar:
+    """Return ``calendar`` with every decision's ``amount`` set to ``amount`` (clauses 1 and 14).
+
+    The calendar builders are shared between the two modes, and a contributions calendar's funding
+    is a property of the *run* (this month's budget) rather than of the date — so it is applied in
+    one place, to both plans, after the reads. That also keeps
+    :func:`_fixed_calendar`'s signature exactly as M6 pinned it, which a test monkeypatches to force
+    the budget-mismatch refusal; growing that signature would have been a change to a landed
+    contract for no gain.
+
+    The unmeasured dates pass through untouched: funding a calendar has nothing to say about which
+    reads failed.
+    """
+    return _Calendar(
+        decisions=tuple(replace(decision, amount=amount) for decision in calendar.decisions),
+        unmeasured=calendar.unmeasured,
+    )
+
+
 def _run_plan(
     series: PriceSeries, *, assumptions: BacktestAssumptions, decisions: Sequence[_Decision]
 ) -> _PlanRun:
-    """Walk the observations once, applying ``decisions``' multipliers through one ledger.
+    """Walk the observations once, applying ``decisions`` through one ledger (clauses 2, 5, 12).
 
     The order inside an observation is deliberate: accrue the cash held over the gap since the
-    previous observation, then deposit this month's budget, then trade. Accruing *before* the
-    deposit is what makes a contribution earn nothing on the day it arrives; trading after the
-    deposit is what makes the budget financeable.
+    previous observation, then deposit this decision's amount, then buy, then sell. Accruing
+    *before* the deposit is what makes a contribution earn nothing on the day it arrives; trading
+    after the deposit is what makes the budget financeable.
+
+    What a decision moves is read off the record rather than off the mode: ``amount`` is deposited
+    whenever it is non-zero, ``amount * multiplier`` is invested up to the cash on hand,
+    ``sell_fraction * units`` is sold whenever it is non-zero. A decision is a **move** when it does
+    something the fixed-pace baseline would not have done — a multiplier other than
+    :data:`BASELINE_MULTIPLIER`, or any sale at all (clause 9's rule, stated once for both modes).
+    A lump sum's entry decision therefore counts as a move only when its multiplier is not ``1.0``,
+    which by construction it always is.
 
     Two curves come out of the one walk — total value at every observation, and the exposure
     ``invested / total`` at every observation — because both are computed from the same ledger and
     recomputing either afterwards would be a second copy of the arithmetic (docstring clause 8).
     """
     prices = series.values
-    multiplier_at = {decision.position: decision.multiplier for decision in decisions}
+    decisions_at = {decision.position: decision for decision in decisions}
     ledger = Ledger.from_assumptions(assumptions)
     curve: list[float] = []
     exposures: list[float] = []
@@ -783,15 +1124,26 @@ def _run_plan(
             ledger = ledger.accrue(days=(day - previous).days)
         previous = day
 
-        multiplier = multiplier_at.get(position)
-        if multiplier is not None:
-            budget = assumptions.monthly_amount
-            contributed += budget
-            ledger = ledger.deposit(amount=budget)
-            # The budget rule (docstring clause 5): the month's multiplier may want more than the
-            # plan holds, so the spend is capped at the cash on hand rather than borrowed.
-            ledger = ledger.buy(price=price, amount=min(budget * multiplier, ledger.cash))
-            if multiplier != BASELINE_MULTIPLIER:
+        decision = decisions_at.get(position)
+        if decision is not None:
+            moved = False
+            if decision.amount != 0.0:
+                contributed += decision.amount
+                ledger = ledger.deposit(amount=decision.amount)
+                # The budget rule (docstring clause 5): the multiplier may want more than the plan
+                # holds, so the spend is capped at the cash on hand rather than borrowed.
+                spend = min(decision.amount * decision.multiplier, ledger.cash)
+                ledger = ledger.buy(price=price, amount=spend)
+                moved = decision.multiplier != BASELINE_MULTIPLIER
+            if decision.sell_fraction != 0.0:
+                # A fraction of the *held units*, never of a notional: ``sell_all``'s ``1.0``
+                # sells exactly what is held (clause 12), so the ledger's refusal is unreachable.
+                sold = decision.sell_fraction * ledger.units
+                ledger = ledger.sell(price=price, units=sold)
+                # Only an actual sale is a move: a trim decision on a holding already sold out
+                # trades nothing, and clause 9 counts trades rather than decision points.
+                moved = moved or sold > 0.0
+            if moved:
                 moves += 1
 
         total = ledger.value(price=price)
@@ -815,7 +1167,6 @@ def _run_plan(
 def _plan_money_weighted_return(
     series: PriceSeries,
     *,
-    assumptions: BacktestAssumptions,
     decisions: Sequence[_Decision],
     final: _PlanRun,
 ) -> float | None:
@@ -825,9 +1176,14 @@ def _plan_money_weighted_return(
     the rate covers the whole span the plan was held rather than the span it was contributed over.
     A plan whose final value is ``0.0`` therefore has no sign change and reports ``None`` — the
     honest answer when the money did not come back.
+
+    Each outflow is the decision's own ``amount`` rather than ``assumptions.monthly_amount``, so the
+    solver works unchanged for a lump sum's single deposit of the whole amount (clause 14). A sale
+    is deliberately *not* a flow: it moves money between two parts of the same portfolio, and an
+    IRR that booked it as a withdrawal would credit the plan with money it never received.
     """
     terminal_day = pd.Timestamp(series.index[-1]).date()
-    flows = [(decision.as_of, -assumptions.monthly_amount) for decision in decisions]
+    flows = [(decision.as_of, -decision.amount) for decision in decisions]
     flows.append((terminal_day, float(final.curve.iloc[-1])))
     return money_weighted_return(flows)
 
@@ -861,12 +1217,18 @@ def _warnings(
     view: SeriesView,
     series: PriceSeries,
     unmeasured: Sequence[dt.date],
+    unmeasured_urgency: Sequence[dt.date] = (),
+    one_way: bool = False,
 ) -> tuple[str, ...]:
-    """Return the caveats a result cannot be printed without (docstring clause 10).
+    """Return the caveats a result cannot be printed without (docstring clause 10 and 15).
 
     In-sample first and the terms second, always, so a reader who scans one line sees the label and
-    a reader who scans two sees the label and what the curve cost. Everything after that is
-    conditional and in date order, so two runs whose data agrees render identically.
+    a reader who scans two sees the label and what the curve cost. Then the mode's own
+    unconditional caveat — the one-way sell rule, present in every lump-sum result whether or not a
+    sale fired, because it is a property of the mode rather than of this run (plan D11) — then the
+    view's window, then one conditional line per unmeasurable read, in date order. The order is
+    fixed so a renderer can print the tuple as it stands and two runs whose data agrees render
+    identically.
     """
     warnings = [
         WARNING_IN_SAMPLE,
@@ -876,6 +1238,8 @@ def _warnings(
             cash_return=assumptions.cash_return,
         ),
     ]
+    if one_way:
+        warnings.append(WARNING_ONE_WAY_TEMPLATE)
     window = _view_window_warning(view, series)
     if window is not None:
         warnings.append(window)
@@ -884,6 +1248,10 @@ def _warnings(
             as_of=day.isoformat(), multiplier=BASELINE_MULTIPLIER
         )
         for day in unmeasured
+    )
+    warnings.extend(
+        WARNING_UNMEASURED_URGENCY_TEMPLATE.format(as_of=day.isoformat())
+        for day in unmeasured_urgency
     )
     return tuple(warnings)
 
