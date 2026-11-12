@@ -968,29 +968,38 @@ def _fingerprint(db_path: Path) -> tuple[Any, ...]:
         connection.close()
 
 
-def test_refresh_in_progress_stays_a_constant_on_the_health_route(
+def test_refresh_in_progress_reports_the_lock_on_the_health_route(
     registry: Registry, bare_db: Path
 ) -> None:
-    """M7 does not wire the lock into ``/api/health``: that file is M8's and still says ``False``.
+    """``/api/health`` answers ``refresh_in_progress`` from M7's lock — M8 wired it, as this pinned.
 
-    Pinned here so the deferral is a decision on the record rather than an omission: the app a
-    refresh route was added to still answers this field with its one constant, while the lock itself
-    is live on the runner.
+    The deferral is now fulfilled rather than removed: this test used to assert the constant
+    ``False`` and name ``api/health.py`` as M8's file; it now asserts the two facts that constant
+    was standing in for — ``True`` while a run holds the lock, ``False`` once it has released it.
+    Both readings are taken through the context-manager client because §2.6's plain form runs no
+    hook, and a startup refresh claims this same lock.
     """
     fake = _BlockingSource()
     with _client(registry, bare_db, sources={FAKE_SOURCE: fake}, now=lambda: NOW) as client:
+        idle = client.get("/api/health").json()
+        assert idle["refresh_in_progress"] is False
+
         run_id = client.post("/api/refresh", json={"only": CHEAP_SERIES, "full": True}).json()[
             "run_id"
         ]
         assert fake.started.wait(POLL_TIMEOUT_S)
-        health = client.get("/api/health").json()
+        busy = client.get("/api/health").json()
         runner: RefreshRunner = client.app.state.refresh_runner  # type: ignore[attr-defined]
         assert runner.active() is not None
+        assert busy["refresh_in_progress"] is True
+
         fake.release()
         _wait_for_run(client, run_id)
         _wait_for_runner(client)
+        after = client.get("/api/health").json()
 
-    assert health["refresh_in_progress"] is False
+    assert runner.active() is None
+    assert after["refresh_in_progress"] is False
 
 
 # --- the stored-run shapes ------------------------------------------------------------------

@@ -11,8 +11,12 @@ leaves that file's wiring assertions alone.
   *constructing* nothing here matters: ``build_sources`` needs an HTTP client, and building one at
   app-creation time would make importing this module a network-shaped action.
 * ``now`` is the refresh trigger's clock (M7) — the one ``run_refresh`` is given, so a test can make
-  ``today``, the TTL and the ``max_seconds`` deadline deterministic — and the startup check's (M8).
-  ``refresh_on_startup`` remains M8's: accepted and recorded, not consumed here.
+  ``today``, the TTL and the ``max_seconds`` deadline deterministic — and the startup check's (M8),
+  which reads it for the ``today`` the staleness report is measured against.
+* ``refresh_on_startup`` is M8's, and it is a knob with a default that cannot surprise a test run:
+  it starts a background refresh only when it was passed **and** the startup staleness report says
+  a series is behind **and** this process is not offline. ``False`` here means the hook still
+  computes and stores the report; it just never reaches for a source.
 * ``refresh_runner`` is the one-run-at-a-time lock and the live run it guards, built per app for the
   same reason ``analysis_cache`` is: two apps over two databases are two deployments, and a run
   started through one must not block a run started through the other.
@@ -52,13 +56,38 @@ exception handler at all: the ``httpx`` logger is pinned to ``WARNING`` here, at
 construction, because §2.1 proves its ``INFO`` access line carries the full URL including the
 query string, and :func:`app.redaction.install` puts the belt over every log record for the
 loggers this codebase does not own.
+
+**The startup staleness check (M8) is a ``lifespan`` hook, and it is deliberately inert by
+default.** :func:`_lifespan` computes :func:`app.staleness.staleness_report_at` once, stores it on
+``app.state.staleness``, and starts a background refresh only when *all three* of plan D9's
+conditions hold: the report says a landed series is behind, ``refresh_on_startup`` was passed, and
+this process is not offline. Three consequences worth stating rather than discovering:
+
+* **A plain ``TestClient`` runs no lifespan at all** (plan §2.6), so every existing test — including
+  the five static ones — keeps seeing ``app.state.staleness is None`` and can never trip a network
+  call from this hook. That fact is load-bearing twice over: it is why the default cannot regress an
+  existing test, and why a test of the hook must use the context-manager client to mean anything
+  (``tests/test_api_staleness.py`` does exactly that, and pins the plain form's inertness).
+* **A startup run and a ``POST /api/refresh`` share M7's one-run lock**, so the POST answers 409
+  naming the startup run's id while it holds the claim. That is the lock working, not a bug.
+* **"Never landed" is not stale** (:mod:`app.staleness` states why), so ``refresh_on_startup=True``
+  on a bare checkout starts nothing: the first seed stays an explicit ``POST /api/refresh`` or
+  ``make ingest``. ``make run`` therefore leaves the knob at its default ``False`` — plan Q3's
+  "on in ``make run``" needs a ``Settings`` key this milestone does not own.
+
+A corrupt database must not stop the app booting, so :func:`_startup_staleness` catches
+``sqlite3.Error`` and leaves ``app.state.staleness`` at ``None``; ``/api/health`` stays the surface
+that reports a database it cannot read.
 """
 
 from __future__ import annotations
 
 import datetime as dt
 import logging
-from collections.abc import Callable, Mapping
+import sqlite3
+import threading
+from collections.abc import AsyncIterator, Callable, Mapping
+from contextlib import asynccontextmanager
 from pathlib import Path
 
 from fastapi import FastAPI, HTTPException, Request
@@ -73,16 +102,18 @@ from app.api.deps import UnknownSeries
 from app.api.health import router as health_router
 from app.api.keys import router as keys_router
 from app.api.markets import router as markets_router
-from app.api.refresh import RefreshRunner
+from app.api.refresh import RefreshRunner, RefreshSettings, _run_target
 from app.api.refresh import router as refresh_router
 from app.api.rules import router as rules_router
 from app.api.series import router as series_router
 from app.api.settings import router as settings_router
 from app.config import FRONTEND_DIST, settings
+from app.ingest.refresh import DEFAULT_MAX_SECONDS, utc_now
 from app.ingest.registry import Registry, load_registry
 from app.redaction import HTTPX_LOGGER, redact
 from app.redaction import install as install_redaction
 from app.sources.base import Source
+from app.staleness import staleness_report_at
 
 __all__ = ["create_app"]
 
@@ -116,15 +147,20 @@ def create_app(
       that at app-creation time would make importing this module a network-shaped action.
     * ``now`` — the refresh trigger's clock (M7) and the startup check's (M8).
     ``refresh_on_startup``
-      is M8's alone: accepted and recorded, not consumed here.
+      is M8's alone: it decides whether the startup hook may start a background refresh, and it
+      defaults to ``False`` so no default-built app reaches for a source.
+    * ``staleness`` — ``None`` until the lifespan hook runs, which is what a plain ``TestClient``
+      leaves it as (plan §2.6): no hook, no report, and no network call.
     """
-    application = FastAPI(title="Market Analysis", version="0.1.0")
+    application = FastAPI(title="Market Analysis", version="0.1.0", lifespan=_lifespan)
     application.state.registry = load_registry() if registry is None else registry
     application.state.db_path = settings.db_path if db_path is None else db_path
     application.state.offline = settings.offline
     application.state.sources = sources
     application.state.refresh_on_startup = refresh_on_startup
     application.state.now = now
+    # The startup check's verdict, filled in by the lifespan hook and never written otherwise.
+    application.state.staleness = None
     # One cache per app, so two apps over two databases can never share an entry — see
     # ``app.api.cache.get_cache`` for why a module-level singleton would be wrong.
     application.state.analysis_cache = AnalysisCache()
@@ -151,6 +187,101 @@ def create_app(
     application.include_router(refresh_router)
     _mount_frontend(application, FRONTEND_DIST if frontend_dist is None else frontend_dist)
     return application
+
+
+@asynccontextmanager
+async def _lifespan(application: FastAPI) -> AsyncIterator[None]:
+    """Run the startup staleness check, then serve.
+
+    The hook is this short on purpose: everything it decides lives in
+    :func:`_startup_staleness`, and the ``yield`` is here so the app has a lifespan at all rather
+    than to hold anything open. There is no shutdown work — the refresh thread is a daemon that
+    owns its own connection — so a run still in flight when the process exits is cut off rather
+    than joined, which is the same budget ``run_refresh``'s ``max_seconds`` already assumes.
+
+    Plan §2.6: a plain ``TestClient`` never enters this function, so nothing here can run inside a
+    test that did not ask for it. A test that means to exercise the hook has to use the
+    context-manager form.
+    """
+    _startup_staleness(application)
+    yield
+
+
+def _startup_staleness(application: FastAPI) -> None:
+    """Compute the staleness report, store it, and start one background refresh if it is stale.
+
+    Plan D9's three conditions, all required: the report must name a landed series that is behind,
+    ``refresh_on_startup`` must have been passed, and the process must not be offline. Any one of
+    them missing means the report is still computed and stored — the check is the milestone's
+    content, the auto-refresh is the knob — and no thread is started.
+
+    The thread is started and **not** joined: ``run_refresh`` allows itself up to
+    ``DEFAULT_MAX_SECONDS`` (90 s) between series, so joining would turn a throttled source into a
+    boot failure. It is a daemon for the same reason, and it opens its own connection because
+    SQLite refuses one used off its creating thread (plan §2.7).
+
+    ``sqlite3.Error`` is caught rather than raised: a corrupt database must not stop the app
+    booting, and ``/api/health`` is already the surface that reports a file it cannot read. The
+    report stays ``None`` in that case, so "the check did not run" is distinguishable from "the
+    check ran and found nothing".
+    """
+    clock: Callable[[], dt.datetime] = (
+        utc_now if application.state.now is None else application.state.now
+    )
+    try:
+        report = staleness_report_at(
+            application.state.registry,
+            application.state.db_path,
+            today=clock().date(),
+            stale_business_days=settings.gap_tolerance_days,
+        )
+    except sqlite3.Error:
+        application.state.staleness = None
+        return
+    application.state.staleness = report
+    if not report.stale or application.state.offline or not application.state.refresh_on_startup:
+        return
+    _start_startup_refresh(application, clock=clock)
+
+
+def _start_startup_refresh(application: FastAPI, *, clock: Callable[[], dt.datetime]) -> None:
+    """Claim the app's runner and start one incremental run on a daemon thread.
+
+    ``full=False``/``force=False`` because a startup run is a catch-up, not a re-fetch: the TTL and
+    the stored last date decide what is worth asking for, exactly as ``make ingest`` does. ``only``
+    is ``None`` — the whole registry is behind or it is not — and ``offline=False`` because the
+    caller has already established the process may fetch.
+
+    If another run already holds the lock, ``try_claim`` returns ``None`` and this is a no-op: the
+    startup check is a convenience, and refusing to start is the same answer a second ``POST``
+    gets, which is why the docstring above records the collision rather than discovering it.
+    """
+    run = application.state.refresh_runner.try_claim(
+        RefreshSettings(
+            full=False,
+            force=False,
+            only=None,
+            offline=False,
+            max_seconds=DEFAULT_MAX_SECONDS,
+        ),
+        now=clock,
+    )
+    if run is None:
+        return
+    thread = threading.Thread(
+        target=_run_target,
+        args=(
+            run,
+            application.state.registry,
+            application.state.db_path,
+            application.state.analysis_cache,
+            application.state.refresh_runner,
+        ),
+        kwargs={"injected": application.state.sources, "clock": clock},
+        name=f"startup-refresh-{id(run):x}",
+        daemon=True,
+    )
+    thread.start()
 
 
 def _register_handlers(application: FastAPI) -> None:
