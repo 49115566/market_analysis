@@ -1,9 +1,17 @@
 // The one place a number becomes text.
 //
-// Nobody outside this module calls `Intl`, `toFixed`, `toLocaleString` or `new Date`. That is the
-// rule the file exists for: locale, grouping, the em-dash, the signed-zero guard and the UTC
-// timezone are decided once, here, and every call site gets the same answer. Phase 6's screens,
-// the chart tooltip and phase 7's statistic block all read from these functions.
+// Nobody outside this module calls `Intl`, `toFixed`, `toLocaleString` or `new Date` — with **one
+// named exception**: `format/money.ts` constructs its own `Intl.NumberFormat` with
+// `style: 'currency'`. A currency symbol, its placement relative to the digits and its position
+// relative to a minus are the formatter's own job, and nothing here can express them: `ratio`
+// prints `-1,234.50`, so `${symbol}${ratio(…)}` would spell `$-1,234.50`. That exception formats
+// through this module — `EM_DASH`, `isMeasurable`, `withoutSignedZero`, `ratio` and this file's
+// `en-GB` locale literal — so it is one extra call site, not a second policy.
+//
+// That is the rule the file exists for: locale, grouping, the em-dash, the signed-zero guard and
+// the UTC timezone are decided once, here, and every call site gets the same answer. Phase 6's
+// screens, the chart tooltip, phase 7's statistic block and the backtest's money amounts all read
+// from these functions.
 //
 // Three hazards, each measured on this checkout (Node 24.18.0) rather than assumed:
 //
@@ -61,14 +69,24 @@ function formatFixed(value: number, digits: number): string {
  *
  * Applied *after* formatting, because `-0.0001` is not `-0` yet still formats as `-0.00`. Without
  * this, a drawdown that has recovered to nothing reads as a loss.
+ *
+ * Exported for `format/money.ts`, which formats with `Intl`'s currency style rather than through
+ * `formatFixed` and so must apply this guard to its own text: `-0.0001` USD is `-$0.00` unguarded.
+ * The alternative — pushing currency symbols into this module — would put a per-currency parameter
+ * on `ratio`, which prints a bare number on purpose.
  */
-function withoutSignedZero(text: string): string {
+export function withoutSignedZero(text: string): string {
   if (!text.startsWith('-') || NONZERO_DIGIT.test(text)) return text
   return text.slice(1)
 }
 
-/** Whether a value is a number this module can measure: finite, and not `null`/`undefined`. */
-function isMeasurable(value: number | null | undefined): value is number {
+/**
+ * Whether a value is a number this module can measure: finite, and not `null`/`undefined`.
+ *
+ * Exported for the same reason: every formatter here and `format/money.ts` take `number | null`
+ * and must agree on what "not measurable" means, so the em-dash has one branch rather than two.
+ */
+export function isMeasurable(value: number | null | undefined): value is number {
   return typeof value === 'number' && Number.isFinite(value)
 }
 
