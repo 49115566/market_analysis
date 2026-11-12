@@ -1,15 +1,237 @@
+/* The base layer: tokens, reset, focus ring, reduced motion.
+ *
+ * The custom properties in `:root` are a mirror of `styles/tokens.ts`, which is the source of truth
+ * (plan §2.7). Changing a value here means changing it there, and `tokens.test.ts` reads this file to
+ * hold the two sides together — a token renamed in one place and not the other fails the suite.
+ * Between the token block and the reset there is deliberately nothing: the palette and the scale come
+ * first, and every rule below consumes them.
+ */
+
 :root {
+  /* Native form controls, scrollbars and `type="date"` pickers draw themselves dark. Removing this
+     would quietly unstyle the control bar in a later milestone. */
   color-scheme: dark;
-  font-family:
-    system-ui,
-    -apple-system,
-    'Segoe UI',
-    sans-serif;
-  background-color: #0d1117;
-  color: #e6edf3;
+
+  /* --- surfaces: a shallow ladder, darkest to lightest, with the plot area below the canvas --- */
+  --color-surface-canvas: #0d1117;
+  --color-surface-raised: #11161d;
+  --color-surface-panel: #161c24;
+  --color-surface-overlay: #1b222c;
+  --color-surface-sunken: #0a0e13;
+
+  /* --- text roles --- */
+  --color-text-primary: #e6edf3;
+  --color-text-secondary: #a8b3bf;
+  --color-text-muted: #8b949e;
+
+  /* --- borders, by job: hairline is decorative, control is a UI component boundary --- */
+  --color-border-hairline: #30363d;
+  --color-border-default: #3d444d;
+  --color-border-strong: #4b535e;
+  --color-border-control: #6e7781;
+
+  /* --- state colours, used as text for signed deltas --- */
+  --color-state-positive: #3fb950;
+  --color-state-negative: #ff7b72;
+  --color-state-warning: #d29922;
+  --color-state-info: #58a6ff;
+
+  /* --- chart chrome: ECharts reads these as JS values, so they are also here for the SVG markup
+         and for any future non-ECharts mark that wants the same colour --- */
+  --chart-series-blue: #58a6ff;
+  --chart-series-amber: #d29922;
+  --chart-series-violet: #bc8cff;
+  --chart-series-cyan: #39c5cf;
+  --chart-series-orange: #f0883e;
+  --chart-series-green: #3fb950;
+  --chart-series-pink: #e377c2;
+  --chart-series-grey: #8b949e;
+  --chart-grid: #21262d;
+  --chart-axis-line: #30363d;
+  --chart-axis-label: #8b949e;
+  --chart-line-width: 1.5px;
+  --chart-overlay-line-width: 1px;
+  --chart-overlay-line: #d29922;
+  --chart-crash-fill: rgba(255, 123, 114, 0.12);
+  --chart-font-axis: 11px;
+  --chart-font-label: 12px;
+
+  /* --- type: rem, so browser zoom keeps working. `html { font-size }` is never set. --- */
+  --font-family-sans: system-ui, -apple-system, 'Segoe UI', sans-serif;
+  --font-family-mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  --font-size-xs: 0.75rem;
+  --font-size-sm: 0.8125rem;
+  --font-size-base: 0.875rem;
+  --font-size-md: 1rem;
+  --font-size-lg: 1.25rem;
+  --font-size-xl: 1.5rem;
+  --font-size-2xl: 2rem;
+  --font-line-height-tight: 1.2;
+  --font-line-height-snug: 1.35;
+  --font-line-height-normal: 1.5;
+  --font-line-height-data: 1.25;
+  --font-weight-regular: 400;
+  --font-weight-medium: 500;
+  --font-weight-semibold: 600;
+  --font-tracking-tight: -0.01em;
+  --font-tracking-normal: 0;
+  --font-tracking-wide: 0.02em;
+  --font-numeric-variant: tabular-nums;
+
+  /* --- spacing: a 4px scale --- */
+  --space-1: 0.25rem;
+  --space-2: 0.5rem;
+  --space-3: 0.75rem;
+  --space-4: 1rem;
+  --space-5: 1.25rem;
+  --space-6: 1.5rem;
+  --space-8: 2rem;
+  --space-10: 2.5rem;
+  --space-12: 3rem;
+  --space-16: 4rem;
+
+  /* --- shape --- */
+  --radius-sm: 3px;
+  --radius-md: 5px;
+  --radius-lg: 8px;
+  --radius-pill: 999px;
+  --border-width-hairline: 1px;
+  --border-width-thick: 2px;
+  --shadow-raised: 0 1px 2px rgba(1, 4, 9, 0.6);
+  --shadow-overlay: 0 8px 24px rgba(1, 4, 9, 0.7);
+
+  /* --- focus ring: offset so it cannot merge with a control's own border --- */
+  --focus-width: 2px;
+  --focus-offset: 2px;
+  --focus-style: solid;
+
+  /* --- motion: values for the reduced-motion rule below to neutralise --- */
+  --motion-fast: 120ms;
+  --motion-base: 160ms;
+  --motion-easing: cubic-bezier(0.2, 0, 0, 1);
+}
+
+/* --- reset ------------------------------------------------------------------------------------- */
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
 }
 
 body {
   margin: 0;
-  padding: 2rem;
+  /* The shell's layout grid replaces this padding; until then it keeps the bare App off the edge. */
+  padding: var(--space-8);
+  min-height: 100dvh;
+  background: var(--color-surface-canvas);
+  color: var(--color-text-primary);
+  font-family: var(--font-family-sans);
+  font-size: var(--font-size-base);
+  line-height: var(--font-line-height-normal);
+  -webkit-font-smoothing: antialiased;
+}
+
+#root {
+  min-height: 100dvh;
+}
+
+/* An SVG chart in a flex or grid parent will otherwise report an intrinsic size and overflow. */
+img,
+svg {
+  display: block;
+  max-width: 100%;
+}
+
+/* Form controls inherit the page's type rather than the platform's, and the native parts of a
+   control that CSS cannot reach (`accent-color`) still take the app's hue. */
+button,
+input,
+select,
+textarea {
+  font: inherit;
+  color: inherit;
+  accent-color: var(--color-state-info);
+}
+
+/* Numbers that change must not shift the layout under the reader, so anything marked up as numeric
+   gets fixed-advance digits in the mono face. */
+.numeric,
+[data-numeric] {
+  font-family: var(--font-family-mono);
+  font-variant-numeric: var(--font-numeric-variant);
+  line-height: var(--font-line-height-data);
+}
+
+h1,
+h2,
+h3,
+h4 {
+  margin-block: 0 var(--space-3);
+  line-height: var(--font-line-height-tight);
+  letter-spacing: var(--font-tracking-tight);
+  font-weight: var(--font-weight-semibold);
+}
+
+h1 {
+  font-size: var(--font-size-2xl);
+}
+
+h2 {
+  font-size: var(--font-size-xl);
+}
+
+h3 {
+  font-size: var(--font-size-lg);
+}
+
+h4 {
+  font-size: var(--font-size-md);
+}
+
+p,
+ul,
+ol {
+  margin-block: 0 var(--space-3);
+}
+
+a {
+  color: var(--color-state-info);
+  text-underline-offset: var(--space-1);
+}
+
+hr {
+  border: 0;
+  border-top: var(--border-width-hairline) solid var(--color-border-hairline);
+  margin-block: var(--space-4);
+}
+
+::selection {
+  background: var(--color-surface-overlay);
+  color: var(--color-text-primary);
+}
+
+/* --- focus ring -------------------------------------------------------------------------------- */
+
+/* `:focus-visible` only. There is deliberately no `*:focus { outline: none }` reset: that rule is the
+ * commonest way a design system destroys keyboard access, and browsers already withhold the ring from
+ * a pointer click. */
+:focus-visible {
+  outline: var(--focus-width) var(--focus-style) var(--color-state-info);
+  outline-offset: var(--focus-offset);
+}
+
+/* --- reduced motion ---------------------------------------------------------------------------- */
+
+/* `0.01ms` rather than `0s`: a transition that never fires its `transitionend` would strand any
+ * callback waiting on it, and the chart is likely to have one. */
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
 }
