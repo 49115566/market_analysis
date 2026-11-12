@@ -1,0 +1,859 @@
+"""The API's contract layer: one query model, one envelope mapping and a non-finite guard.
+
+Every route phase 5 adds serialises through a model defined here, and this module exists so that
+none of them can invent its own shape. Four rules hold across the whole file:
+
+1. **One mapping from :class:`~app.analysis.settings.AnalysisResult` to the response envelope.**
+   :func:`envelope` is the only place ``meta``, ``view``, ``warnings`` and the resolved thresholds
+   are read off a result, and every payload model's ``from_result`` goes through it. A route that
+   re-derived them could disagree with the CLI about which view produced a number, which is exactly
+   what the analysis layer's ``AnalysisResult`` docstring says must not happen.
+
+2. **One view vocabulary, imported.** :class:`SeriesViewQuery` is typed by the analysis layer's own
+   ``Basis``/``Deflation``/``Currency``/``Axis``/``CrashKind`` literals, never by a second copy of
+   them (plan D2). It carries all twelve of :class:`~app.analysis.settings.SeriesView`'s fields —
+   eleven that change the numbers and ``axis``, which changes only the rendering — because the
+   chart in phase 6 needs every one of them.
+
+3. **One model for the query and for the echo.** The route parameter is
+   ``Annotated[SeriesViewQuery, Query()]`` and the same model is the ``view`` field of every
+   response, so the query default and the analysis default cannot drift apart: they are compared,
+   field for field, in ``tests/test_api_schemas.py``.
+
+4. **Every float leaving the process goes through the finite guard.** Starlette's
+   ``JSONResponse.render`` calls ``json.dumps(..., allow_nan=False)``, so a single ``NaN`` or
+   ``inf`` reaching a response is a ``ValueError`` inside the serialiser — a 500 with a traceback,
+   on data the user cannot fix (plan §2.8). :data:`FiniteFloat` normalises a non-finite value to
+   ``None`` as the model is built, so both ``model_dump()`` and ``model_dump_json()`` are incapable
+   of carrying one: the second half matters because a route that dumps to a dict and hands it to
+   ``JSONResponse`` bypasses pydantic's own serialiser entirely.
+
+Nothing here validates a *view*. A refused ``start``/``end`` pair, a threshold outside ``(0, 1)``
+or a ``k`` that is not positive stays the analysis layer's refusal (plan D1/D2), so the route and
+the CLI refuse the same things in the same place and M2's handlers turn the ``ValueError`` into a
+422. What a *type* can refuse — an outsider literal, a malformed date, a non-finite number in a
+query string — is refused here, with a locator naming the parameter.
+
+Later milestones extend this module rather than restating it: M2 adds the markets and health rows,
+M5 the settings writes, M6 the masked key records (:class:`MaskedKeyOut` is declared now and is
+always an empty list until a key can be stored).
+"""
+
+from __future__ import annotations
+
+import datetime as dt
+import itertools
+import math
+from collections.abc import Sequence
+from typing import Annotated, Literal, Self
+
+from pydantic import AfterValidator, BaseModel, ConfigDict, Field, model_validator
+
+from app.analysis.backtest import (
+    BacktestAssumptions,
+    BacktestMode,
+    BacktestResult,
+    BacktestSummary,
+)
+from app.analysis.cli import AnalysisPayload, BacktestRequest
+from app.analysis.episodes import (
+    DEFAULT_CRASH_THRESHOLDS,
+    DEFAULT_VOLATILITY_K,
+    Episode,
+)
+from app.analysis.pace import (
+    Comparison,
+    PaceBand,
+    PaceRead,
+    RuleInput,
+    RuleInputName,
+    UrgencyBand,
+    UrgencyRead,
+)
+from app.analysis.rules import (
+    ResolvedThresholds,
+    RuleThresholdName,
+    ThresholdSource,
+)
+from app.analysis.settings import (
+    AnalysisResult,
+    Axis,
+    Basis,
+    CrashKind,
+    Currency,
+    Deflation,
+    Key,
+    Measure,
+    SeriesMeta,
+    SeriesView,
+)
+
+__all__ = [
+    "EXCLUDED_SETTINGS_FIELDS",
+    "AnalysisEnvelope",
+    "BacktestAssumptionsOut",
+    "BacktestResponse",
+    "BacktestSummaryOut",
+    "CrashDefaultsOut",
+    "EpisodeOut",
+    "FiniteFloat",
+    "FiniteQueryFloat",
+    "HealthResponse",
+    "MaskedKeyOut",
+    "MetaOut",
+    "PaceResponse",
+    "RefreshPolicyOut",
+    "RuleInputOut",
+    "RuleReadOut",
+    "SeriesHealthRow",
+    "SeriesResponse",
+    "SeriesViewQuery",
+    "SettingsResponse",
+    "StatsResponse",
+    "ThresholdsOut",
+    "envelope",
+]
+
+# The three ``Settings`` fields a settings screen must never render: they are process wiring
+# (where to listen, where the file lives), not tuning a person may change from a browser. Kept here
+# rather than in the test so the exclusion is part of the contract and the test asserts against it.
+EXCLUDED_SETTINGS_FIELDS: frozenset[str] = frozenset({"host", "port", "db_path"})
+
+
+def _finite(value: float | None) -> float | None:
+    """Return ``value`` when it is a finite number, and ``None`` when it is not.
+
+    The response half of rule 4: ``NaN`` and both infinities become ``None``, because ``null`` is
+    what "this statistic is not measurable" already means in every payload (``return_statistics``
+    maps a non-finite latest value to ``None`` by construction), and ``None`` survives
+    ``allow_nan=False``. ``None`` passes straight through.
+    """
+    if value is None:
+        return None
+    return value if math.isfinite(value) else None
+
+
+def _require_finite(value: float) -> float:
+    """Refuse a non-finite number, naming it — the query half of rule 4.
+
+    A ``NaN`` in a *request* is a caller error rather than a missing measurement, so it is a 422
+    naming the parameter instead of a silent ``None``: turning ``?crash_threshold=nan`` into "use
+    the asset-class default" would answer a different question than the one asked.
+    """
+    if not math.isfinite(value):
+        raise ValueError(f"must be a finite number, got {value!r}")
+    return value
+
+
+# The response alias: nullable, and a non-finite value becomes ``None``. ``AfterValidator`` rather
+# than ``BeforeValidator`` so the value is already coerced to a ``float`` when the guard sees it —
+# a ``BeforeValidator`` would be handed the raw ``str``/``None`` and ``math.isfinite`` would be a
+# type error under mypy strict. Every float field of every response model uses this and nothing
+# else; ``test_no_response_float_escapes_the_guard`` walks the models to prove it.
+FiniteFloat = Annotated[float | None, AfterValidator(_finite)]
+
+# The query alias: non-optional, and a non-finite value is refused. Two aliases because the two
+# directions answer different questions (see ``_require_finite``), and because a query float is
+# never "absent" — ``volatility_k`` always has a number, so making it nullable would push a
+# ``None`` into a field the analysis layer requires.
+FiniteQueryFloat = Annotated[float, AfterValidator(_require_finite)]
+
+# ``strict=True`` is deliberately absent: values arrive from pandas as ``np.float64`` (and from a
+# query string as ``str``), and strict float validation would turn every one of them into a 500.
+# ``extra="forbid"`` is deliberate: a mapper that passes a field this model does not have should
+# fail loudly rather than have it silently dropped. ``frozen=True`` matches the analysis layer's
+# frozen-dataclass habit, so a handler cannot edit a payload on the way out.
+_MODEL_CONFIG = ConfigDict(extra="forbid", frozen=True)
+
+
+class _Model(BaseModel):
+    """The base every model here subclasses, so one config governs the whole contract."""
+
+    model_config = _MODEL_CONFIG
+
+
+class SeriesViewQuery(_Model):
+    """How a series is displayed and analysed, as one query-parameter bundle (plan §2.3, D2).
+
+    One field per :class:`~app.analysis.settings.SeriesView` field, in the same order and with the
+    same defaults, so the route's default view *is* the analysis layer's default view.
+    ``tests/test_api_schemas.py`` compares both against ``SeriesView`` field for field, which is
+    what stops a thirteenth setting from landing in the analysis layer and silently missing the
+    query surface (phase 6's chart needs ``axis``, which is why all twelve are here).
+
+    Every literal is the analysis layer's own — ``Basis``, ``Deflation``, ``Currency``, ``Axis``,
+    ``CrashKind`` — so an outsider is a 422 whose ``loc`` names the parameter rather than a second
+    vocabulary this module would have to keep in step.
+
+    **No numeric bounds and no cross-field validator.** ``start > end``, a ``crash_threshold``
+    outside ``(0, 1)`` and a non-positive ``volatility_k`` are the analysis layer's refusals, and
+    duplicating them here would give the route and the CLI two places to disagree (plan D1/D2).
+    What a *type* can refuse it refuses: an unknown literal, a malformed date, a non-finite number.
+
+    :meth:`to_view` hands back the frozen dataclass, which is the cache key (plan D4, §2.4) — the
+    model is a wire format and is never hashed.
+    """
+
+    basis: Basis = "price"
+    deflation: Deflation = "nominal"
+    currency: Currency = "native"
+    start: dt.date | None = None  # comparison window, inclusive
+    end: dt.date | None = None
+    rebase_at: dt.date | None = None  # None = absolute
+    moving_average: int | None = None  # observations
+    smooth: int | None = None  # observations
+    axis: Axis = "linear"
+    crash: CrashKind = "percentage"
+    crash_threshold: FiniteQueryFloat | None = None  # None = the asset-class default
+    volatility_k: FiniteQueryFloat = 1.5
+
+    def to_view(self) -> SeriesView:
+        """Return this request as the analysis layer's frozen view — the cache key, never this."""
+        return SeriesView(
+            basis=self.basis,
+            deflation=self.deflation,
+            currency=self.currency,
+            start=self.start,
+            end=self.end,
+            rebase_at=self.rebase_at,
+            moving_average=self.moving_average,
+            smooth=self.smooth,
+            axis=self.axis,
+            crash=self.crash,
+            crash_threshold=self.crash_threshold,
+            volatility_k=self.volatility_k,
+        )
+
+
+def _view_out(view: SeriesView) -> SeriesViewQuery:
+    """Map a resolved view onto the query model, field by field, so the echo cannot drift.
+
+    Spelled out rather than ``model_validate(..., from_attributes=True)`` on purpose: each argument
+    is type-checked against the literal it must be, so a change to a field's type in the analysis
+    layer fails ``make typecheck`` here instead of surfacing as a serialisation surprise.
+    """
+    return SeriesViewQuery(
+        basis=view.basis,
+        deflation=view.deflation,
+        currency=view.currency,
+        start=view.start,
+        end=view.end,
+        rebase_at=view.rebase_at,
+        moving_average=view.moving_average,
+        smooth=view.smooth,
+        axis=view.axis,
+        crash=view.crash,
+        crash_threshold=view.crash_threshold,
+        volatility_k=view.volatility_k,
+    )
+
+
+class MetaOut(_Model):
+    """What an analysed series is, mirroring :class:`~app.analysis.settings.SeriesMeta`."""
+
+    id: str
+    name: str
+    asset_class: str
+    measure: Measure
+    currency: str
+
+    @classmethod
+    def from_meta(cls, meta: SeriesMeta) -> Self:
+        """Map the analysis layer's metadata record onto its wire shape."""
+        return cls(
+            id=meta.id,
+            name=meta.name,
+            asset_class=meta.asset_class,
+            measure=meta.measure,
+            currency=meta.currency,
+        )
+
+
+class ThresholdsOut(_Model):
+    """The 21 resolved rule thresholds and, for each, the scope that produced it.
+
+    ``values`` is keyed by the closed :data:`~app.analysis.rules.RuleThresholdName` literal, so an
+    unknown name is a validation error rather than a nineteenth threshold. ``sources`` names
+    ``default``/``global``/``market``, which is what lets a settings screen say "0.2 (global)"
+    without comparing anything to a default (plan D4, R7).
+    """
+
+    values: dict[RuleThresholdName, FiniteFloat]
+    sources: dict[RuleThresholdName, ThresholdSource]
+
+    @classmethod
+    def from_resolved(cls, resolved: ResolvedThresholds) -> Self:
+        """Snapshot a resolved set, so a later edit to the table cannot change a sent payload."""
+        return cls(
+            values=dict(resolved.values),
+            sources=dict(resolved.sources),
+        )
+
+
+class AnalysisEnvelope(_Model):
+    """The four things every analysis response carries beside its payload (plan §4.1).
+
+    ``meta`` and ``view`` say which series and which settings produced the numbers, ``warnings``
+    carries the pipeline's caveats (a CPI truncation, a stored flag, an unmeasurable rule input) and
+    ``thresholds`` is the set the pace/urgency reads were computed from. Built by
+    :func:`envelope` — never field by field in a route.
+
+    The payload models *subclass* this and flatten it, because §4.1's contract puts these four at
+    the top level of the response rather than under a nested ``envelope`` key.
+    """
+
+    meta: MetaOut
+    view: SeriesViewQuery
+    warnings: list[str]
+    thresholds: ThresholdsOut | None = None
+
+
+def envelope(result: AnalysisResult[AnalysisPayload]) -> AnalysisEnvelope:
+    """Map one analysis result onto the envelope every analysis route shares.
+
+    The single ``AnalysisResult`` → JSON mapping this module exists for: it reads ``meta``,
+    ``view``, ``warnings`` and the payload's resolved thresholds, and nothing else. Typed to
+    ``AnalysisResult[AnalysisPayload]`` rather than ``Any`` because every route in this phase goes
+    through :func:`~app.analysis.cli.run_analyze` (plan D1), which is what makes the mapping a
+    fact about this codebase instead of a hope about its callers.
+
+    ``thresholds`` is ``None`` only when the payload carries none — a payload built without a rule
+    read reports that it has no thresholds rather than a fabricated all-default set.
+    """
+    resolved = result.payload.thresholds
+    return AnalysisEnvelope(
+        meta=MetaOut.from_meta(result.meta),
+        view=_view_out(result.view),
+        warnings=list(result.warnings),
+        thresholds=None if resolved is None else ThresholdsOut.from_resolved(resolved),
+    )
+
+
+class EpisodeOut(_Model):
+    """One crash episode, mirroring :class:`~app.analysis.episodes.Episode`.
+
+    ``recovery_date`` and ``trough_to_recovery_days`` are ``None`` for an episode still open at the
+    end of the data — and they are ``None`` rather than dropped, so a reader can tell "not yet
+    recovered" from "this field is not part of the payload" (the distinction ``Episode``'s own
+    docstring makes).
+    """
+
+    peak_date: dt.date
+    trough_date: dt.date
+    recovery_date: dt.date | None
+    depth: FiniteFloat
+    peak_to_trough_days: int
+    trough_to_recovery_days: int | None
+    underwater_days: int
+    recovered: bool
+
+    @classmethod
+    def from_episode(cls, episode: Episode) -> Self:
+        """Map one episode record onto its wire shape."""
+        return cls(
+            peak_date=episode.peak_date,
+            trough_date=episode.trough_date,
+            recovery_date=episode.recovery_date,
+            depth=episode.depth,
+            peak_to_trough_days=episode.peak_to_trough_days,
+            trough_to_recovery_days=episode.trough_to_recovery_days,
+            underwater_days=episode.underwater_days,
+            recovered=episode.recovered,
+        )
+
+
+class RuleInputOut(_Model):
+    """One rule input's "why": the value, the threshold, the comparison and what it produced.
+
+    All seven fields of :class:`~app.analysis.pace.RuleInput` travel, because they are the whole
+    explanation a band rests on: a UI that shows a level without them is asking a reader to trust an
+    arithmetic they cannot check (phase 7's requirement). ``value`` is ``None`` exactly when the
+    input could not be measured at this date, which ``known`` restates as a bool — and an unknown
+    input is ``fired=False`` rather than absent, because "unmeasurable" and "normal" are different
+    facts.
+    """
+
+    name: RuleInputName
+    value: FiniteFloat
+    threshold: FiniteFloat
+    comparison: Comparison
+    fired: bool
+    weight: int
+    known: bool
+
+    @classmethod
+    def from_input(cls, rule_input: RuleInput) -> Self:
+        """Map one evaluated rule input onto its wire shape."""
+        return cls(
+            name=rule_input.name,
+            value=rule_input.value,
+            threshold=rule_input.threshold,
+            comparison=rule_input.comparison,
+            fired=rule_input.fired,
+            weight=rule_input.weight,
+            known=rule_input.known,
+        )
+
+
+class RuleReadOut(_Model):
+    """A pace *or* an urgency read — one model for both, because they are field-for-field twins.
+
+    ``PaceRead`` and ``UrgencyRead`` differ only in their band vocabulary, so ``band`` is the union
+    of the two closed literals and everything else is shared. Two models would be two places to add
+    a field to, and the engines' twinship is what phase 4's docstring pins as deliberate.
+
+    ``band`` is ``None`` exactly when nothing was measurable, and ``band_cut`` is ``None`` both for
+    an unmeasurable read and for the bottom band (whose cut is the implicit ``-inf``) — ``band`` is
+    what tells those apart. ``thresholds`` is deliberately *not* here: it belongs to the envelope,
+    so the two reads and the echoed set cannot disagree.
+    """
+
+    band: PaceBand | UrgencyBand | None
+    score: FiniteFloat
+    inputs: list[RuleInputOut]
+    band_cut: FiniteFloat
+    as_of: dt.date
+    warnings: list[str] = Field(default_factory=list)
+
+    @classmethod
+    def from_read(cls, read: PaceRead | UrgencyRead) -> Self:
+        """Map either engine's read onto the shared wire shape."""
+        return cls(
+            band=read.band,
+            score=read.score,
+            inputs=[RuleInputOut.from_input(rule_input) for rule_input in read.inputs],
+            band_cut=read.band_cut,
+            as_of=read.as_of,
+            warnings=list(read.warnings),
+        )
+
+
+class SeriesResponse(AnalysisEnvelope):
+    """The adjusted series under a view, as one date axis and one value axis (plan §4.1).
+
+    The two arrays are parallel and the dates are strictly ascending, both enforced here rather
+    than trusted: a chart that receives a misaligned pair draws a lie, and a route that builds the
+    pair from two different windows is the mistake this validator catches.
+
+    **The curve is passed in, not derived.** ``AnalysisPayload`` carries the four summary fields
+    (first/last date and level) but not the plotted point sequence, because the analysis layer is
+    not extended in this phase. M3 composes the pair from the analysis layer's own functions and
+    hands it to :meth:`from_result`; nothing here recomputes an adjustment, and there is no
+    ``max_points`` or decimation here either — that is the chart's concern, in phase 6.
+    """
+
+    dates: list[dt.date]
+    values: list[FiniteFloat]
+    basis: Basis
+    source_span: tuple[dt.date, dt.date]
+
+    @model_validator(mode="after")
+    def _check_curve(self) -> Self:
+        """Refuse a curve whose two axes disagree in length or whose dates do not ascend."""
+        if len(self.dates) != len(self.values):
+            raise ValueError(
+                "dates and values must be the same length, "
+                f"got {len(self.dates)} and {len(self.values)}"
+            )
+        for earlier, later in itertools.pairwise(self.dates):
+            if earlier >= later:
+                raise ValueError(f"dates must be strictly ascending, got {earlier} then {later}")
+        return self
+
+    @classmethod
+    def from_result(
+        cls,
+        result: AnalysisResult[AnalysisPayload],
+        *,
+        dates: Sequence[dt.date],
+        values: Sequence[float | None],
+        basis: Basis,
+        source_span: tuple[dt.date, dt.date],
+    ) -> Self:
+        """Build the payload from the pipeline's result plus the curve the caller composed."""
+        built = envelope(result)
+        return cls(
+            meta=built.meta,
+            view=built.view,
+            warnings=built.warnings,
+            thresholds=built.thresholds,
+            dates=list(dates),
+            values=list(values),
+            basis=basis,
+            source_span=source_span,
+        )
+
+
+class StatsResponse(AnalysisEnvelope):
+    """The 18-key statistics mapping under a view, with the window that produced it (plan §4.1).
+
+    ``statistics`` is keyed by the closed ``Key`` literal so an unknown statistic is a validation
+    error rather than a nineteenth entry, and the mapping's order is the pipeline's own — insertion
+    order is the reading order the analysis layer fixed deliberately, so this model preserves it
+    instead of sorting.
+
+    ``first_date``/``last_date`` and the two levels describe the **windowed** series the numbers
+    were computed over, which is not necessarily the span the episodes were found in. ``threshold``
+    and ``volatility_k`` record which crash definition actually fired: exactly one is set, and a
+    ``None`` threshold means the asset class' default was used rather than the caller's number. The
+    overlay fields are ``None`` when the view asked for no moving average.
+    """
+
+    statistics: dict[Key, FiniteFloat]
+    first_date: dt.date
+    last_date: dt.date
+    first_level: FiniteFloat
+    last_level: FiniteFloat
+    moving_average_level: FiniteFloat
+    moving_average_gap: FiniteFloat
+    threshold: FiniteFloat
+    volatility_k: FiniteFloat
+
+    @classmethod
+    def from_result(cls, result: AnalysisResult[AnalysisPayload]) -> Self:
+        """Build the payload from the pipeline's result — the numbers the CLI prints."""
+        payload = result.payload
+        built = envelope(result)
+        return cls(
+            meta=built.meta,
+            view=built.view,
+            warnings=built.warnings,
+            thresholds=built.thresholds,
+            statistics=dict(payload.statistics),
+            first_date=payload.first_date,
+            last_date=payload.last_date,
+            first_level=payload.first_level,
+            last_level=payload.last_level,
+            moving_average_level=payload.moving_average_level,
+            moving_average_gap=payload.moving_average_gap,
+            threshold=payload.threshold,
+            volatility_k=payload.volatility_k,
+        )
+
+
+class EpisodesResponse(AnalysisEnvelope):
+    """The episode table, oldest first, plus the definition that produced it (plan §4.1).
+
+    ``threshold`` and ``volatility_k`` are the same pair :class:`StatsResponse` carries: exactly one
+    is set, so a reader can always say which crash definition these episodes were found under. One
+    definition per response; M4 wraps two if it returns both in one answer.
+    """
+
+    episodes: list[EpisodeOut]
+    threshold: FiniteFloat
+    volatility_k: FiniteFloat
+
+    @classmethod
+    def from_result(cls, result: AnalysisResult[AnalysisPayload]) -> Self:
+        """Build the payload from the pipeline's result, preserving the episode order."""
+        payload = result.payload
+        built = envelope(result)
+        return cls(
+            meta=built.meta,
+            view=built.view,
+            warnings=built.warnings,
+            thresholds=built.thresholds,
+            episodes=[EpisodeOut.from_episode(episode) for episode in payload.episodes],
+            threshold=payload.threshold,
+            volatility_k=payload.volatility_k,
+        )
+
+
+class PaceResponse(AnalysisEnvelope):
+    """Buy pace and sell urgency, each with its full "why" breakdown (plan §4.1).
+
+    Both reads travel with every input's value, threshold, comparison, fired flag and weight, so a
+    client can explain a band without re-deriving it. The thresholds they were computed from are on
+    the envelope, once, so the two reads and the echoed set cannot disagree (plan R7).
+    """
+
+    pace: RuleReadOut
+    urgency: RuleReadOut
+
+    @classmethod
+    def from_result(cls, result: AnalysisResult[AnalysisPayload]) -> Self:
+        """Build the payload from the pipeline's result, refusing a result with no reads."""
+        payload = result.payload
+        if payload.pace is None or payload.urgency is None:
+            raise ValueError(
+                f"{result.meta.id}: the analysis result carries no pace/urgency read, so it cannot "
+                "answer a pace response"
+            )
+        built = envelope(result)
+        return cls(
+            meta=built.meta,
+            view=built.view,
+            warnings=built.warnings,
+            thresholds=built.thresholds,
+            pace=RuleReadOut.from_read(payload.pace),
+            urgency=RuleReadOut.from_read(payload.urgency),
+        )
+
+
+class BacktestAssumptionsOut(_Model):
+    """The terms a backtest ran on, mirrored from ``BacktestAssumptions`` (plan §6.4).
+
+    Every default is the honest one — no fee, no slippage, cash at 0 %, no tax — and the echoed
+    block is what lets a reader see that rather than infer it. ``fill`` restates the analysis
+    layer's inline ``Literal["daily_close"]``: it is not one of the five view vocabularies D2 is
+    about, and a plain ``str`` here would let a typo through.
+    """
+
+    monthly_amount: FiniteFloat
+    lump_sum_amount: FiniteFloat
+    fee_rate: FiniteFloat
+    slippage_rate: FiniteFloat
+    tax_rate: FiniteFloat
+    cash_return: FiniteFloat
+    fill: Literal["daily_close"]
+
+    @classmethod
+    def from_assumptions(cls, assumptions: BacktestAssumptions) -> Self:
+        """Map the analysis layer's assumptions record onto its wire shape."""
+        return cls(
+            monthly_amount=assumptions.monthly_amount,
+            lump_sum_amount=assumptions.lump_sum_amount,
+            fee_rate=assumptions.fee_rate,
+            slippage_rate=assumptions.slippage_rate,
+            tax_rate=assumptions.tax_rate,
+            cash_return=assumptions.cash_return,
+            fill=assumptions.fill,
+        )
+
+
+class BacktestSummaryOut(_Model):
+    """One plan's numbers beside the baseline's, field for field, mirrored from ``BacktestSummary``.
+
+    Every rule-side field keeps its ``baseline_`` twin so a renderer never has to fetch the second
+    result, and ``cash_value``/``invested_value`` are the split of ``final_value`` at the last
+    observation — on a contributions run a non-zero cash balance is budget-matching working.
+    """
+
+    final_value: FiniteFloat
+    baseline_final_value: FiniteFloat
+    total_contributed: FiniteFloat
+    baseline_total_contributed: FiniteFloat
+    money_weighted_return: FiniteFloat
+    baseline_money_weighted_return: FiniteFloat
+    max_drawdown: FiniteFloat
+    baseline_max_drawdown: FiniteFloat
+    time_in_market: FiniteFloat
+    baseline_time_in_market: FiniteFloat
+    rule_moves: int
+    cash_value: FiniteFloat
+    invested_value: FiniteFloat
+
+    @classmethod
+    def from_summary(cls, summary: BacktestSummary) -> Self:
+        """Map the analysis layer's summary record onto its wire shape."""
+        return cls(
+            final_value=summary.final_value,
+            baseline_final_value=summary.baseline_final_value,
+            total_contributed=summary.total_contributed,
+            baseline_total_contributed=summary.baseline_total_contributed,
+            money_weighted_return=summary.money_weighted_return,
+            baseline_money_weighted_return=summary.baseline_money_weighted_return,
+            max_drawdown=summary.max_drawdown,
+            baseline_max_drawdown=summary.baseline_max_drawdown,
+            time_in_market=summary.time_in_market,
+            baseline_time_in_market=summary.baseline_time_in_market,
+            rule_moves=summary.rule_moves,
+            cash_value=summary.cash_value,
+            invested_value=summary.invested_value,
+        )
+
+
+class BacktestResponse(AnalysisEnvelope):
+    """One backtest: its terms, its two curves and the summary that compares them (plan §4.1).
+
+    ``in_sample`` is a **non-nullable** bool and always ``True``: a backtest reads the rule off the
+    history it then measures, and a field that could be ``None`` or missing would let a client drop
+    the label the analysis layer calls non-negotiable (plan D13). The caveat is also first in
+    ``warnings``, as text, so it survives a client that only prints strings.
+
+    The two curves share one ``dates`` axis and are carried as parallel ``rule_values`` and
+    ``baseline_values`` rather than as 24 833 ``[date, value]`` pairs — a third of the payload for
+    the same information, on the response §2.5 already measures at 792 KiB.
+    """
+
+    mode: BacktestMode
+    in_sample: bool
+    assumptions: BacktestAssumptionsOut
+    summary: BacktestSummaryOut
+    dates: list[dt.date]
+    rule_values: list[FiniteFloat]
+    baseline_values: list[FiniteFloat]
+
+    @model_validator(mode="after")
+    def _check_curves(self) -> Self:
+        """Refuse three axes that do not line up, which no chart could draw honestly."""
+        lengths = (len(self.dates), len(self.rule_values), len(self.baseline_values))
+        if len(set(lengths)) != 1:
+            raise ValueError(
+                "dates, rule_values and baseline_values must be the same length, "
+                f"got {lengths[0]}, {lengths[1]} and {lengths[2]}"
+            )
+        for earlier, later in itertools.pairwise(self.dates):
+            if earlier >= later:
+                raise ValueError(f"dates must be strictly ascending, got {earlier} then {later}")
+        return self
+
+    @classmethod
+    def from_result(
+        cls,
+        result: AnalysisResult[AnalysisPayload],
+        *,
+        request: BacktestRequest,
+    ) -> Self:
+        """Build the payload from the pipeline's result, which must carry the run's backtest.
+
+        ``request`` is read for nothing but the refusal message: the *mode* comes from the result,
+        because only the result can say what actually ran.
+        """
+        payload = result.payload
+        backtest = payload.backtest
+        if backtest is None:
+            raise ValueError(
+                f"{result.meta.id}: the analysis result carries no {request.mode} backtest, so it "
+                "cannot answer a backtest response"
+            )
+        built = envelope(result)
+        return cls(
+            meta=built.meta,
+            view=built.view,
+            warnings=built.warnings,
+            thresholds=built.thresholds,
+            mode=backtest.mode,
+            in_sample=backtest.in_sample,
+            assumptions=BacktestAssumptionsOut.from_assumptions(backtest.assumptions),
+            summary=BacktestSummaryOut.from_summary(backtest.summary),
+            dates=_curve_dates(backtest),
+            rule_values=[float(value) for value in backtest.rule_curve.to_numpy()],
+            baseline_values=[float(value) for value in backtest.baseline_curve.to_numpy()],
+        )
+
+
+def _curve_dates(backtest: BacktestResult) -> list[dt.date]:
+    """Return one backtest curve's index as plain dates, the axis both curves share."""
+    return [timestamp.date() for timestamp in backtest.rule_curve.index]
+
+
+class SeriesHealthRow(_Model):
+    """One series' stored health, with the same keys :meth:`HealthRow.as_dict` already emits.
+
+    The key set is mirrored deliberately rather than renamed: M2 maps
+    :func:`~app.ingest.cli.collect_health`'s existing left join straight into this model, so a
+    series that never landed is still a row with ``health``-shaped ``None``s instead of vanishing
+    from the list. ``first``/``last`` are dates here rather than the stored ISO strings, so the
+    JSON carries the same text the CLI's JSON does without a second formatting step.
+    """
+
+    slug: str
+    name: str
+    source: str | None
+    rows: int | None
+    first: dt.date | None
+    last: dt.date | None
+    gap_count: int | None
+    worst_gap_days: int | None
+    basis: str | None
+    measure: str
+    currency: str
+    last_refresh_at: dt.datetime | None
+    last_refresh_status: str | None
+    flags: list[str] = Field(default_factory=list)
+
+
+class HealthResponse(_Model):
+    """What the process knows about itself and its data (plan §4.1, §2.6).
+
+    ``status`` is **first** and defaults to ``"ok"``, because ``tests/test_health.py`` pins
+    ``{"status": "ok"}`` as the endpoint's oldest contract and the richer payload must not break it.
+    Everything else is additive: ``as_of`` is the newest bar any series holds, ``stale`` says
+    whether any series is behind its tolerance, ``offline`` whether the process may fetch at all,
+    ``stale_series``/``unlanded_series`` are the counts behind that verdict, and
+    ``refresh_in_progress`` reports a run this process started (plan D10).
+    """
+
+    status: str = "ok"
+    as_of: dt.date | None = None
+    stale: bool = False
+    offline: bool = False
+    stale_series: int = 0
+    unlanded_series: int = 0
+    refresh_in_progress: bool = False
+    series: list[SeriesHealthRow] = Field(default_factory=list)
+
+
+class RefreshPolicyOut(_Model):
+    """The refresh knobs a person may tune — not where the process listens or where the file is.
+
+    The names are :class:`~app.config.Settings`' own minus :data:`EXCLUDED_SETTINGS_FIELDS`, so the
+    payload and the configuration cannot drift: a knob added to ``Settings`` and missed here fails a
+    test that compares the two name sets.
+    """
+
+    offline: bool
+    refresh_ttl_hours: int
+    gap_tolerance_days: int
+    extreme_move_pct: FiniteFloat
+    source_min_interval_s: FiniteFloat
+
+
+def _default_crash_thresholds() -> dict[str, float | None]:
+    """Return the per-asset-class crash defaults as this payload carries them.
+
+    A named function rather than ``dict(DEFAULT_CRASH_THRESHOLDS)`` inline because the field's value
+    type is the nullable alias: the loop states that widening once, instead of asking mypy to widen
+    an invariant ``dict[str, float]`` into ``dict[str, float | None]``.
+    """
+    values: dict[str, float | None] = {}
+    for asset_class, threshold in DEFAULT_CRASH_THRESHOLDS.items():
+        values[asset_class] = threshold
+    return values
+
+
+class CrashDefaultsOut(_Model):
+    """The per-asset-class crash defaults and the volatility multiplier (plan §6.4).
+
+    The values are not restated here: they are :mod:`app.analysis.episodes`' own constants, and
+    defaulting the fields from them is what keeps a settings screen showing the numbers the analysis
+    layer actually uses. Unlike :class:`BacktestAssumptionsOut` — which echoes terms a run applied
+    and so may not invent any — a *default* block is exactly what this payload is for.
+    """
+
+    thresholds: dict[str, FiniteFloat] = Field(default_factory=_default_crash_thresholds)
+    volatility_k: FiniteFloat = DEFAULT_VOLATILITY_K
+
+
+class MaskedKeyOut(_Model):
+    """A stored provider key as it may be *shown*: a provider, a mask and its provenance.
+
+    There is no field for the key itself and there will not be one (plan D5, §6 V1). ``used_by``
+    names the registry entries the provider currently drives, which today is always empty — every
+    entry in the committed registry is ``[yahoo, bundled]`` (plan R11, D13), so a stored FRED key
+    changes no fetch yet, and reporting that honestly is the point.
+
+    Declared in M1 and always an empty list until M6 can store a key, so :class:`SettingsResponse`
+    has its final shape from the start.
+    """
+
+    provider: str
+    mask: str
+    added_at: dt.datetime
+    used_by: list[str] = Field(default_factory=list)
+
+
+class SettingsResponse(_Model):
+    """Everything the settings screen shows: policy, defaults, assumptions, thresholds and keys.
+
+    Four blocks that never change and one list that is empty until M6: the refresh policy (M5's
+    write surface), the crash defaults, the backtest assumptions every run echoes, the 21 resolved
+    thresholds with their sources, and the masked key list. No field here can carry an unmasked key.
+    """
+
+    refresh: RefreshPolicyOut
+    crash_defaults: CrashDefaultsOut
+    backtest: BacktestAssumptionsOut
+    thresholds: ThresholdsOut
+    keys: list[MaskedKeyOut] = Field(default_factory=list)
