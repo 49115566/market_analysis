@@ -3,16 +3,16 @@
 A local, single-user dashboard for tracking market behaviour over time. Built to give a
 mechanical summary of past behaviour — not a forecast, and not financial advice.
 
-**Phase 3 status:** the skeleton, a data pipeline, and an analysis layer. One API route
-(`GET /api/health`) and an app shell served by one process, and behind it a SQLite database at
+**Phase 5 status:** the skeleton, a data pipeline, an analysis layer and the JSON API over it. An
+API of nineteen routes and an app shell served by one process, and behind it a SQLite database at
 `data/market.db` filled by an ingest CLI over a curated registry of 21 series — twenty markets
 plus the 10-year Treasury yield as a yield-measure context series. Every series carries a health
 record and a closed set of quality flags. On top of that sits `backend/app/analysis/`: pure
 functions for inflation and USD adjustment, crash episodes under two definitions, trend and
 underwater statistics, and cross-market correlation — reachable from a terminal through
 `make analysis`, which prints the statistics block and the episode table for one stored series.
-There is still no chart; those are phase 6. See [Data ingestion](#data-ingestion) and
-[Analysis](#analysis).
+There is still no chart; those are phase 6. See [The API](#the-api), [Data ingestion](#data-ingestion)
+and [Analysis](#analysis).
 
 ## Prerequisites
 
@@ -45,11 +45,107 @@ make run
 ```
 
 One command: builds `frontend/dist` with Vite, then starts a single uvicorn process that
-serves both the API and the built shell. Open **http://127.0.0.1:8000**. The API answers
-at `/api/health` (`{"status":"ok"}`); any other path returns the shell, so client-side
-routes work on a reload. `/docs` is FastAPI's interactive API page.
+serves both the API and the built shell. Open **http://127.0.0.1:8000**. The API answers under
+`/api` — nineteen routes, listed in [The API](#the-api) — and a path outside `/api` returns the
+shell, so client-side routes work on a reload. An unknown `/api/*` path is a **404 JSON**, not the
+shell, so an API typo cannot masquerade as a page. `/docs` is FastAPI's interactive API page.
 
 `make build` produces `frontend/dist` without starting a server.
+
+## The API
+
+Nineteen routes under `/api`, one per job. `/docs` serves the same table interactively, and
+`backend/tests/test_api_contracts.py` asserts this list against the app's own route table in **both**
+directions — a route added without a contract case fails the suite, and so does a declared route the
+app does not serve.
+
+**Markets.** The registry joined with what is stored.
+
+| Method | Path | Answers |
+| --- | --- | --- |
+| `GET` | `/api/markets` | Every registry entry: id, name, asset class, measure, currency, note, health summary, flags, pace badge. |
+| `GET` | `/api/markets/{id}` | One market: the same metadata, its health record, flags, `source_span` and `min_years`. |
+| `GET` | `/api/markets/{id}/series` | The adjusted series under a view, as `{dates, values, meta, view, warnings}`. |
+| `GET` | `/api/markets/{id}/stats` | The eighteen statistics under a view, with the window that produced them. |
+| `GET` | `/api/markets/{id}/episodes` | The episode table; `both=true` adds the other crash definition in the same response. |
+| `GET` | `/api/markets/{id}/pace` | Buy pace and sell urgency, each with its full why-breakdown, plus the thresholds in force. |
+| `POST` | `/api/markets/{id}/backtest` | One of the two modes: paired curves, summary, assumptions, `in_sample`. |
+
+`{id}` is the registry slug (`sp500`, `tnx`, …). Every route above accepts the same **view query
+parameters**, which are the analysis layer's own vocabulary and its own defaults: `basis`
+(`price`/`total_return`), `deflation` (`nominal`/`real`), `currency` (`native`/`usd`), `start`,
+`end`, `rebase_at`, `moving_average`, `smooth`, `axis` (`linear`/`log`), `crash`
+(`percentage`/`volatility`), `crash_threshold`, `volatility_k`. Omitting all of them is the default
+view, field for field. `POST .../backtest` takes its own JSON body for the money side
+(`{"mode": "contributions"}` or `{"mode": "lump_sum", "lump_sum_date": "…"}`) and keeps the view in
+the query string, so one spelling of a view serves every route.
+
+**Settings and keys.**
+
+| Method | Path | Answers |
+| --- | --- | --- |
+| `GET` | `/api/settings` | Refresh policy, crash defaults, backtest assumptions, rule thresholds with their sources, and the masked key list. |
+| `PUT` | `/api/settings/thresholds` | Set one or more thresholds; validates the whole candidate set, then persists. |
+| `POST` | `/api/settings/thresholds/reset` | Reset every override, or one market's. |
+| `GET` | `/api/settings/keys` | The masked key list (also inside `/api/settings`). |
+| `POST` | `/api/settings/keys` | Add or replace one provider key; returns the masked record only. |
+| `POST` | `/api/settings/keys/{provider}/test` | Test a stored key against its provider; `ok`/failure and a message. |
+| `DELETE` | `/api/settings/keys/{provider}` | Remove one key; `404` when there was none. |
+
+**Health and refresh.**
+
+| Method | Path | Answers |
+| --- | --- | --- |
+| `GET` | `/api/health` | Process up, `as_of`, `stale`, per-series staleness counts, `offline`, refresh-in-progress. |
+| `POST` | `/api/refresh` | Start a run (`full`, `force`, `only`, `offline`); `202` with the run id. |
+| `GET` | `/api/refresh/latest` | The most recent run, so a page reload can resume a progress view. |
+| `GET` | `/api/refresh/{run_id}` | One run's snapshot: status, counts, per-series rows so far. |
+| `GET` | `/api/refresh/{run_id}/events` | SSE stream of progress frames, ending with `run_done`. |
+
+**Refusals are statuses, not prose.** A request the app declines is a small JSON body of the shape
+`{"detail": "…"}` and one of:
+
+| Status | Means |
+| --- | --- |
+| `404` | An unknown market slug, an unknown keyed provider, or no run/key with that id. The message names the ids that do exist. |
+| `409` | The series exists but must not go through price maths (a `measure: yield` series such as `tnx`), a refresh is already running, or a write needs a database that has not been ingested yet. |
+| `422` | A refused view setting, a refused backtest term, or a malformed request body. `loc` names the offending parameter so a UI can point at the right control. |
+| `400` | An unknown `only` slug on a refresh trigger, naming the registry's ids. |
+
+The handlers live in one place (`backend/app/main.py`), so they answer the same way on every route,
+and none of them echoes a request body or a traceback — see [Keys](#keys-stored-locally-and-masked).
+
+### Keys: stored locally, and masked
+
+A provider key is the one secret this app holds. Four rules, and the first two are load-bearing:
+
+- **A key travels in a JSON body only.** Never a query parameter and never a path segment.
+  `uvicorn`'s access log records the request line, query string included, so a `?api_key=…` route
+  would write the key to the console on every request with no logging configuration involved. The
+  add route is a `POST` with a body; the test and remove routes name the *provider* in the path and
+  read the stored key themselves. This is enforced by a test, not only by this paragraph.
+- **A key is returned only masked** — a fixed bullet string and the last four characters, enough to
+  tell two stored keys apart and nothing more. No response model has a field for an unmasked key.
+  `GET /api/settings/keys` on a fresh install answers `{"keys": []}`; after adding a key it answers
+  `{"provider": "fred", "mask": "••••Y123", "added_at": "…", "used_by": []}` and never the value.
+- **It is stored in plaintext in the local SQLite file** (`provider_key`, schema version 3). That is
+  a deliberate trade for a single-user local app with no accounts, but it is a trade, not a
+  reassurance: anyone who can read `data/market.db` can read the key.
+- **The database file and its WAL sidecars are `chmod 0600`** after a key is written. This is a
+  *reduction* rather than an elimination: it keeps other users on the machine out, and it says
+  nothing about a backup, a copied file, or a filesystem that ignores modes. SQLite writes to
+  `market.db-wal` while a connection is open, which is why the mode is applied to the sidecars too.
+
+`used_by` is `[]` for `fred` today, and that is an honest answer: no registry entry lists `fred` in
+its source priority, so a stored FRED key currently changes no fetch. The key is accepted, stored,
+masked and testable; it is unused. Making it *used* is a registry edit with its own validation and
+its own phase.
+
+The belt that keeps a key out of log lines this codebase does not write (`httpx`'s access line, a
+uvicorn traceback) is `backend/app/redaction.py`: a record factory that rewrites any registered key
+out of every record before a handler formats it. `backend/tests/test_no_key_leak.py` proves it by
+storing a sentinel and asserting it appears in no response body, no response header and no captured
+log record across every one of the nineteen routes.
 
 ## The three tiers
 
@@ -237,9 +333,15 @@ paths resolve against the repository root, not the working directory.
 | `SOURCE_MIN_INTERVAL_S` | `1.0` | Minimum spacing between requests to one host. Yahoo is always paced at 2 s regardless. |
 | `FRED_API_KEY` | unset | Optional. Enables the keyed FRED requests; the keyless CSV path works without it. |
 
-`FRED_API_KEY` is read from the environment only. It is never written to the database, never
-committed, and never logged: the HTTP layer strips query strings from every error message
-precisely because a keyed request carries the key there.
+`FRED_API_KEY` is read from the environment only. **The environment variable** is never written to
+the database, never committed and never logged: the HTTP layer strips query strings from every error
+message precisely because a keyed request carries the key there.
+
+That is a statement about the environment variable, not about keys in general — since phase 5 a key
+**can** be stored, in plaintext, in the local SQLite file through `POST /api/settings/keys`, and a
+stored key is used in preference to nothing at all. See
+[Keys: stored locally, and masked](#keys-stored-locally-and-masked) for what that does and does not
+protect. `FRED_API_KEY` remains the CLI's path; the API and `make ingest` do not share storage.
 
 ### A note on the clock and the budget
 
@@ -597,7 +699,7 @@ edit that proxy to match. `make run` does not use the dev server — it serves t
 
 ## Directory layout
 
-Phase 4 state; later phases add to it.
+Phase 5 state; later phases add to it.
 
 ```text
 Makefile                     # setup, build, run, typecheck, lint, test + the ingest, analysis and rules targets
@@ -610,8 +712,21 @@ backend/
   app/
     config.py                # host, port, db path, offline flag, refresh and validation knobs
     db.py                    # STRICT SQLite schema, user_version, WAL pragmas
-    main.py                  # FastAPI app, health route, static mount, SPA fallback
-    api/health.py            # GET /api/health
+    main.py                  # FastAPI app, the five refusal handlers, lifespan, static mount
+    keystore.py              # provider keys: masked records, the one unmasked read, 0600 modes
+    redaction.py             # the log-record belt that rewrites a stored key out of any record
+    staleness.py             # the startup staleness report, reused by /api/health
+    api/
+      deps.py                # per-request connection, the app's registry, the unknown-slug 404
+      schemas.py             # SeriesViewQuery and every response model
+      cache.py               # the analysis cache, keyed by view + thresholds + data fingerprint
+      health.py              # GET /api/health
+      markets.py             # GET /api/markets, /api/markets/{id}
+      series.py              # GET …/series, …/stats
+      rules.py               # GET …/episodes, …/pace; POST …/backtest
+      settings.py            # GET /api/settings; PUT/RESET the thresholds
+      keys.py                # the four masked key routes
+      refresh.py             # POST /api/refresh, its snapshot and its SSE stream
     ingest/
       cli.py                 # `refresh`, `health`, `verify` subcommands and their printers
       registry.py            # loads and validates registry.yaml, seeds the series table
@@ -648,7 +763,10 @@ backend/
   scripts/
     build_reference_data.py  # rebuilds the bundle; the one networked code path
   tests/                     # unit and integration tests; all offline
-    test_analysis_end_to_end.py  # the phase acceptance run over the committed bundle
+    test_analysis_end_to_end.py  # the analysis acceptance run over the committed bundle
+    test_api_contracts.py        # the route table, asserted against the app's own, both ways
+    test_no_key_leak.py          # a stored key in no response, header or log record, every route
+    test_api_{markets,series,rules,settings,keys,refresh,staleness,schemas}.py
 frontend/
   package.json               # scripts: dev, build, typecheck, lint, test
   package-lock.json          # committed

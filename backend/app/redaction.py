@@ -202,11 +202,13 @@ def _scrub(record: logging.LogRecord) -> None:
     for a traceback and ``stack_info`` is what ``stack_info=True`` adds. The traceback is only
     pre-rendered when it actually contains a secret, so every other record keeps the handler's own
     formatting of its exception.
+
+    ``msg`` is scrubbed whether or not it is a ``str``: a caller may log an object directly
+    (``logger.info(request.url)``), and ``getMessage`` renders it with ``str()`` on the way out.
     """
     if not _secrets:
         return
-    if isinstance(record.msg, str):
-        record.msg = redact(record.msg)
+    record.msg = _scrub_value(record.msg)
     record.args = _scrub_args(record.args)
     if record.exc_info is not None and record.exc_text is None:
         exc_type, exc_value, exc_tb = record.exc_info
@@ -232,7 +234,43 @@ def _scrub_args(args: object) -> tuple[object, ...] | Mapping[str, object] | Non
 
 
 def _scrub_value(value: object) -> object:
-    """Scrub one argument, leaving a non-string alone so ``%d`` and ``%r`` keep working."""
+    """Scrub one argument, leaving a non-string alone unless its rendered form carries a secret.
+
+    The ``isinstance(value, str)`` test alone is **not sufficient**, and this is the defect that
+    made the belt miss the very line it was built for: ``httpx`` emits its access record as
+    ``logger.info('HTTP Request: %s %s "%s %d %s"', "GET", request.url, ...)``, and
+    ``request.url`` is an :class:`httpx.URL` **object**, not a string. ``getMessage`` renders it
+    with ``str()`` on the way out, so the key reached the formatted line while this function
+    returned the URL untouched. ``tests/test_no_key_leak.py`` drives a real request through
+    ``MockTransport`` and asserts the captured line, which is what catches a regression here;
+    a hand-written ``%s`` line (what ``tests/test_api_keys.py`` exercises) does not.
+
+    The non-string branch is deliberately narrow. A value whose ``str()`` **and** ``repr()`` hold no
+    registered secret is returned unchanged, so an ``int`` under ``%d`` keeps working and an
+    ordinary object keeps its own formatting. Only a value that really carries a secret is replaced
+    by its redacted text, which costs that one record its ``%d``/``%r`` formatting — the right trade
+    when the alternative is printing the key. ``repr()`` is checked as well as ``str()`` because a
+    record formatted with ``%r`` renders the former and not the latter.
+    """
     if isinstance(value, str):
         return redact(value)
+    rendered = _render(value)
+    if rendered is None:
+        return value
+    text, representation = rendered
+    if any(secret in text or secret in representation for secret in registered_secrets()):
+        return redact(text)
     return value
+
+
+def _render(value: object) -> tuple[str, str] | None:
+    """Return ``value`` as ``(str, repr)``, or ``None`` when it cannot be rendered at all.
+
+    A value whose ``__str__`` raises cannot reach a formatted log line either, so returning it
+    unchanged is the honest answer rather than an error out of the logging factory — a filter that
+    raised would drop the record and hide the message the operator needed.
+    """
+    try:
+        return str(value), repr(value)
+    except Exception:  # any failure here means the value cannot be logged anyway
+        return None
