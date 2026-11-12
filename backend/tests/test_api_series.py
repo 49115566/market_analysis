@@ -43,7 +43,7 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-from app.analysis.cli import AnalysisPayload, run_analyze
+from app.analysis.cli import AnalysisPayload, BacktestRequest, run_analyze
 from app.analysis.reference import load_cpi
 from app.analysis.rules import resolve_thresholds
 from app.analysis.series import WARNING_CPI_TRUNCATION_TEMPLATE
@@ -623,11 +623,12 @@ def _default_view() -> SeriesView:
     return SeriesView()
 
 
-def _key(series_id: str, *, count: int = 1) -> AnalysisKey:
+def _key(series_id: str, *, count: int = 1, backtest: BacktestRequest | None = None) -> AnalysisKey:
     """Build a key with the default thresholds and a fingerprint that differs by ``count``.
 
     The cache's unit tests only need keys that differ where they say they do, so the view and the
-    threshold set are the defaults and ``count`` is the one field a caller varies.
+    threshold set are the defaults, ``count`` is the field a caller varies, and ``backtest``
+    defaults to ``None`` — the value four of this phase's five routes ask under.
     """
     return AnalysisKey(
         series_id=series_id,
@@ -639,6 +640,7 @@ def _key(series_id: str, *, count: int = 1) -> AnalysisKey:
             refreshed_at=None,
             status=None,
         ),
+        backtest=backtest,
     )
 
 

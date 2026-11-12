@@ -100,6 +100,7 @@ __all__ = [
     "BacktestSummaryOut",
     "CrashDefaultsOut",
     "EpisodeOut",
+    "EpisodesUnderDefinition",
     "FiniteFloat",
     "FiniteQueryFloat",
     "HealthResponse",
@@ -539,12 +540,18 @@ class StatsResponse(AnalysisEnvelope):
         )
 
 
-class EpisodesResponse(AnalysisEnvelope):
-    """The episode table, oldest first, plus the definition that produced it (plan §4.1).
+class EpisodesUnderDefinition(_Model):
+    """One crash definition's episode table, with the definition that produced it.
 
-    ``threshold`` and ``volatility_k`` are the same pair :class:`StatsResponse` carries: exactly one
-    is set, so a reader can always say which crash definition these episodes were found under. One
-    definition per response; M4 wraps two if it returns both in one answer.
+    The episode list and the ``threshold``/``volatility_k`` pair travel together because they are
+    one answer: exactly one of the pair is set, and an episode row beside a definition it was not
+    found under would be a lie a reader cannot detect. This is :class:`EpisodesResponse`'s own
+    payload without the envelope, which is what lets one response carry two tables while the
+    envelope — the series, the view, the warnings, the thresholds in force — stays once, describing
+    the request rather than either table.
+
+    ``from_result`` takes the result the *alternate* definition was computed under, so a caller
+    cannot pair one table with the other definition's numbers by passing the wrong two arguments.
     """
 
     episodes: list[EpisodeOut]
@@ -553,7 +560,47 @@ class EpisodesResponse(AnalysisEnvelope):
 
     @classmethod
     def from_result(cls, result: AnalysisResult[AnalysisPayload]) -> Self:
-        """Build the payload from the pipeline's result, preserving the episode order."""
+        """Build one definition's table from the pipeline result computed under it."""
+        payload = result.payload
+        return cls(
+            episodes=[EpisodeOut.from_episode(episode) for episode in payload.episodes],
+            threshold=payload.threshold,
+            volatility_k=payload.volatility_k,
+        )
+
+
+class EpisodesResponse(AnalysisEnvelope):
+    """The episode table, oldest first, plus the definition that produced it (plan §4.1).
+
+    ``threshold`` and ``volatility_k`` are the same pair :class:`StatsResponse` carries: exactly one
+    is set, so a reader can always say which crash definition these episodes were found under.
+
+    ``alternate`` is the *other* definition's table, present only when the request asked for both.
+    It is a second entry rather than a second top-level field pair because the two definitions
+    answer one question each and mixing their fields would make "which threshold produced these
+    rows" unanswerable. The envelope around it stays once: ``view``, ``warnings`` and ``thresholds``
+    describe the request's own view, and the alternate is derived from that view by replacing only
+    the crash definition, so repeating them would invite the two copies to disagree.
+    """
+
+    episodes: list[EpisodeOut]
+    threshold: FiniteFloat
+    volatility_k: FiniteFloat
+    alternate: EpisodesUnderDefinition | None = None
+
+    @classmethod
+    def from_result(
+        cls,
+        result: AnalysisResult[AnalysisPayload],
+        *,
+        alternate: AnalysisResult[AnalysisPayload] | None = None,
+    ) -> Self:
+        """Build the payload from the pipeline's result, preserving the episode order.
+
+        ``alternate`` is the pipeline's result under the other crash definition — the route runs it
+        as a second, separately cached analysis rather than deriving it here, so these episodes are
+        the numbers a standalone request for that definition would return.
+        """
         payload = result.payload
         built = envelope(result)
         return cls(
@@ -564,6 +611,7 @@ class EpisodesResponse(AnalysisEnvelope):
             episodes=[EpisodeOut.from_episode(episode) for episode in payload.episodes],
             threshold=payload.threshold,
             volatility_k=payload.volatility_k,
+            alternate=None if alternate is None else EpisodesUnderDefinition.from_result(alternate),
         )
 
 
