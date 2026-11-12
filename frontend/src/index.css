@@ -121,8 +121,8 @@
 
 body {
   margin: 0;
-  /* The shell's layout grid replaces this padding; until then it keeps the bare App off the edge. */
-  padding: var(--space-8);
+  /* The shell's own layout grid owns the page's edges, so the canvas needs no padding of its own. */
+  padding: 0;
   min-height: 100dvh;
   background: var(--color-surface-canvas);
   color: var(--color-text-primary);
