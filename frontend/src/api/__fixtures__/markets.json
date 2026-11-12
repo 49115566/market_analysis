@@ -1,0 +1,845 @@
+{
+  "markets": [
+    {
+      "id": "sp500",
+      "name": "S&P 500",
+      "asset_class": "equity",
+      "measure": "price",
+      "currency": "USD",
+      "note": "the default yardstick for US large-cap equity; has survived every drawdown since 1927 and still compounds",
+      "min_years": 15,
+      "is_context": false,
+      "priority": [
+        "yahoo",
+        "bundled"
+      ],
+      "basis_hint": "price",
+      "health": {
+        "slug": "sp500",
+        "name": "S&P 500",
+        "source": "bundled",
+        "rows": 24833,
+        "first": "1927-12-30",
+        "last": "2026-11-10",
+        "gap_count": 1,
+        "worst_gap_days": 12,
+        "basis": "price",
+        "measure": "price",
+        "currency": "USD",
+        "last_refresh_at": "2026-11-12T17:13:12.836843Z",
+        "last_refresh_status": "ok",
+        "flags": [
+          "long_gap",
+          "price_only"
+        ]
+      },
+      "flags": [
+        "long_gap",
+        "price_only"
+      ],
+      "badge": {
+        "band": "very_slow",
+        "score": 0.0,
+        "as_of": "2026-11-10"
+      }
+    },
+    {
+      "id": "nasdaq_composite",
+      "name": "Nasdaq Composite",
+      "asset_class": "equity",
+      "measure": "price",
+      "currency": "USD",
+      "note": "the technology-heavy US growth index, and the cleanest long record of the innovation-led part of the market",
+      "min_years": 15,
+      "is_context": false,
+      "priority": [
+        "yahoo",
+        "bundled"
+      ],
+      "basis_hint": "price",
+      "health": {
+        "slug": "nasdaq_composite",
+        "name": "Nasdaq Composite",
+        "source": "bundled",
+        "rows": 14059,
+        "first": "1971-02-05",
+        "last": "2026-11-10",
+        "gap_count": 0,
+        "worst_gap_days": 7,
+        "basis": "price",
+        "measure": "price",
+        "currency": "USD",
+        "last_refresh_at": "2026-11-12T17:13:12.982466Z",
+        "last_refresh_status": "ok",
+        "flags": [
+          "price_only"
+        ]
+      },
+      "flags": [
+        "price_only"
+      ],
+      "badge": {
+        "band": "very_slow",
+        "score": 0.0,
+        "as_of": "2026-11-10"
+      }
+    },
+    {
+      "id": "russell_2000",
+      "name": "Russell 2000",
+      "asset_class": "equity",
+      "measure": "price",
+      "currency": "USD",
+      "note": "US small caps; a separately traded risk premium rather than a diluted version of large caps",
+      "min_years": 15,
+      "is_context": false,
+      "priority": [
+        "yahoo",
+        "bundled"
+      ],
+      "basis_hint": "price",
+      "health": {
+        "slug": "russell_2000",
+        "name": "Russell 2000",
+        "source": "bundled",
+        "rows": 9867,
+        "first": "1987-09-10",
+        "last": "2026-11-10",
+        "gap_count": 0,
+        "worst_gap_days": 7,
+        "basis": "price",
+        "measure": "price",
+        "currency": "USD",
+        "last_refresh_at": "2026-11-12T17:13:13.078727Z",
+        "last_refresh_status": "ok",
+        "flags": [
+          "price_only"
+        ]
+      },
+      "flags": [
+        "price_only"
+      ],
+      "badge": {
+        "band": "slow",
+        "score": 0.25,
+        "as_of": "2026-11-10"
+      }
+    },
+    {
+      "id": "ftse_100",
+      "name": "FTSE 100",
+      "asset_class": "equity",
+      "measure": "price",
+      "currency": "GBP",
+      "note": "the UK's large-cap index, dominated by globally earning companies and priced in sterling",
+      "min_years": 15,
+      "is_context": false,
+      "priority": [
+        "yahoo",
+        "bundled"
+      ],
+      "basis_hint": "price",
+      "health": {
+        "slug": "ftse_100",
+        "name": "FTSE 100",
+        "source": "bundled",
+        "rows": 10828,
+        "first": "1984-01-03",
+        "last": "2026-11-11",
+        "gap_count": 0,
+        "worst_gap_days": 5,
+        "basis": "price",
+        "measure": "price",
+        "currency": "GBP",
+        "last_refresh_at": "2026-11-12T17:13:13.180708Z",
+        "last_refresh_status": "ok",
+        "flags": [
+          "price_only"
+        ]
+      },
+      "flags": [
+        "price_only"
+      ],
+      "badge": {
+        "band": "very_slow",
+        "score": 0.0,
+        "as_of": "2026-11-11"
+      }
+    },
+    {
+      "id": "dax",
+      "name": "DAX",
+      "asset_class": "equity",
+      "measure": "price",
+      "currency": "EUR",
+      "note": "Germany's export-led blue-chip index, the euro area's most traded equity benchmark",
+      "min_years": 15,
+      "is_context": false,
+      "priority": [
+        "yahoo",
+        "bundled"
+      ],
+      "basis_hint": "price",
+      "health": {
+        "slug": "dax",
+        "name": "DAX",
+        "source": "bundled",
+        "rows": 9830,
+        "first": "1987-12-30",
+        "last": "2026-11-11",
+        "gap_count": 0,
+        "worst_gap_days": 6,
+        "basis": "price",
+        "measure": "price",
+        "currency": "EUR",
+        "last_refresh_at": "2026-11-12T17:13:13.276697Z",
+        "last_refresh_status": "ok",
+        "flags": [
+          "price_only"
+        ]
+      },
+      "flags": [
+        "price_only"
+      ],
+      "badge": {
+        "band": "slow",
+        "score": 0.25,
+        "as_of": "2026-11-11"
+      }
+    },
+    {
+      "id": "nikkei_225",
+      "name": "Nikkei 225",
+      "asset_class": "equity",
+      "measure": "price",
+      "currency": "JPY",
+      "note": "Japan's price-weighted blue-chip index; the longest continuous record of a developed Asian market",
+      "min_years": 15,
+      "is_context": false,
+      "priority": [
+        "yahoo",
+        "bundled"
+      ],
+      "basis_hint": "price",
+      "health": {
+        "slug": "nikkei_225",
+        "name": "Nikkei 225",
+        "source": "bundled",
+        "rows": 15204,
+        "first": "1965-01-05",
+        "last": "2026-11-11",
+        "gap_count": 1,
+        "worst_gap_days": 11,
+        "basis": "price",
+        "measure": "price",
+        "currency": "JPY",
+        "last_refresh_at": "2026-11-12T17:13:13.439132Z",
+        "last_refresh_status": "ok",
+        "flags": [
+          "long_gap",
+          "price_only"
+        ]
+      },
+      "flags": [
+        "long_gap",
+        "price_only"
+      ],
+      "badge": {
+        "band": "steady",
+        "score": 0.5,
+        "as_of": "2026-11-11"
+      }
+    },
+    {
+      "id": "euro_stoxx_50",
+      "name": "Euro Stoxx 50",
+      "asset_class": "equity",
+      "measure": "price",
+      "currency": "EUR",
+      "note": "fifty euro-area blue chips in one index, so European equity is one exposure rather than twenty",
+      "min_years": 15,
+      "is_context": false,
+      "priority": [
+        "yahoo",
+        "bundled"
+      ],
+      "basis_hint": "price",
+      "health": {
+        "slug": "euro_stoxx_50",
+        "name": "Euro Stoxx 50",
+        "source": "bundled",
+        "rows": 4919,
+        "first": "2007-03-30",
+        "last": "2026-11-11",
+        "gap_count": 0,
+        "worst_gap_days": 7,
+        "basis": "price",
+        "measure": "price",
+        "currency": "EUR",
+        "last_refresh_at": "2026-11-12T17:13:13.525139Z",
+        "last_refresh_status": "ok",
+        "flags": [
+          "price_only"
+        ]
+      },
+      "flags": [
+        "price_only"
+      ],
+      "badge": {
+        "band": "slow",
+        "score": 0.25,
+        "as_of": "2026-11-11"
+      }
+    },
+    {
+      "id": "msci_world",
+      "name": "MSCI World (URTH)",
+      "asset_class": "equity",
+      "measure": "price",
+      "currency": "USD",
+      "note": "developed-market equity in a single fund, the passive baseline every other sleeve is judged against",
+      "min_years": 12,
+      "is_context": false,
+      "priority": [
+        "yahoo",
+        "bundled"
+      ],
+      "basis_hint": "total_return",
+      "health": {
+        "slug": "msci_world",
+        "name": "MSCI World (URTH)",
+        "source": "bundled",
+        "rows": 3729,
+        "first": "2012-01-12",
+        "last": "2026-11-10",
+        "gap_count": 0,
+        "worst_gap_days": 5,
+        "basis": "total_return",
+        "measure": "price",
+        "currency": "USD",
+        "last_refresh_at": "2026-11-12T17:13:13.578520Z",
+        "last_refresh_status": "ok",
+        "flags": []
+      },
+      "flags": [],
+      "badge": {
+        "band": "very_slow",
+        "score": 0.0,
+        "as_of": "2026-11-10"
+      }
+    },
+    {
+      "id": "emerging_markets",
+      "name": "Emerging Markets (EEM)",
+      "asset_class": "equity",
+      "measure": "price",
+      "currency": "USD",
+      "note": "fast-growing economies bought at market prices; the diversifier that behaves nothing like developed equity",
+      "min_years": 15,
+      "is_context": false,
+      "priority": [
+        "yahoo",
+        "bundled"
+      ],
+      "basis_hint": "total_return",
+      "health": {
+        "slug": "emerging_markets",
+        "name": "Emerging Markets (EEM)",
+        "source": "bundled",
+        "rows": 5933,
+        "first": "2003-04-14",
+        "last": "2026-11-10",
+        "gap_count": 0,
+        "worst_gap_days": 5,
+        "basis": "total_return",
+        "measure": "price",
+        "currency": "USD",
+        "last_refresh_at": "2026-11-12T17:13:13.638741Z",
+        "last_refresh_status": "ok",
+        "flags": []
+      },
+      "flags": [],
+      "badge": {
+        "band": "steady",
+        "score": 0.5,
+        "as_of": "2026-11-10"
+      }
+    },
+    {
+      "id": "treasuries_long",
+      "name": "Long-Term Treasuries",
+      "asset_class": "bond",
+      "measure": "price",
+      "currency": "USD",
+      "note": "long-duration US government debt: the asset that historically rallies when growth scares hit equities",
+      "min_years": 15,
+      "is_context": false,
+      "priority": [
+        "yahoo",
+        "bundled"
+      ],
+      "basis_hint": "total_return",
+      "health": {
+        "slug": "treasuries_long",
+        "name": "Long-Term Treasuries",
+        "source": "bundled",
+        "rows": 10199,
+        "first": "1986-05-19",
+        "last": "2026-11-10",
+        "gap_count": 0,
+        "worst_gap_days": 7,
+        "basis": "total_return",
+        "measure": "price",
+        "currency": "USD",
+        "last_refresh_at": "2026-11-12T17:13:13.740537Z",
+        "last_refresh_status": "ok",
+        "flags": []
+      },
+      "flags": [],
+      "badge": {
+        "band": "fast",
+        "score": 0.75,
+        "as_of": "2026-11-10"
+      }
+    },
+    {
+      "id": "bonds_aggregate",
+      "name": "US Aggregate Bonds",
+      "asset_class": "bond",
+      "measure": "price",
+      "currency": "USD",
+      "note": "the whole US investment-grade bond market in one fund, the ballast in a conventional balanced portfolio",
+      "min_years": 15,
+      "is_context": false,
+      "priority": [
+        "yahoo",
+        "bundled"
+      ],
+      "basis_hint": "total_return",
+      "health": {
+        "slug": "bonds_aggregate",
+        "name": "US Aggregate Bonds",
+        "source": "bundled",
+        "rows": 10055,
+        "first": "1986-12-11",
+        "last": "2026-11-10",
+        "gap_count": 0,
+        "worst_gap_days": 7,
+        "basis": "total_return",
+        "measure": "price",
+        "currency": "USD",
+        "last_refresh_at": "2026-11-12T17:13:13.864663Z",
+        "last_refresh_status": "ok",
+        "flags": []
+      },
+      "flags": [],
+      "badge": {
+        "band": "fast",
+        "score": 0.75,
+        "as_of": "2026-11-10"
+      }
+    },
+    {
+      "id": "tips",
+      "name": "US TIPS",
+      "asset_class": "bond",
+      "measure": "price",
+      "currency": "USD",
+      "note": "inflation-protected Treasuries, the one asset whose coupon is repriced by realised CPI",
+      "min_years": 15,
+      "is_context": false,
+      "priority": [
+        "yahoo",
+        "bundled"
+      ],
+      "basis_hint": "total_return",
+      "health": {
+        "slug": "tips",
+        "name": "US TIPS",
+        "source": "bundled",
+        "rows": 5769,
+        "first": "2003-12-05",
+        "last": "2026-11-10",
+        "gap_count": 0,
+        "worst_gap_days": 5,
+        "basis": "total_return",
+        "measure": "price",
+        "currency": "USD",
+        "last_refresh_at": "2026-11-12T17:13:13.949968Z",
+        "last_refresh_status": "ok",
+        "flags": []
+      },
+      "flags": [],
+      "badge": {
+        "band": "fast",
+        "score": 0.75,
+        "as_of": "2026-11-10"
+      }
+    },
+    {
+      "id": "gold",
+      "name": "Gold",
+      "asset_class": "commodity",
+      "measure": "price",
+      "currency": "USD",
+      "note": "the monetary metal; holds purchasing power across centuries of currency regimes",
+      "min_years": 15,
+      "is_context": false,
+      "priority": [
+        "yahoo",
+        "bundled"
+      ],
+      "basis_hint": "price",
+      "health": {
+        "slug": "gold",
+        "name": "Gold",
+        "source": "bundled",
+        "rows": 6575,
+        "first": "2000-08-29",
+        "last": "2026-11-11",
+        "gap_count": 0,
+        "worst_gap_days": 5,
+        "basis": "price",
+        "measure": "price",
+        "currency": "USD",
+        "last_refresh_at": "2026-11-12T17:13:14.048450Z",
+        "last_refresh_status": "ok",
+        "flags": [
+          "price_only"
+        ]
+      },
+      "flags": [
+        "price_only"
+      ],
+      "badge": {
+        "band": "fast",
+        "score": 0.75,
+        "as_of": "2026-11-11"
+      }
+    },
+    {
+      "id": "silver",
+      "name": "Silver",
+      "asset_class": "commodity",
+      "measure": "price",
+      "currency": "USD",
+      "note": "a monetary metal that is also an industrial input, so it moves harder than gold in both directions",
+      "min_years": 15,
+      "is_context": false,
+      "priority": [
+        "yahoo",
+        "bundled"
+      ],
+      "basis_hint": "price",
+      "health": {
+        "slug": "silver",
+        "name": "Silver",
+        "source": "bundled",
+        "rows": 6576,
+        "first": "2000-08-29",
+        "last": "2026-11-11",
+        "gap_count": 0,
+        "worst_gap_days": 5,
+        "basis": "price",
+        "measure": "price",
+        "currency": "USD",
+        "last_refresh_at": "2026-11-12T17:13:14.151026Z",
+        "last_refresh_status": "ok",
+        "flags": [
+          "extreme_move",
+          "price_only"
+        ]
+      },
+      "flags": [
+        "extreme_move",
+        "price_only"
+      ],
+      "badge": {
+        "band": "fast",
+        "score": 0.75,
+        "as_of": "2026-11-11"
+      }
+    },
+    {
+      "id": "crude_wti",
+      "name": "WTI Crude",
+      "asset_class": "commodity",
+      "measure": "price",
+      "currency": "USD",
+      "note": "the reference barrel of oil, and the clearest single read on energy-driven inflation",
+      "min_years": 15,
+      "is_context": false,
+      "priority": [
+        "yahoo",
+        "bundled"
+      ],
+      "basis_hint": "price",
+      "health": {
+        "slug": "crude_wti",
+        "name": "WTI Crude",
+        "source": "bundled",
+        "rows": 6582,
+        "first": "2000-08-22",
+        "last": "2026-11-11",
+        "gap_count": 0,
+        "worst_gap_days": 5,
+        "basis": "price",
+        "measure": "price",
+        "currency": "USD",
+        "last_refresh_at": "2026-11-12T17:13:14.264859Z",
+        "last_refresh_status": "ok",
+        "flags": [
+          "extreme_move",
+          "price_only"
+        ]
+      },
+      "flags": [
+        "extreme_move",
+        "price_only"
+      ],
+      "badge": {
+        "band": "fast",
+        "score": 0.75,
+        "as_of": "2026-11-11"
+      }
+    },
+    {
+      "id": "commodities_broad",
+      "name": "Broad Commodities (DBC)",
+      "asset_class": "commodity",
+      "measure": "price",
+      "currency": "USD",
+      "note": "energy, metals and agriculture held together, which is how commodities actually cushion a portfolio",
+      "min_years": 15,
+      "is_context": false,
+      "priority": [
+        "yahoo",
+        "bundled"
+      ],
+      "basis_hint": "total_return",
+      "health": {
+        "slug": "commodities_broad",
+        "name": "Broad Commodities (DBC)",
+        "source": "bundled",
+        "rows": 5224,
+        "first": "2006-02-06",
+        "last": "2026-11-10",
+        "gap_count": 0,
+        "worst_gap_days": 5,
+        "basis": "total_return",
+        "measure": "price",
+        "currency": "USD",
+        "last_refresh_at": "2026-11-12T17:13:14.394306Z",
+        "last_refresh_status": "ok",
+        "flags": []
+      },
+      "flags": [],
+      "badge": {
+        "band": "fast",
+        "score": 0.75,
+        "as_of": "2026-11-10"
+      }
+    },
+    {
+      "id": "reits",
+      "name": "US REITs (VNQ)",
+      "asset_class": "real_asset",
+      "measure": "price",
+      "currency": "USD",
+      "note": "listed property: real assets with a dividend yield, and the equity-like half of the real-asset sleeve",
+      "min_years": 15,
+      "is_context": false,
+      "priority": [
+        "yahoo",
+        "bundled"
+      ],
+      "basis_hint": "total_return",
+      "health": {
+        "slug": "reits",
+        "name": "US REITs (VNQ)",
+        "source": "bundled",
+        "rows": 5565,
+        "first": "2004-09-29",
+        "last": "2026-11-10",
+        "gap_count": 0,
+        "worst_gap_days": 5,
+        "basis": "total_return",
+        "measure": "price",
+        "currency": "USD",
+        "last_refresh_at": "2026-11-12T17:13:14.532905Z",
+        "last_refresh_status": "ok",
+        "flags": []
+      },
+      "flags": [],
+      "badge": {
+        "band": "fast",
+        "score": 0.75,
+        "as_of": "2026-11-10"
+      }
+    },
+    {
+      "id": "dollar_index",
+      "name": "US Dollar Index",
+      "asset_class": "currency",
+      "measure": "price",
+      "currency": "USD",
+      "note": "the dollar against a trade-weighted basket; the denominator almost every other market is quoted in",
+      "min_years": 15,
+      "is_context": false,
+      "priority": [
+        "yahoo",
+        "bundled"
+      ],
+      "basis_hint": "price",
+      "health": {
+        "slug": "dollar_index",
+        "name": "US Dollar Index",
+        "source": "bundled",
+        "rows": 14184,
+        "first": "1971-01-04",
+        "last": "2026-11-11",
+        "gap_count": 0,
+        "worst_gap_days": 7,
+        "basis": "price",
+        "measure": "price",
+        "currency": "USD",
+        "last_refresh_at": "2026-11-12T17:13:14.790275Z",
+        "last_refresh_status": "ok",
+        "flags": [
+          "price_only"
+        ]
+      },
+      "flags": [
+        "price_only"
+      ],
+      "badge": {
+        "band": "steady",
+        "score": 0.5,
+        "as_of": "2026-11-11"
+      }
+    },
+    {
+      "id": "bitcoin",
+      "name": "Bitcoin",
+      "asset_class": "crypto",
+      "measure": "price",
+      "currency": "USD",
+      "note": "the first and deepest crypto market; its cycles are short enough that a decade is a full history",
+      "min_years": 10,
+      "is_context": false,
+      "priority": [
+        "yahoo",
+        "bundled"
+      ],
+      "basis_hint": "price",
+      "health": {
+        "slug": "bitcoin",
+        "name": "Bitcoin",
+        "source": "bundled",
+        "rows": 4439,
+        "first": "2014-09-17",
+        "last": "2026-11-11",
+        "gap_count": 0,
+        "worst_gap_days": 1,
+        "basis": "price",
+        "measure": "price",
+        "currency": "USD",
+        "last_refresh_at": "2026-11-12T17:13:14.930951Z",
+        "last_refresh_status": "ok",
+        "flags": [
+          "extreme_move",
+          "price_only"
+        ]
+      },
+      "flags": [
+        "extreme_move",
+        "price_only"
+      ],
+      "badge": {
+        "band": "steady",
+        "score": 0.5,
+        "as_of": "2026-11-11"
+      }
+    },
+    {
+      "id": "ethereum",
+      "name": "Ethereum",
+      "asset_class": "crypto",
+      "measure": "price",
+      "currency": "USD",
+      "note": "the second crypto market by depth, and the settlement layer most of the token economy runs on",
+      "min_years": 8,
+      "is_context": false,
+      "priority": [
+        "yahoo",
+        "bundled"
+      ],
+      "basis_hint": "price",
+      "health": {
+        "slug": "ethereum",
+        "name": "Ethereum",
+        "source": "bundled",
+        "rows": 3290,
+        "first": "2017-11-09",
+        "last": "2026-11-11",
+        "gap_count": 0,
+        "worst_gap_days": 1,
+        "basis": "price",
+        "measure": "price",
+        "currency": "USD",
+        "last_refresh_at": "2026-11-12T17:13:14.989449Z",
+        "last_refresh_status": "ok",
+        "flags": [
+          "extreme_move",
+          "price_only"
+        ]
+      },
+      "flags": [
+        "extreme_move",
+        "price_only"
+      ],
+      "badge": {
+        "band": "steady",
+        "score": 0.5,
+        "as_of": "2026-11-11"
+      }
+    },
+    {
+      "id": "tnx",
+      "name": "10-Year Treasury Yield (context)",
+      "asset_class": "rate",
+      "measure": "yield",
+      "currency": "USD",
+      "note": "the risk-free rate the whole book is priced against, in tenths of a percent as Yahoo quotes it",
+      "min_years": 15,
+      "is_context": true,
+      "priority": [
+        "yahoo",
+        "bundled"
+      ],
+      "basis_hint": null,
+      "health": {
+        "slug": "tnx",
+        "name": "10-Year Treasury Yield (context)",
+        "source": "bundled",
+        "rows": 16203,
+        "first": "1962-01-02",
+        "last": "2026-11-10",
+        "gap_count": 0,
+        "worst_gap_days": 7,
+        "basis": "price",
+        "measure": "yield",
+        "currency": "USD",
+        "last_refresh_at": "2026-11-12T17:13:15.198448Z",
+        "last_refresh_status": "ok",
+        "flags": [
+          "yield_series"
+        ]
+      },
+      "flags": [
+        "yield_series"
+      ],
+      "badge": null
+    }
+  ]
+}

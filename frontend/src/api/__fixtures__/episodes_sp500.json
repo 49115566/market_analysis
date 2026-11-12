@@ -1,0 +1,355 @@
+{
+  "meta": {
+    "id": "sp500",
+    "name": "S&P 500",
+    "asset_class": "equity",
+    "measure": "price",
+    "currency": "USD"
+  },
+  "view": {
+    "basis": "price",
+    "deflation": "nominal",
+    "currency": "native",
+    "start": null,
+    "end": null,
+    "rebase_at": null,
+    "moving_average": null,
+    "smooth": null,
+    "axis": "linear",
+    "crash": "percentage",
+    "crash_threshold": null,
+    "volatility_k": 1.5
+  },
+  "warnings": [
+    "stored flag: long_gap",
+    "stored flag: price_only"
+  ],
+  "thresholds": {
+    "values": {
+      "pace_drawdown": 0.1,
+      "pace_slope": 0.0,
+      "pace_volatility_ratio": 1.0,
+      "pace_recovery": 0.9,
+      "urgency_trend_stretch": 0.25,
+      "urgency_slope": 0.0,
+      "urgency_crash": 0.0,
+      "pace_cut_1": 0.125,
+      "pace_cut_2": 0.375,
+      "pace_cut_3": 0.625,
+      "pace_cut_4": 0.875,
+      "urgency_cut_1": 0.25,
+      "urgency_cut_2": 0.5,
+      "urgency_cut_3": 0.75,
+      "pace_weight_drawdown": 2.0,
+      "pace_weight_slope": 2.0,
+      "pace_weight_volatility_ratio": 2.0,
+      "pace_weight_recovery": 2.0,
+      "urgency_weight_stretch": 2.0,
+      "urgency_weight_slope": 2.0,
+      "urgency_weight_crash": 4.0
+    },
+    "sources": {
+      "pace_drawdown": "default",
+      "pace_slope": "default",
+      "pace_volatility_ratio": "default",
+      "pace_recovery": "default",
+      "urgency_trend_stretch": "default",
+      "urgency_slope": "default",
+      "urgency_crash": "default",
+      "pace_cut_1": "default",
+      "pace_cut_2": "default",
+      "pace_cut_3": "default",
+      "pace_cut_4": "default",
+      "urgency_cut_1": "default",
+      "urgency_cut_2": "default",
+      "urgency_cut_3": "default",
+      "pace_weight_drawdown": "default",
+      "pace_weight_slope": "default",
+      "pace_weight_volatility_ratio": "default",
+      "pace_weight_recovery": "default",
+      "urgency_weight_stretch": "default",
+      "urgency_weight_slope": "default",
+      "urgency_weight_crash": "default"
+    }
+  },
+  "episodes": [
+    {
+      "peak_date": "1929-09-16",
+      "trough_date": "1932-06-01",
+      "recovery_date": "1954-09-22",
+      "depth": -0.8618957937515596,
+      "peak_to_trough_days": 989,
+      "trough_to_recovery_days": 8148,
+      "underwater_days": 9137,
+      "recovered": true
+    },
+    {
+      "peak_date": "1956-08-02",
+      "trough_date": "1957-10-22",
+      "recovery_date": "1958-09-24",
+      "depth": -0.21474617200811386,
+      "peak_to_trough_days": 446,
+      "trough_to_recovery_days": 337,
+      "underwater_days": 783,
+      "recovered": true
+    },
+    {
+      "peak_date": "1961-12-12",
+      "trough_date": "1962-06-26",
+      "recovery_date": "1963-09-03",
+      "depth": -0.27973568096863066,
+      "peak_to_trough_days": 196,
+      "trough_to_recovery_days": 434,
+      "underwater_days": 630,
+      "recovered": true
+    },
+    {
+      "peak_date": "1966-02-09",
+      "trough_date": "1966-10-07",
+      "recovery_date": "1967-05-04",
+      "depth": -0.22177334841367635,
+      "peak_to_trough_days": 240,
+      "trough_to_recovery_days": 209,
+      "underwater_days": 449,
+      "recovered": true
+    },
+    {
+      "peak_date": "1968-11-29",
+      "trough_date": "1970-05-26",
+      "recovery_date": "1972-03-06",
+      "depth": -0.3606164145113234,
+      "peak_to_trough_days": 543,
+      "trough_to_recovery_days": 650,
+      "underwater_days": 1193,
+      "recovered": true
+    },
+    {
+      "peak_date": "1973-01-11",
+      "trough_date": "1974-10-03",
+      "recovery_date": "1980-07-17",
+      "depth": -0.4820359290935836,
+      "peak_to_trough_days": 630,
+      "trough_to_recovery_days": 2114,
+      "underwater_days": 2744,
+      "recovered": true
+    },
+    {
+      "peak_date": "1980-11-28",
+      "trough_date": "1982-08-12",
+      "recovery_date": "1982-11-03",
+      "depth": -0.27113581657485364,
+      "peak_to_trough_days": 622,
+      "trough_to_recovery_days": 83,
+      "underwater_days": 705,
+      "recovered": true
+    },
+    {
+      "peak_date": "1987-08-25",
+      "trough_date": "1987-12-04",
+      "recovery_date": "1989-07-26",
+      "depth": -0.3350951525557261,
+      "peak_to_trough_days": 101,
+      "trough_to_recovery_days": 600,
+      "underwater_days": 701,
+      "recovered": true
+    },
+    {
+      "peak_date": "2000-03-24",
+      "trough_date": "2002-10-09",
+      "recovery_date": "2007-05-30",
+      "depth": -0.4914694789846552,
+      "peak_to_trough_days": 929,
+      "trough_to_recovery_days": 1694,
+      "underwater_days": 2623,
+      "recovered": true
+    },
+    {
+      "peak_date": "2007-10-09",
+      "trough_date": "2009-03-09",
+      "recovery_date": "2013-03-28",
+      "depth": -0.5677538774277282,
+      "peak_to_trough_days": 517,
+      "trough_to_recovery_days": 1480,
+      "underwater_days": 1997,
+      "recovered": true
+    },
+    {
+      "peak_date": "2020-02-19",
+      "trough_date": "2020-03-23",
+      "recovery_date": "2020-08-18",
+      "depth": -0.3392496000265327,
+      "peak_to_trough_days": 33,
+      "trough_to_recovery_days": 148,
+      "underwater_days": 181,
+      "recovered": true
+    },
+    {
+      "peak_date": "2022-01-03",
+      "trough_date": "2022-10-12",
+      "recovery_date": "2024-01-19",
+      "depth": -0.2542509661923039,
+      "peak_to_trough_days": 282,
+      "trough_to_recovery_days": 464,
+      "underwater_days": 746,
+      "recovered": true
+    }
+  ],
+  "threshold": 0.2,
+  "volatility_k": null,
+  "alternate": {
+    "episodes": [
+      {
+        "peak_date": "1929-09-16",
+        "trough_date": "1932-06-01",
+        "recovery_date": "1954-09-22",
+        "depth": -0.8618957937515596,
+        "peak_to_trough_days": 989,
+        "trough_to_recovery_days": 8148,
+        "underwater_days": 9137,
+        "recovered": true
+      },
+      {
+        "peak_date": "1956-08-02",
+        "trough_date": "1957-10-22",
+        "recovery_date": "1958-09-24",
+        "depth": -0.21474617200811386,
+        "peak_to_trough_days": 446,
+        "trough_to_recovery_days": 337,
+        "underwater_days": 783,
+        "recovered": true
+      },
+      {
+        "peak_date": "1959-08-03",
+        "trough_date": "1960-10-25",
+        "recovery_date": "1961-01-27",
+        "depth": -0.14017457502663255,
+        "peak_to_trough_days": 449,
+        "trough_to_recovery_days": 94,
+        "underwater_days": 543,
+        "recovered": true
+      },
+      {
+        "peak_date": "1961-12-12",
+        "trough_date": "1962-06-26",
+        "recovery_date": "1963-09-03",
+        "depth": -0.27973568096863066,
+        "peak_to_trough_days": 196,
+        "trough_to_recovery_days": 434,
+        "underwater_days": 630,
+        "recovered": true
+      },
+      {
+        "peak_date": "1965-05-13",
+        "trough_date": "1965-06-28",
+        "recovery_date": "1965-09-27",
+        "depth": -0.09604518102761284,
+        "peak_to_trough_days": 46,
+        "trough_to_recovery_days": 91,
+        "underwater_days": 137,
+        "recovered": true
+      },
+      {
+        "peak_date": "1966-02-09",
+        "trough_date": "1966-10-07",
+        "recovery_date": "1967-05-04",
+        "depth": -0.22177334841367635,
+        "peak_to_trough_days": 240,
+        "trough_to_recovery_days": 209,
+        "underwater_days": 449,
+        "recovered": true
+      },
+      {
+        "peak_date": "1968-11-29",
+        "trough_date": "1970-05-26",
+        "recovery_date": "1972-03-06",
+        "depth": -0.3606164145113234,
+        "peak_to_trough_days": 543,
+        "trough_to_recovery_days": 650,
+        "underwater_days": 1193,
+        "recovered": true
+      },
+      {
+        "peak_date": "1973-01-11",
+        "trough_date": "1974-10-03",
+        "recovery_date": "1980-07-17",
+        "depth": -0.4820359290935836,
+        "peak_to_trough_days": 630,
+        "trough_to_recovery_days": 2114,
+        "underwater_days": 2744,
+        "recovered": true
+      },
+      {
+        "peak_date": "1980-11-28",
+        "trough_date": "1982-08-12",
+        "recovery_date": "1982-11-03",
+        "depth": -0.27113581657485364,
+        "peak_to_trough_days": 622,
+        "trough_to_recovery_days": 83,
+        "underwater_days": 705,
+        "recovered": true
+      },
+      {
+        "peak_date": "1987-08-25",
+        "trough_date": "1987-12-04",
+        "recovery_date": "1989-07-26",
+        "depth": -0.3350951525557261,
+        "peak_to_trough_days": 101,
+        "trough_to_recovery_days": 600,
+        "underwater_days": 701,
+        "recovered": true
+      },
+      {
+        "peak_date": "2000-03-24",
+        "trough_date": "2002-10-09",
+        "recovery_date": "2007-05-30",
+        "depth": -0.4914694789846552,
+        "peak_to_trough_days": 929,
+        "trough_to_recovery_days": 1694,
+        "underwater_days": 2623,
+        "recovered": true
+      },
+      {
+        "peak_date": "2007-10-09",
+        "trough_date": "2009-03-09",
+        "recovery_date": "2013-03-28",
+        "depth": -0.5677538774277282,
+        "peak_to_trough_days": 517,
+        "trough_to_recovery_days": 1480,
+        "underwater_days": 1997,
+        "recovered": true
+      },
+      {
+        "peak_date": "2018-09-20",
+        "trough_date": "2018-12-24",
+        "recovery_date": "2019-04-23",
+        "depth": -0.19778210435681998,
+        "peak_to_trough_days": 95,
+        "trough_to_recovery_days": 120,
+        "underwater_days": 215,
+        "recovered": true
+      },
+      {
+        "peak_date": "2020-02-19",
+        "trough_date": "2020-03-23",
+        "recovery_date": "2020-08-18",
+        "depth": -0.3392496000265327,
+        "peak_to_trough_days": 33,
+        "trough_to_recovery_days": 148,
+        "underwater_days": 181,
+        "recovered": true
+      },
+      {
+        "peak_date": "2022-01-03",
+        "trough_date": "2022-10-12",
+        "recovery_date": "2024-01-19",
+        "depth": -0.2542509661923039,
+        "peak_to_trough_days": 282,
+        "trough_to_recovery_days": 464,
+        "underwater_days": 746,
+        "recovered": true
+      }
+    ],
+    "threshold": null,
+    "volatility_k": 1.5
+  }
+}

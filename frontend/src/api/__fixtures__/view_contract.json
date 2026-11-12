@@ -1,0 +1,14 @@
+{
+  "basis": "price",
+  "deflation": "nominal",
+  "currency": "native",
+  "start": null,
+  "end": null,
+  "rebase_at": null,
+  "moving_average": null,
+  "smooth": null,
+  "axis": "linear",
+  "crash": "percentage",
+  "crash_threshold": null,
+  "volatility_k": 1.5
+}

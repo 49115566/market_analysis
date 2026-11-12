@@ -1,0 +1,79 @@
+{
+  "refresh": {
+    "offline": true,
+    "refresh_ttl_hours": 24,
+    "gap_tolerance_days": 2,
+    "extreme_move_pct": 25.0,
+    "source_min_interval_s": 1.0
+  },
+  "crash_defaults": {
+    "thresholds": {
+      "equity": 0.2,
+      "bond": 0.1,
+      "commodity": 0.2,
+      "real_asset": 0.2,
+      "crypto": 0.3,
+      "currency": 0.1,
+      "rate": 0.1
+    },
+    "volatility_k": 1.5
+  },
+  "backtest": {
+    "monthly_amount": 200.0,
+    "lump_sum_amount": 10000.0,
+    "fee_rate": 0.0,
+    "slippage_rate": 0.0,
+    "tax_rate": 0.0,
+    "cash_return": 0.0,
+    "fill": "daily_close"
+  },
+  "thresholds": {
+    "values": {
+      "pace_drawdown": 0.1,
+      "pace_slope": 0.0,
+      "pace_volatility_ratio": 1.0,
+      "pace_recovery": 0.9,
+      "urgency_trend_stretch": 0.25,
+      "urgency_slope": 0.0,
+      "urgency_crash": 0.0,
+      "pace_cut_1": 0.125,
+      "pace_cut_2": 0.375,
+      "pace_cut_3": 0.625,
+      "pace_cut_4": 0.875,
+      "urgency_cut_1": 0.25,
+      "urgency_cut_2": 0.5,
+      "urgency_cut_3": 0.75,
+      "pace_weight_drawdown": 2.0,
+      "pace_weight_slope": 2.0,
+      "pace_weight_volatility_ratio": 2.0,
+      "pace_weight_recovery": 2.0,
+      "urgency_weight_stretch": 2.0,
+      "urgency_weight_slope": 2.0,
+      "urgency_weight_crash": 4.0
+    },
+    "sources": {
+      "pace_drawdown": "default",
+      "pace_slope": "default",
+      "pace_volatility_ratio": "default",
+      "pace_recovery": "default",
+      "urgency_trend_stretch": "default",
+      "urgency_slope": "default",
+      "urgency_crash": "default",
+      "pace_cut_1": "default",
+      "pace_cut_2": "default",
+      "pace_cut_3": "default",
+      "pace_cut_4": "default",
+      "urgency_cut_1": "default",
+      "urgency_cut_2": "default",
+      "urgency_cut_3": "default",
+      "pace_weight_drawdown": "default",
+      "pace_weight_slope": "default",
+      "pace_weight_volatility_ratio": "default",
+      "pace_weight_recovery": "default",
+      "urgency_weight_stretch": "default",
+      "urgency_weight_slope": "default",
+      "urgency_weight_crash": "default"
+    }
+  },
+  "keys": []
+}
