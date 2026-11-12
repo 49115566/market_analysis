@@ -187,7 +187,9 @@ def _wait_for_run(client: TestClient, run_id: int, status: str = "") -> dict[str
 
     def finished() -> bool:
         body: dict[str, Any] = client.get(f"/api/refresh/{run_id}").json()
-        return body["status"] != "running"
+        # `body["status"]` is Any, so the comparison is Any too: bool() narrows it back to the
+        # declared return type without changing what the comparison means.
+        return bool(body["status"] != "running")
 
     _wait_for(finished, description=f"run {run_id} to finish")
     body = client.get(f"/api/refresh/{run_id}")
@@ -243,6 +245,10 @@ def _marker_source(name: str = FAKE_SOURCE) -> type:
 
     class _Marker:
         """One point, one series, and a record of every spec it was asked for."""
+
+        # Declared here but assigned below, on the class, after the body closes; the annotation
+        # is what lets `self.name` and `_Marker.name = name` type-check.
+        name: str
 
         def __init__(self) -> None:
             self.calls: list[SeriesSpec] = []
