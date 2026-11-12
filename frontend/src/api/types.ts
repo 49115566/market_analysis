@@ -13,7 +13,7 @@
 // pins the one object that travels in both directions (`ViewState`).
 
 // --- Vocabularies: `app/analysis/settings.py`, `app/sources/base.py`, `app/analysis/pace.py`,
-//     `app/analysis/rules.py`, `app/ingest/health.py` ------------------------------------------
+//     `app/analysis/rules.py`, `app/analysis/backtest.py`, `app/ingest/health.py` --------------
 
 /** How a series' values are derived: a held price, or a price with distributions reinvested. */
 export type Basis = 'price' | 'total_return'
@@ -116,6 +116,14 @@ export type RuleThresholdName =
 /** Where a resolved threshold's value came from — `rules.ThresholdSource`. */
 export type ThresholdSource = 'default' | 'global' | 'market'
 
+/**
+ * The two plans a backtest can run — `backtest.BacktestMode`.
+ *
+ * Closed on purpose: a result cannot claim a third mode, and each member reads one date from the
+ * request body (`start` for `contributions`, `lump_sum_date` for `lump_sum`).
+ */
+export type BacktestMode = 'contributions' | 'lump_sum'
+
 /** The 13 data-quality flags — `health.FLAGS`, in plan §6.2's order. */
 export type Flag =
   | 'non_positive_price'
@@ -209,6 +217,9 @@ export const RULE_THRESHOLD_NAMES = [
   'urgency_weight_slope',
   'urgency_weight_crash',
 ] as const satisfies readonly RuleThresholdName[]
+
+/** The two backtest modes, in plan §6.4's order: the plan that contributes, then the one that does not. */
+export const BACKTEST_MODES = ['contributions', 'lump_sum'] as const satisfies readonly BacktestMode[]
 
 export const FLAGS = [
   'non_positive_price',
@@ -410,6 +421,64 @@ export interface EpisodesResponse extends AnalysisEnvelope {
 }
 
 /**
+ * The highest observation, the date it was first made, and how long ago that was — `AllTimeHighOut`.
+ *
+ * All four are facts the Peaks & crashes tab renders: a level with no date says nothing, and an age
+ * is what makes the level a statement about *now*. `date` is the **earliest** observation that
+ * touched `value`, and both ages run to the last observation rather than to today (`peaks.py`'s
+ * clauses 1 and 2) — the analysis layer's rule, not restated here.
+ *
+ * `value` is `number | null` because the wire's alias is (`FiniteFloat`), even though the analysis
+ * layer cannot emit a non-finite one: the alias is what turns a `NaN` into a `null` rather than a
+ * 500. **A consumer must not format `value` as a bare `number`.**
+ */
+export interface AllTimeHighOut {
+  readonly value: number | null
+  readonly date: IsoDate
+  readonly age_days: number
+  readonly age_sessions: number
+}
+
+/**
+ * One row of the peak/trough table — `PeakTroughRowOut`, from `peaks.PeakTroughRow`.
+ *
+ * `window_start`/`window_end` are **observation dates from the series**, not the nominal window
+ * edges, so a row click can write them into a chart's `start`/`end` and land on a bar.
+ *
+ * `high`/`low` are `number | null` for the same reason as `AllTimeHighOut.value`, and with the same
+ * consequence: a renderer that assumes a number would print `null` as `0`.
+ */
+export interface PeakTroughRowOut {
+  readonly window_start: IsoDate
+  readonly window_end: IsoDate
+  readonly high: number | null
+  readonly high_date: IsoDate
+  readonly low: number | null
+  readonly low_date: IsoDate
+}
+
+/**
+ * `GET /api/markets/{id}/peaks` — the all-time high and one row per calendar window.
+ *
+ * `window_years` states the width the table was scanned over, so a caption can name it without a
+ * second constant kept in step on the client: the width is a server module constant, and a payload
+ * that states it turns a later change into a visible one rather than a silent one.
+ *
+ * Both halves are computed on the **composed curve**, so a view carrying `start`/`end` reports the
+ * high of that window and a view carrying `smooth` reports the table over the smoothed curve. That
+ * is what makes this payload agree with the chart drawn beside it. `peak_trough` is empty — never
+ * `null`, never a partial row — when the curve holds no full window.
+ *
+ * The backend refuses a row whose dates fall outside its own window and a row set whose
+ * `window_end`s do not strictly ascend; both are pinned again here, on the recording.
+ */
+export interface PeaksResponse extends AnalysisEnvelope {
+  readonly window_years: number
+  readonly all_time_high: AllTimeHighOut
+  readonly peak_trough: readonly PeakTroughRowOut[]
+}
+
+/**
  * One rule input's "why": value, threshold, comparison, whether it fired, and its weight.
  *
  * `value` is `null` exactly when the input could not be measured at this date, which `known`
@@ -447,6 +516,92 @@ export interface RuleReadOut {
 export interface PaceResponse extends AnalysisEnvelope {
   readonly pace: RuleReadOut
   readonly urgency: RuleReadOut
+}
+
+/**
+ * The body of one backtest request — `rules.BacktestIn`, whose model is `extra="forbid"`.
+ *
+ * `mode` is required and is the only field that is; every term below is optional because pydantic
+ * gives it a `BacktestAssumptions` default, so `{ mode: 'contributions', start }` is the honest
+ * no-cost plan the analysis layer would run on its own rather than a second set of defaults kept in
+ * step here. `?` and `| null` are not in competition: a response field is `| null` because the wire
+ * always sends it and it may not be measurable, while a request field is `?` because an unstated
+ * field is the server's default and `FiniteQueryFloat` is non-nullable.
+ *
+ * **An extra key is a 422, not a silent drop** (`extra="forbid"`), and a non-finite number is a 422
+ * whose locator names the field. Both arrive through the same `refusal` parser a query parameter
+ * does — with `loc` starting `"body"` rather than `"query"`, so `ApiProblem.field` is `null`.
+ *
+ * There is deliberately no client-side validation beyond the type: a `lump_sum` body with no
+ * `lump_sum_date`, or a non-zero `tax_rate`, is the *server's* refusal and the client's job is to
+ * render its sentence verbatim.
+ */
+export interface BacktestRequestIn {
+  readonly mode: BacktestMode
+  /** The contribution calendar's first month — filters months, not the response's curves. */
+  readonly start?: IsoDate
+  /** The single purchase date; read only when `mode` is `'lump_sum'`. */
+  readonly lump_sum_date?: IsoDate
+  readonly monthly_amount?: number
+  readonly lump_sum_amount?: number
+  readonly fee_rate?: number
+  readonly slippage_rate?: number
+  readonly tax_rate?: number
+  readonly cash_return?: number
+  readonly fill?: 'daily_close'
+}
+
+/**
+ * One plan's numbers beside the baseline's — `BacktestSummaryOut`, thirteen fields.
+ *
+ * Twelve are nullable money amounts or fractions; `rule_moves` is the odd one out and is a
+ * non-nullable **count**, which is what makes milestone 3's "6 money / 6 fraction / 1 count" unit
+ * table correct. Five fields carry a `baseline_` twin — the five the rule and the baseline can
+ * genuinely differ on — while `cash_value`/`invested_value` are the split of `final_value` at the
+ * last observation rather than a second plan's number, so the two are not symmetrical. That split
+ * is why a contributions run reporting a non-zero cash balance is budget-matching working rather
+ * than a bug.
+ */
+export interface BacktestSummaryOut {
+  readonly final_value: number | null
+  readonly baseline_final_value: number | null
+  readonly total_contributed: number | null
+  readonly baseline_total_contributed: number | null
+  readonly money_weighted_return: number | null
+  readonly baseline_money_weighted_return: number | null
+  readonly max_drawdown: number | null
+  readonly baseline_max_drawdown: number | null
+  readonly time_in_market: number | null
+  readonly baseline_time_in_market: number | null
+  /** A count of rule-driven trades, not a fraction: hence `number` and not `number | null`. */
+  readonly rule_moves: number
+  readonly cash_value: number | null
+  readonly invested_value: number | null
+}
+
+/**
+ * `POST /api/markets/{id}/backtest` — one backtest's terms, its two curves and the comparison.
+ *
+ * The view rides the query string even though the request is a `POST`, because the route takes the
+ * view as a `Query()` model; the body is `BacktestRequestIn` and is never echoed back.
+ *
+ * `in_sample` is a **non-nullable** `boolean` and always `true`: a backtest reads the rule off the
+ * history it then measures, and a field that could be `null` or missing would let a client drop the
+ * label the analysis layer calls non-negotiable. The caveat is also first in `warnings`, as text.
+ *
+ * `dates`, `rule_values` and `baseline_values` are three parallel arrays over one axis and `dates`
+ * is strictly ascending — enforced by the backend's `_check_curves` on the wire, unexpressible in
+ * the type, and a stated invariant the tests pin on the recording. `null` in a value array is a
+ * point with no measurable value, not a missing point.
+ */
+export interface BacktestResponse extends AnalysisEnvelope {
+  readonly mode: BacktestMode
+  readonly in_sample: boolean
+  readonly assumptions: BacktestAssumptionsOut
+  readonly summary: BacktestSummaryOut
+  readonly dates: readonly IsoDate[]
+  readonly rule_values: readonly (number | null)[]
+  readonly baseline_values: readonly (number | null)[]
 }
 
 // --- The rail: `schemas.MarketRow`, `SeriesHealthRow`, `MarketsResponse` -----------------------
@@ -542,6 +697,10 @@ export interface CrashDefaultsOut {
  *
  * Every default is the honest one — no fee, no slippage, cash at 0 %, no tax — and the echoed block
  * is what lets a reader see that rather than infer it.
+ *
+ * **One model, two payloads**: the backend uses `schemas.BacktestAssumptionsOut` for both
+ * `SettingsResponse.backtest` (the defaults) and `BacktestResponse.assumptions` (the terms this run
+ * used), so this type is imported by the backtest payload rather than declared again beside it.
  */
 export interface BacktestAssumptionsOut {
   readonly monthly_amount: number | null
