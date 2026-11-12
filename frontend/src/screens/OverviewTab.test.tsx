@@ -26,20 +26,25 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { getInstanceByDom, type EChartsType } from 'echarts/core'
 
-import { NOT_STORED, OverviewTab, YIELD_NOT_CHARTED, readoutLines } from './OverviewTab'
+import { NOT_STORED, OverviewTab, YIELD_NOT_CHARTED, headlineStats, readoutLines } from './OverviewTab'
 import { episodesFor, episodesQueryView } from './episodeSelection'
 import type {
   EpisodesResponse,
   MarketRow,
+  PaceResponse,
   SeriesResponse,
+  StatsResponse,
   ViewState,
 } from '../api/types'
 import { DEFAULT_VIEW } from '../api/types'
 import episodesFixture from '../api/__fixtures__/episodes_sp500.json'
 import marketsFixture from '../api/__fixtures__/markets.json'
+import paceFixture from '../api/__fixtures__/pace_sp500.json'
 import seriesFixture from '../api/__fixtures__/series_sp500.json'
 import settingsFixture from '../api/__fixtures__/settings.json'
 import statsFixture from '../api/__fixtures__/stats_sp500.json'
+import { explanationFor } from '../glossary/entries'
+import { FRAMING } from '../glossary/model'
 
 afterEach(() => {
   cleanup()
@@ -52,6 +57,7 @@ const SP500 = ROWS.find((row) => row.id === 'sp500') as MarketRow
 const TNX = ROWS.find((row) => row.id === 'tnx') as MarketRow
 const SERIES = seriesFixture as unknown as SeriesResponse
 const EPISODES = episodesFixture as unknown as EpisodesResponse
+const PACE = paceFixture as unknown as PaceResponse
 
 interface Request {
   readonly url: string
@@ -92,6 +98,7 @@ function stubApi(respond: Responder = () => null): Request[] {
     if (/\/series(\?|$)/.test(url)) return Promise.resolve(jsonResponse(SERIES))
     if (/\/stats(\?|$)/.test(url)) return Promise.resolve(jsonResponse(statsFixture))
     if (/\/episodes(\?|$)/.test(url)) return Promise.resolve(jsonResponse(EPISODES))
+    if (/\/pace(\?|$)/.test(url)) return Promise.resolve(jsonResponse(PACE))
     if (/^\/api\/settings(\?|$)/.test(url)) return Promise.resolve(jsonResponse(settingsFixture))
     return Promise.resolve(jsonResponse({ detail: `no stub for ${url}` }, 404))
   })
@@ -157,7 +164,7 @@ async function expectSeriesCount(count: number): Promise<void> {
 }
 
 describe('the tab reads the three analysis routes for the routed market', () => {
-  it('asks for the series, the stats, the episodes under both definitions and the crash default', async () => {
+  it('asks for the series, the stats, the episodes under both definitions, the pace read and the crash default', async () => {
     const requests = stubApi()
     renderTab()
     await chart()
@@ -172,6 +179,12 @@ describe('the tab reads the three analysis routes for the routed market', () => 
     expect(urlsFor(requests, '/api/markets/sp500/episodes')).toEqual([
       '/api/markets/sp500/episodes?both=true',
     ])
+    // The milestone that gives `pace()` its first caller: once, under the view's own query.
+    await waitFor(() => {
+      expect(urlsFor(requests, '/api/markets/sp500/pace')).toEqual([
+        '/api/markets/sp500/pace',
+      ])
+    })
     expect(urlsFor(requests, '/api/settings')).toEqual(['/api/settings?market=sp500'])
   })
 
@@ -207,6 +220,115 @@ describe('the tab reads the three analysis routes for the routed market', () => 
     })
     expect(window.location.pathname).toBe('/markets/sp500/overview')
     expect(window.history.length).toBe(entries)
+  })
+})
+
+describe('the pace read sits beside the chart with its why', () => {
+  it('re-requests when a control changes, because the read is a function of the view', async () => {
+    const requests = stubApi()
+    renderTab()
+    await chart()
+
+    fireEvent.change(screen.getByLabelText('Price or total return'), {
+      target: { value: 'total_return' },
+    })
+
+    await waitFor(() => {
+      expect(urlsFor(requests, '/api/markets/sp500/pace')).toContain(
+        '/api/markets/sp500/pace?basis=total_return',
+      )
+    })
+  })
+
+  it('renders both bands and every input row while the chart is live', async () => {
+    stubApi()
+    renderTab()
+    await chart()
+
+    const paceRegion = await screen.findByRole('region', { name: 'Buy pace' })
+    const urgencyRegion = screen.getByRole('region', { name: 'Sell urgency' })
+    // Both bands, from the recording: the bottom buy band and the third urgency band.
+    expect(paceRegion).toHaveTextContent('very slow')
+    expect(urgencyRegion).toHaveTextContent('trim faster')
+    // One row per `RuleInputOut` in the payload, plus the header row — and the chart is still drawn,
+    // which is what "beside" means here.
+    expect(within(paceRegion).getAllByRole('row')).toHaveLength(PACE.pace.inputs.length + 1)
+    expect(within(urgencyRegion).getAllByRole('row')).toHaveLength(
+      PACE.urgency.inputs.length + 1,
+    )
+    expect(screen.getByRole('img', { name: `${SP500.name} chart` })).toBeInTheDocument()
+  })
+
+  it('carries the two framing sentences, so the read is never advice', async () => {
+    stubApi()
+    renderTab()
+    await chart()
+
+    expect(await screen.findByText(FRAMING.NOT_ADVICE)).toBeInTheDocument()
+    expect(screen.getByText(FRAMING.IN_SAMPLE)).toBeInTheDocument()
+  })
+
+  it('renders a pace-only refusal as the server sentence and leaves the page intact', async () => {
+    const detail = 'sp500: no rule thresholds are available for this view.'
+    stubApi((request) => (/\/pace(\?|$)/.test(request.url) ? jsonResponse({ detail }, 409) : null))
+    renderTab()
+    await chart()
+
+    expect(await screen.findByText(detail)).toBeInTheDocument()
+    // The other slots answered, so the chart, the bar and the readout are all still there: one
+    // refused route does not blank a screen (`useView`'s decision 4, per slot).
+    expect(screen.getByRole('img', { name: `${SP500.name} chart` })).toBeInTheDocument()
+    expect(screen.getByRole('group', { name: 'Time window' })).toBeInTheDocument()
+    expect(within(screen.getByLabelText('What is drawn')).getByText('Points drawn'))
+      .toBeInTheDocument()
+    expect(screen.queryByRole('region', { name: 'Buy pace' })).not.toBeInTheDocument()
+  })
+})
+
+describe('the headline statistics', () => {
+  it('prints the three from /stats, each with the entry that explains it', async () => {
+    stubApi()
+    renderTab()
+    await chart()
+
+    const headlines = await screen.findByLabelText('Headline statistics')
+    // Through `formatStatistic`: the signed drawdown, the full-history CAGR, and the rank of the
+    // current level at the plan's pinned 1dp.
+    expect(within(headlines).getByText('-3.81%')).toBeInTheDocument()
+    expect(within(headlines).getByText('6.32%')).toBeInTheDocument()
+    expect(within(headlines).getByText('99.7%')).toBeInTheDocument()
+    for (const key of ['current_drawdown', 'cagr', 'percentile'] as const) {
+      expect(
+        within(headlines).getByRole('button', {
+          name: `Explain ${explanationFor(`stat:${key}`).title}`,
+        }),
+      ).toBeInTheDocument()
+    }
+  })
+
+  it('names the three questions rather than the statistics', () => {
+    // Pure, so the "these three, in this unit" claim is asserted on the function and not on a DOM.
+    const stats = statsFixture as unknown as StatsResponse
+    const headlines = headlineStats(stats)
+
+    expect(headlines.map((stat) => stat.key)).toEqual(['current_drawdown', 'cagr', 'percentile'])
+    expect(headlines.map((stat) => stat.label)).toEqual([
+      'How far below its peak',
+      'How fast it has grown',
+      'Where this level ranks in its own history',
+    ])
+    expect(headlines.map((stat) => stat.value)).toEqual(['-3.81%', '6.32%', '99.7%'])
+  })
+
+  it('says nothing rather than zero when a statistic is not measurable', () => {
+    const stats = statsFixture as unknown as StatsResponse
+    const unmeasured = {
+      ...stats,
+      statistics: { ...stats.statistics, percentile: null },
+    }
+    expect(headlineStats(unmeasured)[2]?.value).toBe('\u2014')
+    // And no stats payload is no headline block at all, rather than three em-dashes.
+    expect(headlineStats(null)).toEqual([])
   })
 })
 
@@ -571,24 +693,33 @@ describe('episodesFor picks the definition the view names', () => {
 })
 
 describe('the page keeps one note and no phase-7 furniture', () => {
-  it('does not print a statistic block, a table or an episode list', async () => {
+  it('keeps the pace breakdown as the only table, with no statistic block and no episode list', async () => {
     stubApi()
     renderTab()
     await chart()
 
-    expect(screen.queryByRole('table')).not.toBeInTheDocument()
+    // The pace breakdown is legitimately a table now — six columns of "why" are what a table is
+    // for. What must still be absent are the other tabs' furniture: the 18-statistic block and the
+    // episode table. Exactly two tables exist, one per rule read, and neither holds an episode.
+    const tables = screen.getAllByRole('table')
+    expect(tables).toHaveLength(2)
+    const text = tables.map((table) => table.textContent ?? '').join('\n')
+    expect(text).not.toMatch(/Longest stretch under water/)
+    expect(text).not.toMatch(/Peak to trough/)
     // `sp500` is neither a context series nor a yield, so its panel carries no note at all — and
     // the tab never adds a second one, which is what keeps `Shell.test.tsx`'s single-note
     // assertion for `tnx` meaningful.
     expect(screen.queryByRole('note')).not.toBeInTheDocument()
   })
 
-  it('says what the other four tabs will hold, rather than faking it', async () => {
+  it('names the tabs the other numbers live on, rather than faking them', async () => {
     stubApi()
     renderTab()
     await chart()
 
-    expect(screen.getByText(/phase 7 builds them/i)).toBeInTheDocument()
+    expect(screen.getByText(/is on Statistics/)).toBeInTheDocument()
+    expect(screen.getByText(/episode table on Peaks & crashes/)).toBeInTheDocument()
+    expect(screen.getByText(/backtest on Backtest/)).toBeInTheDocument()
     expect(within(screen.getByLabelText('What is drawn')).getByText('Points drawn')).toBeInTheDocument()
   })
 })

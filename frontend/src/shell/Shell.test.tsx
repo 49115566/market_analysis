@@ -31,6 +31,7 @@ import type { MarketRow, SeriesHealthRow } from '../api/types'
 import { FLAGS } from '../api/types'
 import episodesFixture from '../api/__fixtures__/episodes_sp500.json'
 import marketsFixture from '../api/__fixtures__/markets.json'
+import paceFixture from '../api/__fixtures__/pace_sp500.json'
 import seriesFixture from '../api/__fixtures__/series_sp500.json'
 import settingsFixture from '../api/__fixtures__/settings.json'
 import statsFixture from '../api/__fixtures__/stats_sp500.json'
@@ -103,6 +104,7 @@ interface StubOptions {
  */
 const STATS_BODY = statsFixture
 const EPISODES_BODY = episodesFixture
+const PACE_BODY = paceFixture
 const SETTINGS_BODY = settingsFixture
 
 /** Whether a `/series` URL is a rail sparkline: they are the ones that carry a window. */
@@ -147,6 +149,9 @@ function stubApi(options: StubOptions = {}): ApiStub {
     if (/^\/api\/markets\/[^/?]+\/stats/.test(url)) return Promise.resolve(jsonResponse(STATS_BODY))
     if (/^\/api\/markets\/[^/?]+\/episodes/.test(url)) {
       return Promise.resolve(jsonResponse(EPISODES_BODY))
+    }
+    if (/^\/api\/markets\/[^/?]+\/pace/.test(url)) {
+      return Promise.resolve(jsonResponse(PACE_BODY))
     }
     if (url.startsWith('/api/settings')) return Promise.resolve(jsonResponse(SETTINGS_BODY))
 

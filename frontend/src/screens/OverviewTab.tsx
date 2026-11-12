@@ -38,9 +38,17 @@
 // decides what it has to ask for, and this screen's answer is a `yield` or a never-ingested row),
 // the two honest-absence sentences, `caveatFor`, `readoutLines` and the whole render.
 //
-// What this milestone deliberately leaves out: the 18-statistic block, the episode table and the
-// backtest (phase 7's other tabs), and the glossary *page* — `onGlossary` is a documented no-op here
-// and phase 8 routes it.
+// 6. **The pace read is a fourth independent slot, fetched under the whole view** — `PacePanel` in
+//    `screens/PacePanel.tsx`, and `pace` from the client. Every view field changes the read: `basis`
+//    and `deflation` change the values the rules are measured on, and the crash definition changes
+//    urgency's `crash` input. So it is keyed on `query`, not on `episodesKey`, and it is its own slot
+//    because a refused pace read must not blank a curve that answered. This is the milestone that
+//    gives the already-written `pace()` client its first caller.
+//
+// What this milestone deliberately leaves out, now named by the tab that holds it: the
+// 18-statistic block is on Statistics, the episode table on Peaks & crashes, and the backtest on
+// Backtest — phase 7's other tabs. The glossary *page* is still phase 8's, so `onGlossary` is a
+// documented no-op here that every `Explain` on this screen shares.
 //
 // A `yield` market never requests anything (plan R5): every analysis route answers it with a 409,
 // so the tab says so in one honest panel rather than drawing an empty chart and three refusals.
@@ -50,16 +58,19 @@
 
 import { useCallback, useMemo, type CSSProperties } from 'react'
 
-import type { IsoDate, MarketRow, StatsResponse } from '../api/types'
-import { series, stats } from '../api/client'
+import type { IsoDate, Key, MarketRow, StatsResponse } from '../api/types'
+import { pace, series, stats } from '../api/client'
 import { buildOption } from '../charts/option'
 import { MarketChart } from '../charts/MarketChart'
+import { Explain } from '../components/Explain'
 import { ControlBar } from '../controls/ControlBar'
 import { toQuery } from '../controls/view'
 import { delta, humanDate, level, percent, ratio } from '../format/numbers'
+import { formatStatistic } from '../format/statistics'
 import type { ExplanationId } from '../glossary/model'
 import { humaniseAssetClass } from '../shell/LeftRail'
 import { episodesFor, episodesQueryView, type EpisodeSelection } from './episodeSelection'
+import { PacePanel } from './PacePanel'
 import {
   isPending,
   loadEpisodesBoth,
@@ -168,6 +179,45 @@ export function caveatFor(market: MarketRow): string | null {
   return null
 }
 
+/** One headline number: what to call it, the number as text, and the entry that explains it. */
+export interface HeadlineStat {
+  readonly key: Key
+  readonly label: string
+  readonly value: string
+}
+
+/**
+ * The three statistics the Overview headlines, and why these three.
+ *
+ * The tab's job is to say what this market is doing *now* in one line each, so the set is one
+ * question per line: how far below its peak it sits (`current_drawdown`), how fast it has grown over
+ * the whole history (`cagr`), and where the current level ranks against its own past (`percentile`).
+ * The alternative sets the plan weighed and rejected: `deepest_drawdown` + `longest_underwater` reads
+ * as a report card rather than a read of today, and `volatility` + `trend_deviation` is already the
+ * substance of the pace panel beside it.
+ *
+ * Pure and exported for the same reason `readoutLines` is: the "these three, in this unit" claim is a
+ * fact about a function, and asserting it on the returned lines is sharper than scraping the DOM.
+ * `null` is the em-dash through `formatStatistic`, so "not measurable on this history" never reads
+ * as a zero.
+ */
+export function headlineStats(statsResponse: StatsResponse | null): readonly HeadlineStat[] {
+  if (statsResponse === null) return []
+  const keys = ['current_drawdown', 'cagr', 'percentile'] as const satisfies readonly Key[]
+  return keys.map((key) => ({
+    key,
+    label: HEADLINE_LABELS[key],
+    value: formatStatistic(key, statsResponse.statistics[key]),
+  }))
+}
+
+/** The three headline captions, spelled once so the component and its test cannot disagree. */
+const HEADLINE_LABELS: Readonly<Record<'current_drawdown' | 'cagr' | 'percentile', string>> = {
+  current_drawdown: 'How far below its peak',
+  cagr: 'How fast it has grown',
+  percentile: 'Where this level ranks in its own history',
+}
+
 export interface OverviewTabProps {
   readonly market: MarketRow
   /** The route's query string (`''` or `?...`), which is where the view lives. */
@@ -193,6 +243,10 @@ export function OverviewTab({ market, search = '' }: OverviewTabProps) {
   const seriesState = useSlot(!hasNothing, market.id, query, series)
   const statsState = useSlot(!hasNothing, market.id, query, stats)
   const episodesState = useSlot(!hasNothing, market.id, episodesKey, loadEpisodesBoth)
+  // The pace read is keyed on the **view** query, not on `episodesKey`: every view field changes it
+  // (basis and deflation change the measured values, the crash definition changes urgency's `crash`
+  // input), so it is a slot of its own beside the other three.
+  const paceState = useSlot(!hasNothing, market.id, query, pace)
   const crashDefault = useCrashDefault(!hasNothing, market)
   const onWindowChange = useWindowChange(patch)
 
@@ -210,9 +264,10 @@ export function OverviewTab({ market, search = '' }: OverviewTabProps) {
     [view, drawnSeries, selection.episodes],
   )
 
-  const failure = refusalOf(seriesState, statsState, episodesState)
+  const failure = refusalOf(seriesState, statsState, episodesState, paceState)
   const problemFor = useMemo(() => problemLookup(failure), [failure])
   const lines = readoutLines(seriesState.data, statsState.data, selection)
+  const headlines = headlineStats(statsState.data)
   const anchorDate = view.start ?? seriesState.data?.dates.at(0) ?? null
   const caveat = caveatFor(market)
 
@@ -257,34 +312,55 @@ export function OverviewTab({ market, search = '' }: OverviewTabProps) {
             </p>
           )}
 
-          {option !== null && (
-            <MarketChart
-              option={option}
-              label={`${market.name} chart`}
-              onWindowChange={onWindowChange}
-            />
-          )}
-
-          {option === null && isPending(seriesState) && (
-            <p role="status" style={pendingStyle}>
-              Loading the curve…
-            </p>
-          )}
-
-          {seriesState.data !== null && (
-            <dl aria-label="What is drawn" style={readoutStyle}>
-              {lines.map((line) => (
-                <div key={line.label} style={readoutRowStyle}>
-                  <dt style={readoutLabelStyle}>{line.label}</dt>
-                  <dd style={readoutValueStyle}>{line.value}</dd>
+          {headlines.length > 0 && (
+            <dl aria-label="Headline statistics" style={headlineListStyle}>
+              {headlines.map((stat) => (
+                <div key={stat.key} style={headlineRowStyle}>
+                  <dt style={headlineLabelStyle}>
+                    {stat.label} <Explain id={`stat:${stat.key}`} onGlossary={onGlossary} />
+                  </dt>
+                  <dd style={headlineValueStyle}>{stat.value}</dd>
                 </div>
               ))}
             </dl>
           )}
 
+          <div style={mainGridStyle}>
+            <div style={mainColumnStyle}>
+              {option !== null && (
+                <MarketChart
+                  option={option}
+                  label={`${market.name} chart`}
+                  onWindowChange={onWindowChange}
+                />
+              )}
+
+              {option === null && isPending(seriesState) && (
+                <p role="status" style={pendingStyle}>
+                  Loading the curve…
+                </p>
+              )}
+
+              {seriesState.data !== null && (
+                <dl aria-label="What is drawn" style={readoutStyle}>
+                  {lines.map((line) => (
+                    <div key={line.label} style={readoutRowStyle}>
+                      <dt style={readoutLabelStyle}>{line.label}</dt>
+                      <dd style={readoutValueStyle}>{line.value}</dd>
+                    </div>
+                  ))}
+                </dl>
+              )}
+            </div>
+
+            {paceState.data !== null && (
+              <PacePanel read={paceState.data} onGlossary={onGlossary} />
+            )}
+          </div>
+
           <p style={pendingStyle}>
-            The 18-statistic block, the episode table and the backtest live on the other tabs, and
-            phase 7 builds them.
+            The 18-statistic block is on Statistics, the episode table on Peaks &amp; crashes, and the
+            backtest on Backtest.
           </p>
         </>
       )}
@@ -333,6 +409,59 @@ const pendingStyle: CSSProperties = {
   maxWidth: '48rem',
   color: 'var(--color-text-muted)',
   fontSize: 'var(--font-size-sm)',
+}
+
+const headlineListStyle: CSSProperties = {
+  display: 'flex',
+  flexWrap: 'wrap',
+  gap: 'var(--space-3)',
+  margin: '0 0 var(--space-3)',
+  padding: 0,
+}
+
+const headlineRowStyle: CSSProperties = {
+  display: 'flex',
+  flexDirection: 'column',
+  gap: 'var(--space-1)',
+  padding: 'var(--space-2) var(--space-3)',
+  border: 'var(--border-width-hairline) solid var(--color-border-hairline)',
+  borderRadius: 'var(--radius-md)',
+  background: 'var(--color-surface-panel)',
+}
+
+const headlineLabelStyle: CSSProperties = {
+  display: 'inline-flex',
+  alignItems: 'center',
+  gap: 'var(--space-1)',
+  color: 'var(--color-text-secondary)',
+  fontSize: 'var(--font-size-xs)',
+}
+
+const headlineValueStyle: CSSProperties = {
+  margin: 0,
+  fontSize: 'var(--font-size-lg)',
+  fontVariantNumeric: 'tabular-nums',
+}
+
+/**
+ * Two columns when there is room: the chart and the readout on the left, the pace read on the right.
+ *
+ * `minmax(0, 1fr)` rather than `1fr` on the left column because a grid child's default `min-width`
+ * is `auto`, and the chart cannot shrink below its own pixel width — which would push the panel off
+ * the row rather than beside it.
+ */
+const mainGridStyle: CSSProperties = {
+  display: 'grid',
+  gridTemplateColumns: 'minmax(0, 1fr) minmax(18rem, 24rem)',
+  gap: 'var(--space-3)',
+  alignItems: 'start',
+}
+
+const mainColumnStyle: CSSProperties = {
+  display: 'flex',
+  flexDirection: 'column',
+  gap: 'var(--space-3)',
+  minWidth: 0,
 }
 
 const readoutStyle: CSSProperties = {
