@@ -1,0 +1,156 @@
+{
+  "meta": {
+    "id": "sp500",
+    "name": "S&P 500",
+    "asset_class": "equity",
+    "measure": "price",
+    "currency": "USD"
+  },
+  "view": {
+    "basis": "price",
+    "deflation": "nominal",
+    "currency": "native",
+    "start": null,
+    "end": null,
+    "rebase_at": null,
+    "moving_average": null,
+    "smooth": null,
+    "axis": "linear",
+    "crash": "percentage",
+    "crash_threshold": null,
+    "volatility_k": 1.5
+  },
+  "warnings": [
+    "stored flag: long_gap",
+    "stored flag: price_only"
+  ],
+  "thresholds": {
+    "values": {
+      "pace_drawdown": 0.1,
+      "pace_slope": 0.0,
+      "pace_volatility_ratio": 1.0,
+      "pace_recovery": 0.9,
+      "urgency_trend_stretch": 0.25,
+      "urgency_slope": 0.0,
+      "urgency_crash": 0.0,
+      "pace_cut_1": 0.125,
+      "pace_cut_2": 0.375,
+      "pace_cut_3": 0.625,
+      "pace_cut_4": 0.875,
+      "urgency_cut_1": 0.25,
+      "urgency_cut_2": 0.5,
+      "urgency_cut_3": 0.75,
+      "pace_weight_drawdown": 2.0,
+      "pace_weight_slope": 2.0,
+      "pace_weight_volatility_ratio": 2.0,
+      "pace_weight_recovery": 2.0,
+      "urgency_weight_stretch": 2.0,
+      "urgency_weight_slope": 2.0,
+      "urgency_weight_crash": 4.0
+    },
+    "sources": {
+      "pace_drawdown": "default",
+      "pace_slope": "default",
+      "pace_volatility_ratio": "default",
+      "pace_recovery": "default",
+      "urgency_trend_stretch": "default",
+      "urgency_slope": "default",
+      "urgency_crash": "default",
+      "pace_cut_1": "default",
+      "pace_cut_2": "default",
+      "pace_cut_3": "default",
+      "pace_cut_4": "default",
+      "urgency_cut_1": "default",
+      "urgency_cut_2": "default",
+      "urgency_cut_3": "default",
+      "pace_weight_drawdown": "default",
+      "pace_weight_slope": "default",
+      "pace_weight_volatility_ratio": "default",
+      "pace_weight_recovery": "default",
+      "urgency_weight_stretch": "default",
+      "urgency_weight_slope": "default",
+      "urgency_weight_crash": "default"
+    }
+  },
+  "pace": {
+    "band": "very_slow",
+    "score": 0.0,
+    "inputs": [
+      {
+        "name": "drawdown",
+        "value": 0.03811263092271122,
+        "threshold": 0.1,
+        "comparison": "at_least",
+        "fired": false,
+        "weight": 2,
+        "known": true
+      },
+      {
+        "name": "slope",
+        "value": -0.3799157027473973,
+        "threshold": 0.0,
+        "comparison": "at_least",
+        "fired": false,
+        "weight": 2,
+        "known": true
+      },
+      {
+        "name": "volatility_ratio",
+        "value": 1.569439893640613,
+        "threshold": 1.0,
+        "comparison": "at_most",
+        "fired": false,
+        "weight": 2,
+        "known": true
+      },
+      {
+        "name": "recovery",
+        "value": 0.9618873690772888,
+        "threshold": 0.9,
+        "comparison": "at_most",
+        "fired": false,
+        "weight": 2,
+        "known": true
+      }
+    ],
+    "band_cut": null,
+    "as_of": "2026-11-10",
+    "warnings": []
+  },
+  "urgency": {
+    "band": "trim_faster",
+    "score": 0.5,
+    "inputs": [
+      {
+        "name": "trend_stretch",
+        "value": 0.7190811704385214,
+        "threshold": 0.25,
+        "comparison": "at_least",
+        "fired": true,
+        "weight": 2,
+        "known": true
+      },
+      {
+        "name": "slope",
+        "value": -0.3799157027473973,
+        "threshold": 0.0,
+        "comparison": "at_most",
+        "fired": true,
+        "weight": 2,
+        "known": true
+      },
+      {
+        "name": "crash",
+        "value": 0.03811263092271122,
+        "threshold": 0.0,
+        "comparison": "at_least",
+        "fired": false,
+        "weight": 4,
+        "known": true
+      }
+    ],
+    "band_cut": 0.5,
+    "as_of": "2026-11-10",
+    "warnings": []
+  }
+}
