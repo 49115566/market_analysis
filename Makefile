@@ -27,7 +27,7 @@ UV_STAMP := backend/.venv/pyvenv.cfg
 NPM_STAMP := frontend/node_modules/.package-lock.json
 ENV_STAMPS := $(UV_STAMP) $(NPM_STAMP)
 
-.PHONY: setup build run typecheck lint test ingest ingest-full health offline-ingest analysis
+.PHONY: setup build run typecheck lint test ingest ingest-full health offline-ingest analysis rules
 
 # Extra flags for the refresh targets, empty by default: `INGEST_FLAGS="--only gold" make
 # ingest`, or `make ingest INGEST_FLAGS="--db /tmp/scratch.db"`.
@@ -38,6 +38,12 @@ INGEST_FLAGS ?=
 # `unrecognized option '--only'` before the recipe runs. `ANALYSIS_FLAGS="--only sp500" make
 # analysis` is the spelling that works, and it is the same house pattern as INGEST_FLAGS.
 ANALYSIS_FLAGS ?=
+
+# Extra flags for `make rules`, and for the same reason: `make rules --show` would be parsed by make
+# and die before the recipe runs. `RULE_FLAGS="--show" make rules`, or
+# `make rules RULE_FLAGS="--set pace_drawdown=0.2"`. A re-weighting needs two names in one command
+# because the weights must total 8: RULE_FLAGS="--set pace_weight_drawdown=3 --set pace_weight_slope=1".
+RULE_FLAGS ?= --show
 
 # Install both environments from their committed lockfiles. Idempotent: the work is in
 # the two stamp rules below, so a second `make setup` does nothing.
@@ -124,3 +130,19 @@ offline-ingest: | $(ENV_STAMPS)
 # name (see the comment on that variable): `ANALYSIS_FLAGS="--only sp500" make analysis`.
 analysis: | $(ENV_STAMPS)
 	$(UV_RUN) python -m app.analysis.cli analyze $(ANALYSIS_FLAGS)
+
+# Show, set or reset the tunable rule thresholds behind the pace and urgency reads. **This is the
+# one target that writes to the database**: unlike `analysis` and `health` it creates the schema it
+# needs, and it validates a whole candidate set before persisting any of it, so a refused weight
+# total or a non-monotone band cut is reported rather than stored.
+#
+# With no flags it prints every threshold's resolved value and its source (`default`, `global` or
+# `market`). The editing spellings, all through RULE_FLAGS for the `--only` reason above:
+#
+#   make rules RULE_FLAGS="--set pace_drawdown=0.2"                     # global
+#   make rules RULE_FLAGS="--set pace_drawdown=0.2 --only sp500"        # that market only
+#   make rules RULE_FLAGS="--set pace_weight_drawdown=3 --set pace_weight_slope=1"
+#   make rules RULE_FLAGS="--reset"                                     # back to the defaults
+#   make rules RULE_FLAGS="--reset --only sp500"    # forget one market, keep the global values
+rules: | $(ENV_STAMPS)
+	$(UV_RUN) python -m app.analysis.cli thresholds $(RULE_FLAGS)

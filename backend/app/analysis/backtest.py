@@ -92,6 +92,23 @@ decisions are written down because the code cannot explain them on its own, and 
    :func:`app.analysis.metrics.cagr` on that pair, which ties the new solver to a function with its
    own hand-checked test.
 
+   **The discounted sum is evaluated in log space, and that is a repair rather than a preference.**
+   Written directly, ``cf / (1 + r)**(span/DAYS_PER_YEAR)`` dies on this project's own longest
+   series: at ``MWR_MIN_RATE``'s ``-0.9999`` a 78-year span already gives ``(1 + r)**78`` =
+   ``1e-312`` and a 79-year span underflows to ``0.0``, so the reciprocal is ``inf`` and ``fsum``
+   refuses with ``OverflowError: intermediate overflow in fsum``. The committed ``sp500`` holds
+   98.9 years, so the full-history contributions run — the very run M8's acceptance test hand-checks
+   — could not complete. The fix keeps the *quantity* and changes only the arithmetic: each term is
+   ``log|cf| - (span/DAYS_PER_YEAR)·log1p(r)``, the largest such log is subtracted from every term
+   (a positive scale factor, so the sign structure and the zero set are untouched), and the signed
+   ``exp``s are summed with ``fsum``. Nothing overflows, the answer is bit-identical on the flows
+   the old form could evaluate (asserted on the 40-year case and on the ``cagr`` anchor), and the
+   ``None`` cases are the ones above. Two details are load-bearing: a **zero-amount flow is
+   dropped**
+   — ``log(0)`` is a domain error, and a lump-sum sale decision legitimately carries ``amount=0.0``
+   (clause 12) — and an all-zero set evaluates to ``0.0``, which keeps the "no root" answer the old
+   form gave.
+
 8. **Drawdown and exposure are measured from the first decision, not from the series' first
    observation.** A plan with a later ``start`` has observations before it holds anything, and
    :func:`app.analysis.episodes.drawdown` on a leading run of zeros divides by a cumulative maximum
@@ -254,6 +271,14 @@ BASELINE_URGENCY: UrgencyBand = "hold"
 MWR_ITERATIONS = 200
 MWR_MIN_RATE = -0.9999
 MWR_MAX_RATE = 10.0
+
+# Where the direct discount form stops being representable, in units of ``-log(discount)`` —
+# i.e. the natural log of how many times the flow is divided down. ``exp(-700)`` is about the
+# smallest float64 that still normalises, so a log-discount past that overflows the reciprocal and
+# ``fsum`` refuses (docstring clause 7: measured as a 79-year span at ``MWR_MIN_RATE``). The direct
+# form stays the primary path below the threshold, because it is the exact one at a rate of zero and
+# it is what every landed answer was measured with.
+LOG_SPACE_EXPONENT = 690.0
 
 # The warning vocabulary. ``BacktestResult.warnings`` is a ``tuple[str, ...]``, so a renderer can
 # only match on text: pinning the three shapes here is what stops phase 7 chasing drifting prose —
@@ -633,10 +658,28 @@ def money_weighted_return(
         return None
 
     def npv(rate: float) -> float:
-        """Return the discounted sum of the flows at ``rate`` (docstring clause 7)."""
+        """Return the discounted sum of the flows at ``rate``, in whichever space is representable.
+
+        Two evaluations of one sum, and the choice is arithmetic rather than stylistic. Below
+        :data:`LOG_SPACE_EXPONENT` units of log-discount the direct form is the *exact* one — at
+        ``rate == 0.0`` every factor is exactly ``1.0``, so a fixture whose money in equals its
+        money out sums to exactly zero — and it is the form every landed answer was measured with,
+        so it stays the primary path with its results unchanged. Past that threshold the direct form
+        cannot represent the discount factor at all: at ``MWR_MIN_RATE``'s ``-0.9999`` a 78-year
+        span gives ``1e-312``, a 79-year span underflows to ``0.0``, the reciprocal is ``inf`` and
+        ``fsum`` refuses with ``OverflowError``. Then, and only then, the sum is evaluated in log
+        space (see :func:`_log_space_npv`).
+
+        A zero-amount flow is dropped on both paths: it contributes nothing to the sum, ``log(0)``
+        would be a domain error, and a lump-sum sale decision legitimately carries ``amount=0.0``
+        (clause 12).
+        """
+        if max(spans) / DAYS_PER_YEAR * abs(math.log1p(rate)) > LOG_SPACE_EXPONENT:
+            return _log_space_npv(flows, spans, rate)
         return math.fsum(
             amount / (1.0 + rate) ** (span / DAYS_PER_YEAR)
             for (_, amount), span in zip(flows, spans, strict=True)
+            if amount != 0.0
         )
 
     low, high = MWR_MIN_RATE, MWR_MAX_RATE
@@ -660,6 +703,38 @@ def money_weighted_return(
         else:
             high = middle
     return (low + high) / 2.0
+
+
+def _log_space_npv(
+    flows: Sequence[tuple[dt.date, float]], spans: Sequence[int], rate: float
+) -> float:
+    """Return the discounted sum of ``flows`` at ``rate``, evaluated without overflowing.
+
+    The same sum :func:`money_weighted_return`'s direct form computes, rearranged so no intermediate
+    can leave float64's range. Each term is
+    ``log|cfᵢ| - (tᵢ/DAYS_PER_YEAR)·log1p(rate)``, and every term is then shifted by the largest
+    before being exponentiated: the shift is a positive common factor, so the sum's sign and its
+    zeros are exactly the direct form's while no individual ``exp`` can overflow or underflow to a
+    hard zero that ``fsum`` would call an intermediate overflow.
+
+    ``log1p`` rather than ``log(1 + rate)``: at a rate near zero — which the bisection visits right
+    across its bracket — ``log1p`` keeps the precision that ``1 + rate`` has already lost, and
+    ``rate`` is guaranteed above ``-1`` by :data:`MWR_MIN_RATE`.
+
+    A zero-amount flow contributes nothing and is skipped: ``log(0)`` is a domain error, and a
+    lump-sum sale decision legitimately carries ``amount=0.0`` (docstring clause 12). If every flow
+    is zero the sum is ``0.0``, which is what the direct form returns too.
+    """
+    discount = math.log1p(rate)
+    terms = [
+        (math.copysign(1.0, amount), math.log(abs(amount)) - (span / DAYS_PER_YEAR) * discount)
+        for (_, amount), span in zip(flows, spans, strict=True)
+        if amount != 0.0
+    ]
+    if not terms:
+        return 0.0
+    scale = max(magnitude for _, magnitude in terms)
+    return math.fsum(sign * math.exp(magnitude - scale) for sign, magnitude in terms)
 
 
 def decision_positions(index: pd.DatetimeIndex, *, start: dt.date | None = None) -> tuple[int, ...]:
