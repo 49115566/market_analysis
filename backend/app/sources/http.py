@@ -214,8 +214,12 @@ class HttpClient:
 def _describe(url: str) -> str:
     """Render a URL as ``host/path`` for an error message.
 
-    The query string is deliberately dropped: ``FRED_API_KEY`` will travel there in the next
-    milestone, and an error message is exactly the thing that ends up in a log or a CLI line.
+    The query string is deliberately dropped: a keyed source puts its API key there (``FRED``'s
+    ``?api_key=`` is the one in use), and an error message is exactly the thing that ends up in a
+    log or a CLI line. Plan §6 V6 proves this closes the transport-message vector; §2.1's other
+    path — ``httpx``'s own ``INFO`` access line, which renders the full URL — is closed by
+    :func:`app.main.create_app` (the logger at ``WARNING``) and :mod:`app.redaction` (the belt),
+    because neither can be reached from here.
     """
     parsed = httpx.URL(url)
     return f"{parsed.host}{parsed.path}"

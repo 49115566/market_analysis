@@ -13,8 +13,9 @@ from pathlib import Path
 
 # Bump this and add a matching block in _migrate() when the schema changes. Phase 2 needed
 # one version; later phases key their changes off this integer instead of rewriting db.py.
-# Version 2 adds the rule_threshold table, so a v1 database still opens and migrates.
-SCHEMA_VERSION = 2
+# Version 2 adds the rule_threshold table, so a v1 database still opens and migrates. Version 3
+# adds the provider_key table, so a v2 database still opens and migrates.
+SCHEMA_VERSION = 3
 
 # Five seconds is long enough for a concurrent reader to finish and short enough that a
 # genuinely stuck writer fails with "database is locked" rather than hanging a refresh.
@@ -109,6 +110,32 @@ SCHEMA_V2: tuple[str, ...] = (
     """,
 )
 
+# Version 3: one row per provider, holding that provider's API key in plaintext. This is the one
+# table in the schema whose contents are a credential, and it is deliberately the only one D12's
+# backward-compatible bump adds. Three things about it:
+#
+# * ``provider`` is the primary key, so "one key per provider" is a constraint rather than a
+#   convention, and storing a replacement is a single ``ON CONFLICT (provider) DO UPDATE`` — no
+#   read-then-write in the caller, and no window in which the provider has no key.
+# * ``added_at`` is the stamp of the *current* key, so a replace refreshes it: it answers "when did
+#   this key start being the one in force", which is the question a settings screen asks.
+# * ``STRICT`` for the same reason as every other table here, and no foreign key because a provider
+#   is a source name (:data:`app.sources.SOURCE_NAMES`), not a registry series.
+#
+# The file's permissions are the real boundary for this table, and ``app.keystore`` is what sets
+# them. Nothing in the schema can make an unencrypted local file safe for a hostile local user; see
+# the README section D5 asks for, and plan §6 V8, which states this as a reduction rather than an
+# elimination.
+SCHEMA_V3: tuple[str, ...] = (
+    """
+    CREATE TABLE provider_key (
+        provider TEXT PRIMARY KEY,
+        key      TEXT NOT NULL,
+        added_at TEXT NOT NULL
+    ) STRICT
+    """,
+)
+
 # A pragma cannot take a bound parameter, so the version is interpolated from a module
 # constant that is an int and is never user input.
 SET_USER_VERSION = f"PRAGMA user_version = {SCHEMA_VERSION:d}"
@@ -161,14 +188,17 @@ def _migrate(conn: sqlite3.Connection, from_version: int) -> None:
 
     The steps are independent and each is guarded by its own integer, so a brand new
     database (``from_version == 0``) runs all of them in order and a v1 database runs only
-    the v2 step. A failing step rolls back the tables *and* the version bump, because the
-    caller holds the whole thing in one transaction.
+    the v2 and v3 steps. A failing step rolls back the tables *and* the version bump, because
+    the caller holds the whole thing in one transaction.
     """
     if from_version < 1:
         for statement in SCHEMA_V1:
             conn.execute(statement)
     if from_version < 2:
         for statement in SCHEMA_V2:
+            conn.execute(statement)
+    if from_version < 3:
+        for statement in SCHEMA_V3:
             conn.execute(statement)
 
 

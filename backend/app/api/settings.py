@@ -90,10 +90,12 @@ from app.analysis.backtest import BacktestAssumptions
 from app.analysis.rules import ThresholdScope, resolve_thresholds, validate_threshold
 from app.api.cache import AnalysisCache, get_cache
 from app.api.deps import get_connection, get_offline, get_registry, require_entry
+from app.api.keys import key_usage
 from app.api.schemas import (
     BacktestAssumptionsOut,
     CrashDefaultsOut,
     FiniteQueryFloat,
+    MaskedKeyOut,
     RefreshPolicyOut,
     SettingsResponse,
     ThresholdsOut,
@@ -104,6 +106,8 @@ from app.config import settings
 from app.db import connect
 from app.ingest import store
 from app.ingest.registry import Registry
+from app.keystore import masked_records
+from app.sources import KEYED_SOURCE_NAMES
 
 router = APIRouter(prefix="/api")
 
@@ -205,6 +209,7 @@ def market_scope(
 
 @router.get("/settings", response_model=SettingsResponse)
 def get_settings(
+    request: Request,
     conn: Annotated[sqlite3.Connection, Depends(get_connection)],
     offline: Annotated[bool, Depends(get_offline)],
     market: Annotated[str | None, Depends(market_scope)],
@@ -216,8 +221,10 @@ def get_settings(
     computed with. An unknown slug is the existing 404 naming the registry's ids, refused by
     :func:`market_scope` before any read.
 
-    ``keys`` is an empty list until M6 can store a provider key; the field exists now so a client
-    written against this payload does not have to grow a branch when it can.
+    ``keys`` is the masked key list, the same records ``GET /api/settings/keys`` answers (M6). It
+    is filled from the store rather than left empty, so a screen reading this one payload does not
+    have to make a second request — and every entry is a mask, because
+    :class:`~app.api.schemas.MaskedKeyOut` has no field for a key.
 
     The read goes through the ordinary connection dependency, whose in-memory fallback is the
     *honest* answer before the first ingest: nothing is stored, so every threshold resolves to its
@@ -225,12 +232,21 @@ def get_settings(
     of an absent table reports an absent override, while a write into it would report a stored one
     (module docstring, decision 3).
     """
+    registry: Registry = request.app.state.registry
     return SettingsResponse(
         refresh=_refresh_policy(offline=offline),
         crash_defaults=CrashDefaultsOut(),
         backtest=BacktestAssumptionsOut.from_assumptions(BacktestAssumptions()),
         thresholds=_resolved(conn, market),
-        keys=[],
+        keys=[
+            MaskedKeyOut(
+                provider=record.provider,
+                mask=record.mask,
+                added_at=record.added_at,
+                used_by=list(record.used_by),
+            )
+            for record in masked_records(conn, used_by=key_usage(registry, KEYED_SOURCE_NAMES))
+        ],
     )
 
 

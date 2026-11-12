@@ -1,4 +1,4 @@
-"""Schema, pragmas, the version guard and the v1 -> v2 migration in app.db."""
+"""Schema, pragmas, the version guard and the v1 -> v2 -> v3 migrations in app.db."""
 
 from __future__ import annotations
 
@@ -10,6 +10,7 @@ import pytest
 from app.db import (
     SCHEMA_V1,
     SCHEMA_V2,
+    SCHEMA_V3,
     SCHEMA_VERSION,
     SchemaVersionError,
     connect,
@@ -19,6 +20,7 @@ from app.db import (
 
 EXPECTED_TABLES = {
     "observations",
+    "provider_key",
     "refresh_runs",
     "rule_threshold",
     "series",
@@ -26,9 +28,10 @@ EXPECTED_TABLES = {
     "series_health",
 }
 
-# The version the previous build wrote. Spelled out rather than derived, so this file keeps
-# describing the real v1 file after a future bump instead of quietly testing nothing.
+# The versions the previous builds wrote. Spelled out rather than derived, so this file keeps
+# describing the real v1 and v2 files after a future bump instead of quietly testing nothing.
 V1 = 1
+V2 = 2
 
 
 def _tables(conn: sqlite3.Connection) -> set[str]:
@@ -201,8 +204,15 @@ def _v1_database(db_path: Path) -> sqlite3.Connection:
     return connection
 
 
-def test_a_v1_database_migrates_to_v2(db_path: Path) -> None:
-    """The v2 step runs on an existing file and keeps the data already in it."""
+def _v2_database(db_path: Path) -> sqlite3.Connection:
+    """Return a connection to a database exactly as the phase-4 build left it (version 2)."""
+    connection = connect(db_path)
+    _apply_schema(connection, SCHEMA_V1 + SCHEMA_V2, version=V2)
+    return connection
+
+
+def test_a_v1_database_migrates_to_the_current_version(db_path: Path) -> None:
+    """Every later step runs on an existing file and keeps the data already in it."""
     connection = _v1_database(db_path)
     try:
         connection.execute(
@@ -214,6 +224,7 @@ def test_a_v1_database_migrates_to_v2(db_path: Path) -> None:
             " VALUES ('sp500', '2024-01-02', 100.0, 100.0)"
         )
         assert "rule_threshold" not in _tables(connection)
+        assert "provider_key" not in _tables(connection)
 
         init_db(connection)
 
@@ -228,8 +239,106 @@ def test_a_v1_database_migrates_to_v2(db_path: Path) -> None:
         connection.close()
 
 
+def test_a_v2_database_migrates_to_v3_with_every_earlier_row_intact(db_path: Path) -> None:
+    """The v3 step is additive: one new table, and the thresholds and bars survive it.
+
+    This is plan R14's mitigation as an assertion. The v3 block creates a table and runs no ALTER,
+    so the interesting question is not whether ``provider_key`` appears — it is whether the rows a
+    phase-4 database already holds are still there with their values unchanged.
+    """
+    connection = _v2_database(db_path)
+    try:
+        connection.execute(
+            "INSERT INTO series (id, name, asset_class, measure, currency, created_at)"
+            " VALUES ('sp500', 'S&P 500', 'equity', 'price', 'USD', '2024-01-02T00:00:00')"
+        )
+        connection.execute(
+            "INSERT INTO observations (series_id, date, close, adj_close)"
+            " VALUES ('sp500', '2024-01-02', 100.0, 101.5)"
+        )
+        connection.execute(
+            "INSERT INTO rule_threshold (series_id, name, value, updated_at)"
+            " VALUES (NULL, 'pace_drawdown', 0.2, '2024-01-02T00:00:00')"
+        )
+        assert "provider_key" not in _tables(connection)
+        assert _user_version(connection) == V2
+
+        init_db(connection)
+
+        assert _user_version(connection) == SCHEMA_VERSION
+        assert "provider_key" in _tables(connection)
+        threshold = connection.execute(
+            "SELECT name, value FROM rule_threshold WHERE series_id IS NULL"
+        ).fetchone()
+        assert threshold is not None
+        assert (str(threshold["name"]), float(threshold["value"])) == ("pace_drawdown", 0.2)
+        bar = connection.execute("SELECT close, adj_close FROM observations").fetchone()
+        assert bar is not None
+        assert (float(bar["close"]), float(bar["adj_close"])) == (100.0, 101.5)
+        # Nothing was stored in the new table by the migration itself.
+        stored = connection.execute("SELECT count(*) AS n FROM provider_key").fetchone()
+        assert stored is not None
+        assert int(stored["n"]) == 0
+    finally:
+        connection.close()
+
+
+def test_migrating_a_v2_database_twice_changes_nothing(db_path: Path) -> None:
+    """``init_db`` is idempotent at version 3: a second call touches nothing at all."""
+    connection = _v2_database(db_path)
+    try:
+        init_db(connection)
+        before = _tables(connection)
+
+        init_db(connection)
+
+        assert _tables(connection) == before
+        assert _user_version(connection) == SCHEMA_VERSION
+    finally:
+        connection.close()
+
+
+def test_the_v3_block_holds_exactly_the_provider_key_table() -> None:
+    """Plan D12: the bump adds one table and nothing else, and its shape is the contract."""
+    block = " ".join(SCHEMA_V3[0].split())
+    assert len(SCHEMA_V3) == 1
+    assert "CREATE TABLE provider_key" in block
+    assert "STRICT" in block
+    assert "provider TEXT PRIMARY KEY" in block
+    assert "key TEXT NOT NULL" in block
+    assert "added_at TEXT NOT NULL" in block
+
+
+def test_provider_key_holds_one_row_per_provider(conn: sqlite3.Connection) -> None:
+    """``provider`` is the primary key, which is what makes add-or-replace a single upsert."""
+    conn.execute(
+        "INSERT INTO provider_key (provider, key, added_at)"
+        " VALUES ('fred', 'first-key-value', '2024-01-02T00:00:00+00:00')"
+    )
+    conn.execute(
+        "INSERT INTO provider_key (provider, key, added_at)"
+        " VALUES ('fred', 'second-key-value', '2024-01-03T00:00:00+00:00')"
+        " ON CONFLICT (provider) DO UPDATE SET"
+        " key = excluded.key, added_at = excluded.added_at"
+    )
+
+    rows = conn.execute("SELECT provider, key FROM provider_key").fetchall()
+    assert [(str(row["provider"]), str(row["key"])) for row in rows] == [
+        ("fred", "second-key-value")
+    ]
+
+
+def test_strict_rejects_a_null_provider_key(conn: sqlite3.Connection) -> None:
+    """STRICT plus NOT NULL: a key row cannot be a provider with no key."""
+    with pytest.raises(sqlite3.IntegrityError, match="NOT NULL"):
+        conn.execute(
+            "INSERT INTO provider_key (provider, key, added_at)"
+            " VALUES ('fred', NULL, '2024-01-02T00:00:00+00:00')"
+        )
+
+
 def test_migrating_a_v1_database_twice_changes_nothing(db_path: Path) -> None:
-    """The v2 step is guarded by the version, so a second call is a no-op."""
+    """The steps are guarded by the version, so a second call is a no-op."""
     connection = _v1_database(db_path)
     try:
         init_db(connection)
