@@ -45,7 +45,7 @@ import datetime as dt
 import itertools
 import math
 from collections.abc import Sequence
-from typing import Annotated, Literal, Self
+from typing import TYPE_CHECKING, Annotated, Literal, Self
 
 from pydantic import AfterValidator, BaseModel, ConfigDict, Field, model_validator
 
@@ -88,6 +88,10 @@ from app.analysis.settings import (
     SeriesView,
 )
 
+if TYPE_CHECKING:  # pragma: no cover - annotations only, so app.ingest.cli is not a runtime dep
+    from app.ingest.cli import HealthRow
+    from app.ingest.registry import RegistryEntry
+
 __all__ = [
     "EXCLUDED_SETTINGS_FIELDS",
     "AnalysisEnvelope",
@@ -99,8 +103,12 @@ __all__ = [
     "FiniteFloat",
     "FiniteQueryFloat",
     "HealthResponse",
+    "MarketDetailResponse",
+    "MarketRow",
+    "MarketsResponse",
     "MaskedKeyOut",
     "MetaOut",
+    "PaceBadge",
     "PaceResponse",
     "RefreshPolicyOut",
     "RuleInputOut",
@@ -763,6 +771,18 @@ class SeriesHealthRow(_Model):
     last_refresh_status: str | None
     flags: list[str] = Field(default_factory=list)
 
+    @classmethod
+    def from_health_row(cls, row: HealthRow) -> Self:
+        """Map one ``collect_health`` row through :meth:`HealthRow.as_dict` — its JSON shape.
+
+        ``model_validate`` on the dict rather than thirteen keyword arguments: the mapping already
+        exists and ``tests/test_api_schemas.py`` already pins its key set against this model's, so
+        going through it means the two cannot drift without a test failing. The stored ISO strings
+        are re-parsed to ``date``/``datetime`` — pydantic's own coercion, in the direction the types
+        want, so the wire form is the same text the CLI's JSON emits.
+        """
+        return cls.model_validate(row.as_dict())
+
 
 class HealthResponse(_Model):
     """What the process knows about itself and its data (plan §4.1, §2.6).
@@ -783,6 +803,119 @@ class HealthResponse(_Model):
     unlanded_series: int = 0
     refresh_in_progress: bool = False
     series: list[SeriesHealthRow] = Field(default_factory=list)
+
+
+class PaceBadge(_Model):
+    """The left rail's small buy-pace badge, and the date it was read at (plan §4.1, Q7).
+
+    Three fields and no more: the band, the score behind it and the observation date, which is what
+    a rail cell has room for. The full "why" breakdown — every :class:`RuleInputOut` — is
+    ``GET /api/markets/{id}/pace``'s payload (M4), and repeating it here would put twenty copies of
+    four rule inputs on every rail load.
+
+    Every field is nullable for the same reason ``PaceRead``'s are: a series with too little history
+    has an unmeasurable read rather than a fabricated ``very_slow``, and a series this build refuses
+    to analyse at all (a ``measure: yield`` context series) has **no** badge at all — which the
+    enclosing ``badge: PaceBadge | None`` expresses. The two states are different: "measured, and
+    nothing was known" against "not measured, by construction".
+    """
+
+    band: PaceBand | None
+    score: FiniteFloat
+    as_of: dt.date | None
+
+
+class MarketRow(_Model):
+    """One market as the rail lists it: registry metadata, its stored health and its pace badge.
+
+    **Registry first, storage second.** ``id``/``name``/``asset_class``/``measure``/``currency``/
+    ``note``/``min_years``/``is_context`` come from the curated registry and exist whether or not a
+    bar was ever stored, which is what makes this route answerable before the first ingest. The
+    stored half — ``health`` — is ``None`` for a series that never landed, and it is ``None`` rather
+    than absent so a reader can tell "not ingested" from "not part of the payload" (the distinction
+    ``EpisodeOut``'s docstring makes).
+
+    ``flags`` sits at the top level *as well as* inside ``health`` for one concrete reason:
+    ``series_health.source`` is ``NOT NULL``, so a series that has never landed has no health row —
+    but it still earns ``unverified`` and ``all_sources_failed``, and those flags are the only
+    record of the attempt (see ``refresh._report_failure``). Burying them inside a ``None`` would
+    hide the one thing an operator most needs to see.
+
+    ``badge`` is ``None`` exactly when the series cannot be analysed — the yield context series —
+    and not when it merely has no data yet, which is the unmeasurable read with ``band: null``.
+    """
+
+    id: str
+    name: str
+    asset_class: str
+    measure: Measure
+    currency: str
+    note: str
+    min_years: int | None
+    is_context: bool
+    priority: list[str]
+    basis_hint: Basis | None
+    health: SeriesHealthRow | None
+    flags: list[str] = Field(default_factory=list)
+    badge: PaceBadge | None = None
+
+    @classmethod
+    def from_entry(
+        cls,
+        entry: RegistryEntry,
+        *,
+        row: HealthRow,
+        badge: PaceBadge | None = None,
+    ) -> Self:
+        """Map one registry entry plus its joined health row onto this model.
+
+        ``row`` is the :class:`~app.ingest.cli.HealthRow` ``collect_health`` produced for this
+        entry, so the left join's verdict — a registry entry with a stored health record or without
+        one — arrives here already decided and this method never re-queries anything.
+        """
+        return cls(
+            id=entry.id,
+            name=entry.name,
+            asset_class=entry.asset_class,
+            measure=entry.measure,
+            currency=entry.currency,
+            note=entry.note,
+            min_years=entry.min_years,
+            is_context=entry.is_context,
+            priority=list(entry.priority),
+            basis_hint=entry.basis_hint,
+            health=None if row.health is None else SeriesHealthRow.from_health_row(row),
+            flags=list(row.flags),
+            badge=badge,
+        )
+
+
+class MarketsResponse(_Model):
+    """Every registry entry, in registry order — the rail's whole payload (plan §4.1).
+
+    ``markets`` is the entry list rather than a mapping keyed by id: registry order *is* the
+    reading order the curated file fixes, and a JSON object would lose it. There is no
+    ``symbols`` field anywhere in this payload: §4.1 does not ask for it and the symbol map is
+    fetch-time wiring, not something a screen shows.
+    """
+
+    markets: list[MarketRow]
+
+
+class MarketDetailResponse(MarketRow):
+    """One market: the rail row plus the two facts only a single series is worth asking for.
+
+    ``source_span`` is the span of the stored bars *before* any view window, read off the health
+    record's ``first``/``last`` rather than by re-scanning ``observations`` — the two are the same
+    values (``validate_series`` measured them from the stored rows) and one of them is already in
+    the payload. It is ``None`` when no bar has landed, which is also when ``health`` is ``None``.
+
+    ``min_years``/``priority`` are inherited from :class:`MarketRow` — §4.1 lists both for this
+    route, and flattening rather than nesting keeps the detail payload the row plus two fields
+    instead of the row under a ``market`` key.
+    """
+
+    source_span: tuple[dt.date, dt.date] | None
 
 
 class RefreshPolicyOut(_Model):
