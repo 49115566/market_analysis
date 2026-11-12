@@ -19,8 +19,12 @@ One route, and three deliberate choices behind it:
 Ingest already decided it with ``validate.validate_series`` and the configured tolerance, so reading
 its verdict costs one indexed query per series and cannot disagree with what ``make health`` prints.
 Recomputing would need every observation of every series (180 000 rows, seconds) and would be a
-second implementation of a rule the ingest layer owns — and M8's ``staleness.py`` is where a startup
-check of that rule belongs, not here.
+second implementation of a rule the ingest layer owns. The startup check of that rule lives in
+:mod:`app.staleness` and is computed once per app start, not per request.
+
+``refresh_in_progress`` is the one field this route reads from a live object rather than from the
+database: it is answered by M7's one-run lock, because "a run is happening right now" is a fact
+about this process and nothing in SQLite records it truthfully while it is happening.
 """
 
 from __future__ import annotations
@@ -32,6 +36,7 @@ from typing import Annotated
 from fastapi import APIRouter, Depends, Request
 
 from app.api.deps import get_offline, get_registry
+from app.api.refresh import RefreshRunner, get_runner
 from app.api.schemas import HealthResponse, SeriesHealthRow
 from app.db import connect
 from app.ingest.cli import HealthRow, collect_health
@@ -46,12 +51,13 @@ def health(
     request: Request,
     registry: Annotated[Registry, Depends(get_registry)],
     offline: Annotated[bool, Depends(get_offline)],
+    runner: Annotated[RefreshRunner, Depends(get_runner)],
 ) -> HealthResponse:
     """Report the process' verdict: is it up, how old is the data, and is any of it stale.
 
-    ``refresh_in_progress`` is a constant ``False`` in this milestone because nothing yet starts a
-    run from the API; M7's one-run lock is what will set it, and the field exists now so a client
-    written against this payload does not have to grow a branch when it does.
+    ``refresh_in_progress`` asks the runner rather than a constant: ``runner.active() is not None``
+    is exactly "a run this process started is still going", and a startup refresh (M8) and a
+    ``POST /api/refresh`` are equally visible to it because both claim the same lock.
 
     The database is read through :func:`_collect` rather than the ``get_connection`` dependency on
     purpose: that dependency hands out a schema-initialised *in-memory* database when there is no
@@ -62,10 +68,15 @@ def health(
     """
     db_path: Path = request.app.state.db_path
     rows = _collect(registry, db_path)
-    return _response(rows, offline=offline)
+    return _response(rows, offline=offline, refresh_in_progress=runner.active() is not None)
 
 
-def _response(rows: list[HealthRow] | None, *, offline: bool) -> HealthResponse:
+def _response(
+    rows: list[HealthRow] | None,
+    *,
+    offline: bool,
+    refresh_in_progress: bool,
+) -> HealthResponse:
     """Build the payload, deriving every count from the joined rows.
 
     The counts are taken off ``HealthRow`` rather than off the response rows because the joined row
@@ -86,7 +97,7 @@ def _response(rows: list[HealthRow] | None, *, offline: bool) -> HealthResponse:
         offline=offline,
         stale_series=stale_series,
         unlanded_series=sum(1 for row in joined if row.health is None),
-        refresh_in_progress=False,
+        refresh_in_progress=refresh_in_progress,
         series=series,
     )
 
