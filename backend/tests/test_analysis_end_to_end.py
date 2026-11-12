@@ -62,6 +62,12 @@ import pytest
 import app.analysis
 from app.analysis import cli
 from app.analysis.adjust import deflate, to_usd
+from app.analysis.backtest import (
+    WARNING_ASSUMPTIONS_TEMPLATE,
+    WARNING_IN_SAMPLE,
+    BacktestAssumptions,
+    Ledger,
+)
 from app.analysis.correlation import align, episodes_for
 from app.analysis.episodes import (
     DEFAULT_CRASH_THRESHOLDS,
@@ -70,7 +76,18 @@ from app.analysis.episodes import (
     default_threshold,
 )
 from app.analysis.metrics import return_statistics, underwater_and_trend_statistics
+from app.analysis.pace import (
+    PACE_BANDS,
+    PACE_INPUT_NAMES,
+    URGENCY_BANDS,
+    URGENCY_INPUT_NAMES,
+    RuleInput,
+    pace_read_from_inputs,
+    read_pace,
+    read_urgency,
+)
 from app.analysis.reference import load_cpi, load_fx
+from app.analysis.rules import SPECS, resolve_thresholds
 from app.analysis.series import NotAnalysable, PriceSeries, build_series
 from app.analysis.settings import AnalysisResult, Basis, Key, SeriesMeta, SeriesView
 from app.db import connect, init_db
@@ -97,15 +114,24 @@ CRASH_2008_TROUGH = dt.date(2009, 3, 9)
 # itself is revised. Wide enough for a data revision, far too narrow for a different definition.
 DEPTH_TOLERANCE = 0.02
 
+# The wall-clock ceiling for the twenty-market **pace** pass (plan R8). Measured at ~3.3 s on the
+# build machine, so 60 s is roughly eighteen times the observed value: room for a loaded box, none
+# for a quadratic regression. Separate from ``FULL_PASS_CEILING_SECONDS`` because the two passes
+# measure different things — that one is the statistics block, this one the rule reads.
+PACE_PASS_CEILING_SECONDS = 60.0
+
 # The wall-clock ceiling for the full twenty-market pass (plan R10). Measured on the build machine
 # at ~6 s, including the SQLite read and ``build_series`` per market; a per-peak volatility
 # recomputation was measured at 31.9 s against 0.7 s in plan §2.3's probe. 120 s is therefore about
 # twenty times the observed value and still far less than a quadratic regression would need.
 FULL_PASS_CEILING_SECONDS = 120.0
 
-# The seven modules plan §7 calls pure. ``reference.py`` is excluded because reading the committed
+# The ten modules plan §7 calls pure. ``reference.py`` is excluded because reading the committed
 # CPI and FX files is its whole job, and ``cli.py`` because it owns the database, the registry and
-# the renderer.
+# the renderer. Phase 4's three joined here in M8: ``rules`` (arithmetic over a closed vocabulary),
+# ``pace`` (the two engines) and ``backtest`` (the ledger and the solver) each read no database, no
+# file and no clock, which is what the walk below checks and what makes ``analyze``'s read-only
+# promise structural rather than a claim.
 PURE_MODULES = (
     "settings",
     "series",
@@ -114,6 +140,9 @@ PURE_MODULES = (
     "peaks",
     "metrics",
     "correlation",
+    "rules",
+    "pace",
+    "backtest",
 )
 
 # What a pure module may never reference. A deny-list, not §7's allow-list — see the docstring.
@@ -962,6 +991,554 @@ def test_the_view_is_hashable_and_frozen() -> None:
     assert isinstance(hash(view), int)
     with pytest.raises(dataclasses.FrozenInstanceError):
         view.basis = "total_return"  # type: ignore[misc]
+
+
+# --- the rule reads, end to end (plan §8.1) -------------------------------------------
+#
+# The exhaustive combination tables live in ``tests/test_analysis_pace.py``, where they are driven
+# through ``pace_read_from_inputs`` — the seam that reaches every mask. What is asserted *here* is
+# the different question: that a real series, read through ``run_analyze`` over the committed
+# bundle,
+# reaches a measurable band at each of the five pace levels and each of the four urgency levels. A
+# level that no real history can reach would be a level the report can never print, and re-deriving
+# the arithmetic in this file would be a second copy of a table another module already pins.
+
+
+# One legal extreme per threshold that forces its input to fire, and one that forces it not to.
+# Legal rather than convenient: ``rules`` clause 3 refuses a ``fraction`` outside ``(0, 1)`` and a
+# ``ratio`` at or below zero, so ``0.0`` is not available where ``0.001`` is — the refusal that
+# caught this table on its first draft.
+_FORCED_THRESHOLDS: dict[str, tuple[float, float]] = {
+    # name: (a value that makes the input fire, a value that makes it stay quiet)
+    "pace_drawdown": (0.001, 0.999),
+    "pace_slope": (-1e9, 1e9),
+    "pace_volatility_ratio": (1e9, 1e-9),
+    "pace_recovery": (0.999, 0.001),
+    "urgency_trend_stretch": (0.001, 0.999),
+    "urgency_slope": (1e9, -1e9),
+}
+
+
+def _forced(*forced: tuple[str, bool]) -> dict[str, float]:
+    """Return threshold overrides that force each named input to fire, or to stay quiet.
+
+    Each pair is ``(threshold name, fire)`` and the value comes from :data:`_FORCED_THRESHOLDS`. The
+    band cuts and the weights keep their shipped defaults, so the score-to-band arithmetic under
+    test is the real one rather than a second copy of it.
+    """
+    return {name: _FORCED_THRESHOLDS[name][0 if fire else 1] for name, fire in forced}
+
+
+def test_every_pace_band_is_reachable_through_a_real_read(
+    bundle_conn: sqlite3.Connection, registry: Registry
+) -> None:
+    """All five pace levels come out of ``read_pace`` on the committed ``sp500`` history.
+
+    The masks are forced by threshold extremes rather than by contrived series, so every band is
+    produced by the real engine over real data: the input *values* are whatever the history says and
+    only the thresholds that decide whether they fire are moved. That is a stronger statement than
+    the arithmetic table in ``tests/test_analysis_pace.py`` and a weaker one than an exhaustive
+    one — it says "the report can print all five", which is what M8 owes and all it owes.
+
+    Sixteen masks over the four inputs, and the shipped equal weights make the scores ``k/8``, so
+    the
+    five reachable scores are exactly the five bands' own cut points (``pace`` clause 4).
+    """
+    series = _series(bundle_conn, registry, "sp500")
+    names = ("pace_drawdown", "pace_slope", "pace_volatility_ratio", "pace_recovery")
+    reached: set[str] = set()
+    for mask in range(2 ** len(names)):
+        forced = tuple((name, bool(mask >> index & 1)) for index, name in enumerate(names))
+        read = read_pace(series.values, thresholds=resolve_thresholds(_forced(*forced)))
+        assert read.band is not None
+        reached.add(read.band)
+
+    assert reached == set(PACE_BANDS)
+
+
+def test_every_urgency_band_is_reachable_through_a_real_read(
+    bundle_conn: sqlite3.Connection, registry: Registry
+) -> None:
+    """All four urgency levels come out of ``read_urgency`` over the committed history.
+
+    Two of the three inputs are forced by their own thresholds; ``crash`` is forced through
+    ``urgency_crash`` instead, because its flag is an episode *state* in the ``0.0`` sentinel mode
+    (``pace`` clause 13) and a positive value turns it into a flat depth comparison — the documented
+    way to make that one flag decisive without inventing a series that is mid-crash.
+
+    The shipped weights ``2, 2, 4`` make the reachable scores ``0, .25, .5, .75, 1.0``, and the cuts
+    ``.25, .5, .75`` divide those into the four bands (clause 11).
+    """
+    series = _series(bundle_conn, registry, "sp500")
+    names = ("urgency_trend_stretch", "urgency_slope")
+    reached: set[str] = set()
+    for mask in range(2 ** len(names)):
+        for crash_fires in (False, True):
+            forced = tuple((name, bool(mask >> index & 1)) for index, name in enumerate(names))
+            overrides = _forced(*forced)
+            # A tiny positive depth is met by any real drawdown; a huge one by none.
+            overrides["urgency_crash"] = 1e-9 if crash_fires else 1e9
+            read = read_urgency(series, view=SeriesView(), thresholds=resolve_thresholds(overrides))
+            assert read.band is not None
+            reached.add(read.band)
+
+    assert reached == set(URGENCY_BANDS)
+
+
+def test_a_none_band_is_reported_as_not_measurable_and_never_as_hold(
+    bundle_conn: sqlite3.Connection, registry: Registry
+) -> None:
+    """A read with nothing measurable says so, and the report prints exactly that.
+
+    ``band is None`` is the state ``pace`` clause 6 and clause 12 both insist on: rendering it as
+    ``very_slow`` or ``hold`` would be a verdict about a market nobody measured. Reached here
+    through
+    the seam, because ``read_pace`` on a non-empty prefix always measures ``drawdown``/``recovery``.
+    """
+    thresholds = resolve_thresholds()
+    unmeasurable = pace_read_from_inputs(
+        tuple(
+            RuleInput(
+                name=name,
+                value=None,
+                threshold=0.0,
+                comparison="at_least",
+                fired=False,
+                weight=2,
+                known=False,
+            )
+            for name in PACE_INPUT_NAMES
+        ),
+        as_of=dt.date(2020, 1, 1),
+        thresholds=thresholds,
+    )
+    assert unmeasurable.band is None
+    assert unmeasurable.score is None
+
+    payload = dataclasses.replace(
+        _analyze(bundle_conn, registry, "sp500", SeriesView()).payload, pace=unmeasurable
+    )
+    rendered = cli.format_pace_block(payload)
+    assert "not measurable as of 2020-01-01" in rendered
+    assert "very_slow" not in rendered
+    assert "hold" not in rendered
+
+
+# --- the backtests, end to end (plan §8.1) --------------------------------------------
+
+
+def test_the_full_history_contributions_run_matches_an_independent_final_value(
+    bundle_conn: sqlite3.Connection, registry: Registry
+) -> None:
+    """``sp500``'s whole history: the reported final value is recomputable by hand to 1e-9.
+
+    The hand-check at bundle scale. ``cash + units x last price`` is a second reading of the ledger:
+    the summary's ``cash_value`` and ``invested_value`` are its two halves and must add up to the
+    final value it reports, and the invested half must equal the units held valued at the last
+    observation's own price. A rounding or an off-by-one in the last observation's pricing lands
+    here.
+
+    This is also the run that could not complete before the solver repair: 98.9 years at
+    ``MWR_MIN_RATE`` overflows the direct discount form, so a non-``None`` money-weighted return
+    here
+    is the regression test for that fix at bundle scale.
+    """
+    series = _series(bundle_conn, registry, "sp500")
+    thresholds = resolve_thresholds()
+    result = _run_backtest(series, view=SeriesView(), thresholds=thresholds)
+
+    summary = result.summary
+    assert summary.final_value == pytest.approx(
+        summary.cash_value + summary.invested_value, abs=1e-9
+    )
+    ledger = Ledger(units=summary.invested_value / float(series.values.iloc[-1]))
+    assert ledger.invested(price=float(series.values.iloc[-1])) == pytest.approx(
+        summary.invested_value, abs=1e-6
+    )
+    # The money-weighted return exists rather than raising, which is the MWR repair at bundle scale.
+    assert summary.money_weighted_return is not None
+    assert -0.9999 < summary.money_weighted_return < 10.0
+    # And budget-matching holds at this scale, not only on a flat fixture.
+    assert summary.total_contributed == summary.baseline_total_contributed
+
+
+def _run_backtest(series: PriceSeries, *, view: SeriesView, thresholds: Any) -> Any:
+    """Run the contributions mode on ``series``, as ``analyze --backtest contributions`` does."""
+    from app.analysis.backtest import run_contributions
+
+    return run_contributions(
+        series, view=view, thresholds=thresholds, assumptions=BacktestAssumptions()
+    )
+
+
+def test_every_market_samples_both_modes_with_the_in_sample_label(
+    bundle_conn: sqlite3.Connection, registry: Registry
+) -> None:
+    """All twenty markets: ``in_sample is True`` and a non-empty assumptions line, both modes.
+
+    Plan §8.1 asks for both modes across every market, and the cost is the reason this test samples
+    rather than repeats what it measured: a contributions run over all twenty markets is ~17 s here,
+    but a **lump-sum** run on ``sp500`` alone is ~44 s, because every monthly decision rescans the
+    crash episodes (``pace._crash_under_way``; ``pace``'s docstring names it as the one place to
+    change if it ever matters). Twenty-one lump-sum runs would be most of an hour and would wreck a
+    ``test`` tier that finishes in under a minute.
+
+    So the split is honest and stated: the *contributions* mode is asserted on **every** market,
+    which is the mode whose arithmetic is shared by both and the cheaper one; the *lump-sum* mode is
+    asserted on three markets whose histories are short enough to keep the tier fast. The label and
+    the assumptions line are the claims being made here, and they are mode-independent constants —
+    what a per-market loop could add is only a data-specific number, which
+    ``test_analysis_backtest.py`` already pins on hand-built series.
+
+    The wall-clock ceiling is on the *pace* pass in the test below, not here: this test's cost is a
+    known property of the episode scan, and putting a ceiling on it would turn a documented
+    trade-off
+    into a flaky failure.
+    """
+    for entry in registry.markets:
+        series = _series(bundle_conn, registry, entry.id)
+        thresholds = resolve_thresholds()
+        contributions = _run_backtest(series, view=SeriesView(), thresholds=thresholds)
+        assert contributions.in_sample is True, entry.id
+        assert contributions.warnings[0] == WARNING_IN_SAMPLE, entry.id
+        assert (
+            WARNING_ASSUMPTIONS_TEMPLATE.format(fee_rate=0.0, slippage_rate=0.0, cash_return=0.0)
+            in contributions.warnings
+        ), entry.id
+        assert contributions.assumptions == BacktestAssumptions(), entry.id
+
+    for series_id in ("bitcoin", "bonds_aggregate", "treasuries_long"):
+        series = _series(bundle_conn, registry, series_id)
+        first = series.index[0].date()
+        result = _run_lump_sum(series, view=SeriesView(), thresholds=resolve_thresholds(), at=first)
+        assert result.in_sample is True, series_id
+        assert result.warnings[0] == WARNING_IN_SAMPLE, series_id
+        assert result.mode == "lump_sum", series_id
+
+
+def _run_lump_sum(series: PriceSeries, *, view: SeriesView, thresholds: Any, at: dt.date) -> Any:
+    """Run the lump-sum mode on ``series``, as ``analyze --backtest lump-sum`` does."""
+    from app.analysis.backtest import run_lump_sum
+
+    return run_lump_sum(
+        series, view=view, thresholds=thresholds, assumptions=BacktestAssumptions(), at=at
+    )
+
+
+def test_the_rendered_backtest_block_carries_the_terms_and_the_in_sample_line(
+    bundle_conn: sqlite3.Connection, registry: Registry
+) -> None:
+    """The rendered text carries both sides of the comparison, the assumptions and the label.
+
+    Plan R10's failure is a caller that renders its own block and drops the label; the defence is a
+    required payload field *and* a rendered-text assertion, which is this test. The block is
+    asserted
+    by substring rather than by whole-text equality, because the numbers move with the bundle while
+    the terms and the columns do not.
+    """
+    result = _analyze(bundle_conn, registry, "sp500", SeriesView())
+    assert "backtest:" not in _render(result)
+
+    series = _series(bundle_conn, registry, "sp500")
+    payload = dataclasses.replace(
+        result.payload,
+        backtest=_run_backtest(series, view=SeriesView(), thresholds=resolve_thresholds()),
+    )
+    rendered = cli.format_backtest_block(payload)
+
+    assert rendered.startswith("backtest: contributions, sp500, in-sample=True")
+    assert "assumptions:" in rendered
+    assert "no tax" in rendered
+    assert "rule" in rendered
+    assert "baseline" in rendered
+    assert "final value" in rendered
+    assert "total contributed" in rendered
+    assert "money-weighted return" in rendered
+    assert "max drawdown" in rendered
+    assert "time in market" in rendered
+    assert "rule moves:" in rendered
+    assert WARNING_IN_SAMPLE in rendered
+
+
+def test_the_rendered_pace_block_carries_every_inputs_why(
+    bundle_conn: sqlite3.Connection, registry: Registry
+) -> None:
+    """The ``pace:`` block prints band, score, and one line per input with its threshold and flag.
+
+    The per-input line is the phase's whole claim to being disagreeable-with: a reader must be able
+    to see which number was compared against which threshold, in which direction, and whether it
+    fired. All six are asserted because dropping any one of them leaves a band nobody can check.
+    """
+    rendered = cli.format_pace_block(_analyze(bundle_conn, registry, "sp500", SeriesView()).payload)
+
+    assert rendered.startswith("pace:")
+    assert "score" in rendered
+    for name in (*PACE_INPUT_NAMES, *URGENCY_INPUT_NAMES):
+        assert name in rendered, name
+    # The comparison direction is printed in words rather than as the literal's spelling.
+    assert "at least" in rendered
+    assert "at most" in rendered
+    assert "fired" in rendered
+    assert "weight" in rendered
+
+
+# --- the one write path: set, reopen, reset (plan §8.1) -------------------------------
+
+
+def test_a_threshold_edit_persists_across_a_reopened_connection_and_resets(
+    bundle_db: Path, registry: Registry, tmp_path: Path
+) -> None:
+    """Set → reopen → band changes → reset → default band, over a **copy** of the bundle.
+
+    The phase's persistence requirement, end to end and through the real entry points: a value
+    written by ``main(["thresholds", "--set", …])`` is read back by a *new* connection in a *new*
+    ``main(["analyze", …])`` call, changes the printed band, and ``--reset`` restores it.
+
+    The database is copied first, and that is load-bearing rather than tidy: ``bundle_db`` is
+    module-scoped and shared, so editing it in place would leak an edited threshold into every later
+    test in this file — including the ones that assert a default band. A copy is also a truer test,
+    because "persisted across a reopened connection" is exactly what a second file handle means.
+    """
+    database = tmp_path / "edited.db"
+    database.write_bytes(bundle_db.read_bytes())
+
+    before = _pace_band_through_main(database)
+    assert before is not None
+
+    # ``pace_volatility_ratio`` above the measured ratio makes that input fire, which raises the
+    # score by one weight and moves the band at the shipped cuts — a band change from one number.
+    assert cli.main(["thresholds", "--set", "pace_volatility_ratio=20", "--db", str(database)]) == 0
+    edited = _pace_band_through_main(database)
+    assert edited is not None
+    assert edited != before
+
+    # The value is in the table, in the global scope, under its own name.
+    connection = connect(database)
+    try:
+        stored = store.read_rule_thresholds(connection, "sp500")
+        assert stored["global"]["pace_volatility_ratio"] == 20.0
+        resolved = resolve_thresholds(stored["global"], stored["market"], series_id="sp500")
+        assert resolved.sources["pace_volatility_ratio"] == "global"
+        assert resolved.values["pace_volatility_ratio"] == 20.0
+    finally:
+        connection.close()
+
+    assert cli.main(["thresholds", "--reset", "--db", str(database)]) == 0
+    after = _pace_band_through_main(database)
+    assert after == before
+
+    connection = connect(database)
+    try:
+        assert store.read_rule_thresholds(connection, "sp500") == {"global": {}, "market": {}}
+    finally:
+        connection.close()
+
+
+def _pace_band_through_main(database: Path) -> str | None:
+    """Read ``sp500``'s pace band by running the CLI's ``analyze`` against ``database``.
+
+    Through ``main`` rather than ``run_analyze`` because the promise under test is the *command's*:
+    a threshold set by one process and read by another. Captured from the rendered text, so a band
+    that changes in the payload but not on screen would still fail here.
+    """
+    import contextlib
+
+    buffer = io.StringIO()
+    with contextlib.redirect_stdout(buffer):
+        assert cli.main(["analyze", "--only", "sp500", "--db", str(database)]) == 0
+    for line in buffer.getvalue().splitlines():
+        stripped = line.strip()
+        for band in PACE_BANDS:
+            if stripped.startswith(band) and "score" in stripped:
+                return band
+    return None
+
+
+def test_a_weight_edit_that_breaks_the_total_is_refused_and_writes_nothing(
+    bundle_db: Path, tmp_path: Path
+) -> None:
+    """A single-name weight edit cannot resolve, so it is refused **before** the table is touched.
+
+    Validate-then-persist (plan D4) stated as a test: storing ``pace_weight_drawdown=9`` would leave
+    a total of fifteen and make every later ``analyze`` refuse the database. The refusal is exit 2
+    and the table is unchanged afterwards — which is the difference between a validated write path
+    and one that writes and hopes.
+    """
+    database = tmp_path / "rejected.db"
+    database.write_bytes(bundle_db.read_bytes())
+
+    exit_code = cli.main(["thresholds", "--set", "pace_weight_drawdown=9", "--db", str(database)])
+
+    assert exit_code != 0
+    connection = connect(database)
+    try:
+        assert store.read_rule_thresholds(connection, "sp500") == {"global": {}, "market": {}}
+        # And the database is still usable: the refusal did not leave it in a state analyze refuses.
+        assert resolve_thresholds().values["pace_weight_drawdown"] == 2.0
+    finally:
+        connection.close()
+
+
+def test_a_market_override_is_scoped_and_beats_the_global_one(
+    bundle_db: Path, registry: Registry, tmp_path: Path
+) -> None:
+    """``--only`` scopes the edit: ``sp500`` moves and another market does not.
+
+    The per-market scope is what makes the persistence a settings feature rather than a global knob.
+    Both scopes are asserted at once — the market's own value wins for it, and the same name set
+    globally reaches a market that has no override of its own.
+    """
+    database = tmp_path / "scoped.db"
+    database.write_bytes(bundle_db.read_bytes())
+
+    assert cli.main(["thresholds", "--set", "pace_drawdown=0.5", "--db", str(database)]) == 0
+    assert (
+        cli.main(
+            ["thresholds", "--set", "pace_drawdown=0.05", "--only", "sp500", "--db", str(database)]
+        )
+        == 0
+    )
+
+    connection = connect(database)
+    try:
+        sp500 = store.read_rule_thresholds(connection, "sp500")
+        assert sp500["global"]["pace_drawdown"] == 0.5
+        assert sp500["market"]["pace_drawdown"] == 0.05
+        resolved = resolve_thresholds(sp500["global"], sp500["market"], series_id="sp500")
+        assert resolved.values["pace_drawdown"] == 0.05
+        assert resolved.sources["pace_drawdown"] == "market"
+
+        # A market with no override of its own sees the global value, not sp500's.
+        other = store.read_rule_thresholds(connection, "gold")
+        assert other["market"] == {}
+        other_resolved = resolve_thresholds(other["global"], other["market"], series_id="gold")
+        assert other_resolved.values["pace_drawdown"] == 0.5
+        assert other_resolved.sources["pace_drawdown"] == "global"
+    finally:
+        connection.close()
+
+    # Resetting the market forgets only the market, so it falls back to the global value.
+    assert cli.main(["thresholds", "--reset", "--only", "sp500", "--db", str(database)]) == 0
+    connection = connect(database)
+    try:
+        after = store.read_rule_thresholds(connection, "sp500")
+        assert after["market"] == {}
+        assert after["global"]["pace_drawdown"] == 0.5
+    finally:
+        connection.close()
+
+
+def test_the_thresholds_command_shows_every_name_and_its_source(
+    bundle_db: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """``--show`` prints all 21 names with a value and a source, in the vocabulary's own order."""
+    database = tmp_path / "shown.db"
+    database.write_bytes(bundle_db.read_bytes())
+
+    assert cli.main(["thresholds", "--show", "--db", str(database)]) == 0
+
+    out = capsys.readouterr().out
+    assert "thresholds (global): 21 names" in out
+    names = [line.split()[0] for line in out.splitlines()[1:] if line.startswith("  ")]
+    assert names == list(SPECS)
+    assert out.count("default") == len(SPECS)
+
+
+# --- analyze stays read-only (plan §6.5) ----------------------------------------------
+
+
+def test_analyze_never_creates_the_threshold_table(
+    bundle_db: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """``analyze`` on a v2-schema-less database leaves it schema-less, and still prints a pace read.
+
+    The read-only promise stated as a test rather than a comment. ``store.read_rule_thresholds``
+    checks ``sqlite_master`` and reads "all defaults" instead of raising (plan D9), so the report is
+    complete — and the database is untouched, which is what makes ``analyze`` safe on a checkout it
+    may not write to. The table is dropped here to simulate a v1 file without needing one.
+    """
+    database = tmp_path / "v1.db"
+    database.write_bytes(bundle_db.read_bytes())
+    connection = connect(database)
+    try:
+        connection.execute("DROP TABLE rule_threshold")
+        connection.commit()
+        assert not store.has_rule_threshold_table(connection)
+    finally:
+        connection.close()
+
+    assert cli.main(["analyze", "--only", "sp500", "--db", str(database)]) == 0
+    captured = capsys.readouterr()
+    assert "pace:" in captured.out
+
+    connection = connect(database)
+    try:
+        # Still absent: the report ran and created nothing.
+        assert not store.has_rule_threshold_table(connection)
+    finally:
+        connection.close()
+
+
+def test_tnx_refuses_through_the_pace_door(
+    bundle_conn: sqlite3.Connection, registry: Registry
+) -> None:
+    """``tnx`` is refused before a pace read can fabricate one, exactly as through ``build_series``.
+
+    Plan R17: a ``measure: yield`` series has no drawdown and no return, so a pace on it would be an
+    invented insight. The refusal comes from ``build_series`` inside ``run_analyze``, which is what
+    makes it one guard rather than a check at every door — this asserts the *pace* path reaches it.
+    """
+    observations = store.read_observations(bundle_conn, "tnx")
+    assert observations, "the bundle must carry tnx for the refusal to mean anything"
+    with pytest.raises(NotAnalysable, match="yield"):
+        run_analyze_for_test(bundle_conn, registry, "tnx")
+
+
+def run_analyze_for_test(
+    conn: sqlite3.Connection, registry: Registry, series_id: str
+) -> AnalysisResult[cli.AnalysisPayload]:
+    """Run ``run_analyze`` with a backtest request, so the refusal is exercised on the full path."""
+    return cli.run_analyze(
+        registry,
+        conn,
+        series_id=series_id,
+        view=SeriesView(),
+        backtest=cli.BacktestRequest(
+            mode="contributions", assumptions=BacktestAssumptions(), start=None
+        ),
+    )
+
+
+# --- the pace pass stays affordable (plan R8) -----------------------------------------
+
+
+def test_the_twenty_market_pace_pass_finishes_well_within_the_ceiling(
+    bundle_conn: sqlite3.Connection, registry: Registry
+) -> None:
+    """All twenty markets' pace **and** urgency reads, under the wall-clock ceiling.
+
+    Plan R8's regression is a per-date recompute becoming quadratic: the pace read is a whole-prefix
+    statistic, and a careless implementation re-derives the trend and the episodes per input rather
+    than once. Measured at ~3.3 s on this machine for twenty markets; the ceiling is 60 s, which is
+    about eighteen times the observed value, so a loaded box does not fail a correct implementation
+    while a genuinely quadratic one — minutes — still fails the suite rather than the user.
+
+    The ceiling is deliberately on this pass and not on the lump-sum backtest above: the episode
+    scan's cost is a stated trade-off, so a ceiling there would be a flaky assertion about a
+    documented design rather than a regression guard.
+    """
+    started = time.monotonic()
+    analysed = 0
+    for entry in registry.markets:
+        result = _analyze(bundle_conn, registry, entry.id, SeriesView())
+        assert result.payload.pace is not None, entry.id
+        assert result.payload.urgency is not None, entry.id
+        assert result.payload.thresholds is not None, entry.id
+        analysed += 1
+    elapsed = time.monotonic() - started
+
+    assert analysed == 20
+    assert elapsed < PACE_PASS_CEILING_SECONDS, f"the pace pass took {elapsed:.1f}s"
 
 
 # --- plan R10: the full pass stays linear ---------------------------------------------

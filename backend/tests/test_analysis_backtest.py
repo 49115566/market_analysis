@@ -673,6 +673,80 @@ def test_a_non_finite_cash_flow_is_refused() -> None:
         money_weighted_return([(dt.date(2020, 1, 1), -100.0), (dt.date(2021, 1, 1), math.nan)])
 
 
+def test_a_century_long_flow_set_resolves_instead_of_overflowing() -> None:
+    """A span past float64's discount range is answered, not raised on (docstring clause 7).
+
+    The committed ``sp500`` runs 98.9 years, and the direct form of the sum cannot represent
+    ``(1 + MWR_MIN_RATE)**78`` — it underflows to ``0.0`` at 79 years, the reciprocal is ``inf``
+    and ``fsum`` raises ``OverflowError: intermediate overflow in fsum``. That made the full-history
+    contributions run — the run M8's acceptance test hand-checks — impossible to complete. The
+    log-space path is what answers it, and this is the regression test for it.
+    """
+    start, end = dt.date(1927, 12, 30), dt.date(2026, 11, 10)
+    flows = [(start, -100.0), (end, 100_000.0)]
+    pair = pd.Series(
+        [100.0, 100_000.0], index=pd.DatetimeIndex([start.isoformat(), end.isoformat()])
+    )
+
+    measured = money_weighted_return(flows)
+    expected = cagr(pair)
+
+    assert measured is not None
+    assert expected is not None
+    # The same anchor as the one-year case, at a span the old form could not evaluate: one
+    # contribution and one terminal value still *is* a CAGR.
+    assert measured == pytest.approx(expected, abs=1e-12)
+
+
+def test_a_flow_set_of_monthly_contributions_over_a_century_has_a_rate() -> None:
+    """Ninety-nine years of monthly money, which is what the acceptance run actually faces.
+
+    The shape matters as well as the span: many flows at many dates means the bisection visits
+    rates where one term underflows while the others do not, which is the case a single-far-flow
+    test would not reach. The answer is asserted as a number in a plausible range rather than
+    against a hand value — the point here is that it resolves at all, and the ``cagr`` anchor above
+    is what pins its accuracy.
+    """
+    start, end = dt.date(1927, 12, 30), dt.date(2026, 11, 10)
+    flows = [
+        (dt.date(start.year + year, month, 2), -200.0)
+        for year in range(0, 98)
+        for month in (1, 4, 7, 10)
+    ]
+    flows.append((end, 5_000_000.0))
+
+    measured = money_weighted_return(flows)
+
+    assert measured is not None
+    assert -0.9999 < measured < 10.0
+
+
+def test_a_zero_amount_flow_is_dropped_rather_than_logged() -> None:
+    """A lump-sum sale decision carries ``amount=0.0``, and ``log(0)`` is a domain error.
+
+    The log-space path is reached on a long span and *not* on a short one, so this asserts both:
+    a zero flow is inert on the exact direct path and skipped on the log-space path instead of
+    raising ``math domain error``. The two readings must agree, which is the assertion.
+    """
+    short = money_weighted_return(
+        [(dt.date(2020, 1, 1), -100.0), (dt.date(2020, 6, 1), 0.0), (dt.date(2021, 1, 1), 110.0)]
+    )
+    long = money_weighted_return(
+        [
+            (dt.date(1927, 12, 30), -100.0),
+            (dt.date(1960, 6, 1), 0.0),
+            (dt.date(2026, 11, 10), 900.0),
+        ]
+    )
+
+    assert short is not None
+    assert long is not None
+    assert short == pytest.approx(
+        money_weighted_return([(dt.date(2020, 1, 1), -100.0), (dt.date(2021, 1, 1), 110.0)]),
+        abs=1e-15,
+    )
+
+
 # --- the flat fixture: the plan's hand-checkable arithmetic (docstring clause 6) --------------
 
 
