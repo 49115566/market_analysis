@@ -1,6 +1,6 @@
 """The analysis cache: one bounded, thread-safe store of pipeline results, keyed by the question.
 
-A route's answer depends on four things, and all four are in :class:`AnalysisKey`'s key, because
+A route's answer depends on five things, and all five are in :class:`AnalysisKey`'s key, because
 each of them can change the answer without changing the request:
 
 * the **series** the path named;
@@ -9,6 +9,11 @@ each of them can change the answer without changing the request:
 * the **thresholds in force**, resolved, so a threshold edit that moves a band is a different key
   rather than a stale hit. Phase 4's R7 flagged exactly this and phase 4's own
   :class:`~app.analysis.rules.ResolvedThresholds` was made hashable-by-content for it;
+* the **backtest request**, when there is one — a fifth field rather than a silent collision
+  between a no-backtest and a backtest result for the same series and view. A
+  :class:`~app.analysis.cli.BacktestRequest` is a frozen dataclass over scalars and a
+  ``BacktestAssumptions``, which is one too, so it hashes structurally and needs no new type — the
+  same reason ``ResolvedThresholds`` did not;
 * the **data fingerprint**, so a refresh that lands new bars invalidates every entry for that series
   without anyone having to remember to call anything (plan §2.4, R10).
 
@@ -17,9 +22,11 @@ last_refresh_status)`` and costs three indexed reads, against §2.5's measured 0
 connect + read + close. Plan §1 records that no new store function is needed for it: every part is
 read through a function ``app.ingest.store`` already exposes.
 
-**Nothing here imports a route module**, and no route imports anything but :class:`AnalysisCache`,
-:class:`AnalysisKey` and :func:`get_cache` — so the cache is testable on its own, and the pipeline
-call that fills it stays where plan D1 puts it, in the route.
+**Nothing here imports a route module.** :func:`cached_analyze` is the one pipeline call, and both
+route modules reach it from here rather than assembling a key of their own: a second copy of the
+assembly is a second path plan D1 forbids, and it would be a second place for the new backtest
+dimension to be forgotten. The call stays a call — the cache never runs the pipeline itself — so the
+routes' refusal handling is unchanged.
 
 **An exception is never cached.** A ``NotAnalysable`` or a refused-view ``ValueError`` escapes
 ``run_analyze`` before any ``put`` is reached, because the put follows the call rather than wrapping
@@ -29,10 +36,11 @@ corrected query answered correctly the second time.
 **What is *not* cached, and why that is a decision rather than an omission.** The stored value is
 the ``AnalysisResult`` — the statistics, the episode table, the two rule reads, the thresholds — and
 not the composed curve ``/series`` draws. The curve is 24 833 points and 792 KiB (§2.5), it is not
-part of the analysis layer's result, and whether caching it pays is a question the wall-clock
-ceiling test in M4 can answer with a number; plan §2.5 records the size and defers the decision.
-The consequence to state plainly is that a ``/series`` hit still re-reads the observations and
-re-applies the adjustments — the cache removes the statistics, episode and pace work, not the read.
+part of the analysis layer's result, and whether caching it pays is a question M4's wall-clock
+ceiling answers with a number rather than a hunch; plan §2.5 records the size and defers the
+decision. The consequence to state plainly is that a ``/series`` hit still re-reads the observations
+and re-applies the adjustments — the cache removes the statistics, episode and pace work, not the
+read.
 
 **Single-flight is deliberately absent.** Two concurrent requests for the same missing key both run
 the pipeline and one result overwrites the other. For a single-user local app that is wasted work on
@@ -50,16 +58,18 @@ from dataclasses import dataclass
 
 from fastapi import Request
 
-from app.analysis.cli import AnalysisPayload
-from app.analysis.rules import ResolvedThresholds
+from app.analysis.cli import AnalysisPayload, BacktestRequest, run_analyze
+from app.analysis.rules import ResolvedThresholds, resolve_thresholds
 from app.analysis.settings import AnalysisResult, SeriesView
 from app.ingest import store
+from app.ingest.registry import Registry
 
 __all__ = [
     "DEFAULT_MAXSIZE",
     "AnalysisCache",
     "AnalysisKey",
     "DataFingerprint",
+    "cached_analyze",
     "fingerprint",
     "get_cache",
 ]
@@ -105,15 +115,19 @@ class AnalysisKey:
     whose overrides differ but resolve to the same 21 values ask the same question and should share
     an answer, and one whose override resolves differently is a different question.
 
-    M4's backtest component is a fifth field here when that lands — an added field with one visible
-    edit at each construction site, rather than a silent collision between a no-backtest and a
-    backtest result for the same series and view.
+    ``backtest`` is the fifth field, required rather than defaulted so every construction site says
+    out loud what it is asking — ``None`` for "no backtest at all", which is a different question
+    from "the contributions run with these terms" for the same series and view. A
+    :class:`~app.analysis.cli.BacktestRequest` is a frozen dataclass of scalars and a
+    ``BacktestAssumptions``, which is frozen too, so the record hashes structurally and needs no
+    ``__hash__`` of its own — the same fact that made ``ResolvedThresholds`` the key's fourth part.
     """
 
     series_id: str
     view: SeriesView
     thresholds: ResolvedThresholds
     fingerprint: DataFingerprint
+    backtest: BacktestRequest | None
 
 
 def fingerprint(conn: sqlite3.Connection, series_id: str) -> DataFingerprint:
@@ -247,6 +261,55 @@ class AnalysisCache:
         """Drop every entry, keeping the hit and miss counters as they are."""
         with self._lock:
             self._entries.clear()
+
+
+def cached_analyze(
+    registry: Registry,
+    conn: sqlite3.Connection,
+    cache: AnalysisCache,
+    series_id: str,
+    view: SeriesView,
+    *,
+    backtest: BacktestRequest | None = None,
+) -> AnalysisResult[AnalysisPayload]:
+    """Return the pipeline's result for ``series_id`` under ``view``, from the cache when possible.
+
+    The key is assembled exactly as plan §2.4 fixes it: the resolved thresholds (read through the
+    store's v1-safe reader, so a database that predates ``rule_threshold`` resolves every value to
+    its default rather than raising) and the data fingerprint. Both are read **before** the lookup,
+    so a threshold edit and a landed bar each turn into a different key and therefore a miss — which
+    is what makes the answer follow the data rather than the request.
+
+    A miss runs the pipeline and stores its result; a refusal escapes before the ``put``, so a 409
+    or a 422 is never memoised. The thresholds passed to ``run_analyze`` are deliberately *not* the
+    ones resolved here: the pipeline resolves its own from the same two rows, and handing it a
+    private copy would be a second way for a result to disagree with the key that holds it.
+
+    ``backtest`` is the key's fifth part, and it reaches ``run_analyze`` unchanged: the two routes
+    that ask for one (``/backtest``, and ``/episodes``' alternate definition is *not* one — that is
+    a second view) share this one assembly rather than growing a copy each. ``None`` is the honest
+    value for the four routes that run no backtest, and it is a different key from any request.
+
+    This lives here rather than in a route module because both ``app.api.series`` and
+    ``app.api.rules`` need the identical lookup, and two copies of the assembly is precisely the
+    second path plan D1 forbids — worse for the backtest dimension, which is new and therefore easy
+    to omit from the copy that is not being edited.
+    """
+    stored = store.read_rule_thresholds(conn, series_id)
+    thresholds = resolve_thresholds(stored["global"], stored["market"], series_id=series_id)
+    key = AnalysisKey(
+        series_id=series_id,
+        view=view,
+        thresholds=thresholds,
+        fingerprint=fingerprint(conn, series_id),
+        backtest=backtest,
+    )
+    cached = cache.get(key)
+    if cached is not None:
+        return cached
+    result = run_analyze(registry, conn, series_id=series_id, view=view, backtest=backtest)
+    cache.put(key, result)
+    return result
 
 
 def get_cache(request: Request) -> AnalysisCache:

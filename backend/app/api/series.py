@@ -38,7 +38,9 @@ Three details of that order are load-bearing and easy to get wrong:
   transformation of it.
 
 **The cache**: both routes resolve the thresholds and the data fingerprint, look the result up in
-:class:`~app.api.cache.AnalysisCache`, and only call the pipeline on a miss. A hit serves
+:class:`~app.api.cache.AnalysisCache`, and only call the pipeline on a miss. That assembly is
+:func:`~app.api.cache.cached_analyze`'s rather than this module's, because M4's ``/backtest`` route
+needs the identical lookup and a second copy is a second place for the key to drift. A hit serves
 ``/stats`` and ``/series`` from one pipeline run, which is why one cache entry covers both. A hit on
 ``/series`` still re-reads the observations and re-applies the adjustments — the curve is not in the
 cached result (see ``app.api.cache``'s docstring for why) — so the saving is the statistics, the
@@ -61,12 +63,11 @@ import pandas as pd
 from fastapi import APIRouter, Depends, Query
 
 from app.analysis.adjust import deflate, rebase, smooth, to_usd
-from app.analysis.cli import AnalysisPayload, run_analyze
+from app.analysis.cli import AnalysisPayload
 from app.analysis.reference import load_cpi, load_fx
-from app.analysis.rules import resolve_thresholds
 from app.analysis.series import MINIMUM_POINTS, NotAnalysable, build_series
 from app.analysis.settings import AnalysisResult, SeriesMeta, SeriesView
-from app.api.cache import AnalysisCache, AnalysisKey, fingerprint, get_cache
+from app.api.cache import AnalysisCache, cached_analyze, get_cache
 from app.api.deps import get_connection, get_registry, require_entry
 from app.api.schemas import SeriesResponse, SeriesViewQuery, StatsResponse
 from app.ingest import store
@@ -135,31 +136,12 @@ def _analyze(
 ) -> AnalysisResult[AnalysisPayload]:
     """Return the pipeline's result for ``series_id`` under ``view``, from the cache when possible.
 
-    The key is assembled exactly as plan §2.4 fixes it: the resolved thresholds (read through the
-    store's v1-safe reader, so a database that predates ``rule_threshold`` resolves every value to
-    its default rather than raising) and the data fingerprint. Both are read **before** the lookup,
-    so a threshold edit and a landed bar each turn into a different key and therefore a miss — which
-    is what makes the answer follow the data rather than the request.
-
-    A miss runs the pipeline and stores its result; a refusal escapes before the ``put``, so a 409
-    or a 422 is never memoised. The thresholds passed to ``run_analyze`` are deliberately *not* the
-    ones resolved here: the pipeline resolves its own from the same two rows, and handing it a
-    private copy would be a second way for a result to disagree with the key that holds it.
+    A one-line delegation to :func:`~app.api.cache.cached_analyze`, which holds the key assembly
+    :func:`~app.analysis.cli.BacktestRequest`'s route needs too. Kept as a named local function
+    because the two routes below read better calling it, and because it is the seam a test patches;
+    the *assembly* is deliberately not repeated here (see that function's docstring).
     """
-    stored = store.read_rule_thresholds(conn, series_id)
-    thresholds = resolve_thresholds(stored["global"], stored["market"], series_id=series_id)
-    key = AnalysisKey(
-        series_id=series_id,
-        view=view,
-        thresholds=thresholds,
-        fingerprint=fingerprint(conn, series_id),
-    )
-    cached = cache.get(key)
-    if cached is not None:
-        return cached
-    result = run_analyze(registry, conn, series_id=series_id, view=view)
-    cache.put(key, result)
-    return result
+    return cached_analyze(registry, conn, cache, series_id, view)
 
 
 def _compose_curve(
