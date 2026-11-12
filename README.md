@@ -3,12 +3,16 @@
 A local, single-user dashboard for tracking market behaviour over time. Built to give a
 mechanical summary of past behaviour — not a forecast, and not financial advice.
 
-**Phase 2 status:** the skeleton plus a data pipeline. One API route (`GET /api/health`) and
-an app shell served by one process, and behind it a SQLite database at `data/market.db`
-filled by an ingest CLI over a curated registry of 21 series — twenty markets plus the
-10-year Treasury yield as a yield-measure context series. Every series carries a health
-record and a closed set of quality flags. There is no chart and no analysis yet; those
-arrive in later phases. See [Data ingestion](#data-ingestion).
+**Phase 3 status:** the skeleton, a data pipeline, and an analysis layer. One API route
+(`GET /api/health`) and an app shell served by one process, and behind it a SQLite database at
+`data/market.db` filled by an ingest CLI over a curated registry of 21 series — twenty markets
+plus the 10-year Treasury yield as a yield-measure context series. Every series carries a health
+record and a closed set of quality flags. On top of that sits `backend/app/analysis/`: pure
+functions for inflation and USD adjustment, crash episodes under two definitions, trend and
+underwater statistics, and cross-market correlation — reachable from a terminal through
+`make analysis`, which prints the statistics block and the episode table for one stored series.
+There is still no chart; those are phase 6. See [Data ingestion](#data-ingestion) and
+[Analysis](#analysis).
 
 ## Prerequisites
 
@@ -59,8 +63,8 @@ Every tier is a `make` target run from the repository root, which is exactly how
 | `make test` | Vitest (jsdom + Testing Library) on the frontend, then `pytest -q` on the backend. Both are offline and use no network. |
 
 Note on `make test` from a clean checkout: the two tests that assert the *real* built
-shell is served are skipped while `frontend/dist` does not exist (450 passed, 2 skipped).
-Run `make build` — or `make run` once — and they run, for 452 passed. A green
+shell is served are skipped while `frontend/dist` does not exist (777 passed, 2 skipped).
+Run `make build` — or `make run` once — and they run, for 779 passed. A green
 first run therefore does not by itself prove the shell is served.
 
 ## Data ingestion
@@ -256,6 +260,168 @@ series that already landed are skipped by the TTL while the ones never reached a
 Raise the budget with `INGEST_FLAGS="--max-seconds 600"`, or `--max-seconds 0` for no limit at
 all; on a throttled source, no limit can mean a long wait.
 
+## Analysis
+
+`backend/app/analysis/` answers "what has this market actually done?" over the data `make ingest`
+stored. Everything in it is pure: the maths modules take a series and return numbers, read no
+clock, open no file and touch no database, and the CLI at `backend/app/analysis/cli.py` is the one
+place the registry, the database and the committed reference data are wired together.
+
+```sh
+make analysis ANALYSIS_FLAGS="--only sp500"
+```
+
+Read the next paragraph before typing that: `--only` **must** travel through `ANALYSIS_FLAGS`.
+`make analysis --only sp500` does not work — `make` consumes `--only` as its own option and dies
+with `unrecognized option '--only'` before the CLI ever runs. This is the same house pattern as
+`INGEST_FLAGS` on the ingest targets.
+
+The target reads `data/market.db`, so run `make ingest` (or `make offline-ingest`) first. It is
+strictly read-only: it opens the database and never creates a schema, so before the first ingest it
+exits **2** with:
+
+```text
+no database at …/data/market.db; run `make ingest` first
+```
+
+exactly as `make health` does.
+
+### What `analyze` prints
+
+Two blocks and a trailer. First the header — the series, its asset class and currency, the view it
+was analysed under, and the span the statistics cover:
+
+```text
+sp500: S&P 500 (equity, USD)
+  basis=price, deflation=nominal, currency=native, axis=linear
+  span 1927-12-30..2026-11-10: 17.66 -> 7520.93
+```
+
+Then the statistics block — all eighteen keys of the closed vocabulary, in reading order rather
+than alphabetical, each in its own unit (`%` for returns, drawdowns and shares, `d` for day counts,
+`-` for a statistic the history cannot support):
+
+```text
+statistics:
+  cagr                6.32%
+  cagr_20y            8.84%
+  ...
+  current_drawdown    -3.81%
+  deepest_drawdown    -86.19%
+  share_underwater    96.58%
+  longest_underwater  9137 d
+  all_time_high_age   35 d
+  trend_deviation     71.91%
+  percentile          99.67%
+```
+
+Then the episode table, whose heading states which definition produced it:
+
+```text
+episodes at 20.00%: 12 found, 12 recovered
+  peak        trough      recovery    depth    peak>trough  trough>recovery  underwater
+  1929-09-16  1932-06-01  1954-09-22  -86.19%  989 d        8148 d           9137 d
+  1956-08-02  1957-10-22  1958-09-24  -21.47%  446 d        337 d            783 d
+  ...
+  2007-10-09  2009-03-09  2013-03-28  -56.78%  517 d        1480 d           1997 d
+```
+
+Peak 1929-09-16 → trough 1932-06-01 → recovery 1954-09-22 at −86.19 %, and 2007-10-09 →
+2009-03-09 at −56.78 %: those two rows are the phase's proof that the definitions match history.
+They are asserted by `tests/test_analysis_end_to_end.py` against the committed bundle, to ±2 pp.
+A series with no episode at the chosen definition prints `episodes at …: none`, which is a finding
+rather than an empty report. Finally a `warnings:` block appears when the pipeline had to shorten
+the data, or when the stored flags say something about it.
+
+### The flags
+
+| Flag | Meaning |
+| --- | --- |
+| `--only SLUG` | **Required.** The registry series to analyse, e.g. `sp500`. Required rather than defaulted, because a report that does not say which series it described is worse than no report. An unknown slug lists every id the registry holds and exits 2. |
+| `--real` | Deflate with the committed CPI index. The series is then truncated to the CPI's 1947-01-01 start. |
+| `--total-return` | Read `adj_close` (dividends reinvested) instead of `close`. Only visible on a series whose two columns actually differ — the indices are flagged `price_only` for that reason. |
+| `--usd` | Convert a non-USD series at the committed rate. Truncated to the rate's start: a USD DAX begins 1999-01-04 against its euro one's 1987-12-30. |
+| `--start DATE`, `--end DATE` | The comparison window, inclusive at both ends (`YYYY-MM-DD`). Narrows the statistics block only. |
+| `--rebase DATE` | Rescale so the first bar on or after `DATE` is 100. Levels change; every return, drawdown and volatility is unchanged. |
+| `--moving-average N` | Add a trailing N-observation average as an **overlay**. It prints a level and a price-versus-average gap beside the series and leaves the statistics alone. |
+| `--smooth N` | Analyse a trailing N-observation mean **instead of** the series. This one does change the statistics. |
+| `--log` | Mark the axis as logarithmic. Display only: no statistic reads it. |
+| `--crash {percentage,volatility}` | How an episode's threshold is set: a flat percentage, or a multiple of the series' own trailing volatility. |
+| `--threshold F` | The flat crash threshold as a fraction (`0.2`). Defaults to the asset class' own — 20 % equities, 10 % bonds, 30 % crypto. |
+| `--volatility-k F` | The multiple of trailing volatility a volatility-scaled crash needs (default `1.5`). Only read when `--crash volatility`. |
+| `--registry PATH`, `--db PATH` | Read a different registry file or SQLite file. |
+
+### Examples
+
+The 1929 crash under the default view, and the same series in 1947 money:
+
+```sh
+make analysis ANALYSIS_FLAGS="--only sp500"
+make analysis ANALYSIS_FLAGS="--only sp500 --real"
+```
+
+`--real` cannot show 1929 — the CPI starts in 1947 — so it says so instead of quietly shortening:
+
+```text
+sp500: S&P 500 (equity, USD)
+  basis=price, deflation=real, currency=native, axis=linear
+  span 1947-01-02..2026-11-10: 15.20 -> 478.70
+...
+warnings:
+  real series starts 1947-01-01 (CPI)
+```
+
+Only the big ones, then the volatility-scaled definition instead:
+
+```sh
+make analysis ANALYSIS_FLAGS="--only sp500 --threshold 0.5"
+make analysis ANALYSIS_FLAGS="--only sp500 --crash volatility --volatility-k 2"
+```
+
+The second is the one worth trying: `k` is a real yardstick, not a cosmetic knob. Bitcoin's own
+volatility is high enough that a two-sigma fall is unreachable, so it reports **no episodes** at
+`--volatility-k 2` — while sleepy bonds are judged on the same yardstick rather than against a
+percentage chosen for equities.
+
+```sh
+make analysis ANALYSIS_FLAGS="--only bitcoin --crash volatility --volatility-k 2"
+make analysis ANALYSIS_FLAGS="--only nikkei_225 --usd"    # warns: usd series starts 1971-01-05
+```
+
+### Two caveats the analysis layer carries on purpose
+
+- **A level correlation is not evidence of a common driver.** `correlation_matrix` is Pearson over
+  the aligned *levels*, because that is what makes two rising paths correlate strongly whether or
+  not they move together. Treat it as a description of two paths. (The matrix is reachable through
+  the package's API, not through `analyze`; the chart is phase 8.)
+- **A converted or deflated series truncates.** Deflating drops pre-1947 rows and a USD conversion
+  drops pre-rate rows, so a "real" or "USD" run describes a shorter history than the nominal one and
+  cannot show the same episodes. Both truncations arrive as warnings rather than as silently missing
+  rows.
+
+### `tnx` refuses, and that is correct
+
+`tnx` is a *yield*, not a price, so a drawdown on it would be an invented insight. Every price entry
+point refuses it, including the CLI:
+
+```text
+$ make analysis ANALYSIS_FLAGS="--only tnx"
+tnx: a yield series cannot be analysed as a price series (no drawdown, return or volatility is defined on it)
+$ echo $?
+2
+```
+
+Exit is non-zero **only** for a run-level failure — a refused series, an unknown `--only` slug, an
+invalid registry, or a database with no schema. A series with no episodes is not a failure.
+
+### Verification
+
+`tests/test_analysis_end_to_end.py` is the phase's acceptance run: it ingests the committed bundle
+once into a throwaway database and asserts the anchors above, the DAX/S&P overlap arithmetic,
+that every `SeriesView` setting changes an output, that `tnx` reaches a non-zero exit code, that
+the seven pure modules import no database, file or clock, and that the full twenty-market pass stays
+linear. It is offline by construction.
+
 ## Port and host
 
 The server listens on `127.0.0.1:8000` by default, matching `DEFAULT_HOST`/`DEFAULT_PORT`
@@ -272,10 +438,10 @@ edit that proxy to match. `make run` does not use the dev server — it serves t
 
 ## Directory layout
 
-Phase 2 state; later phases add to it.
+Phase 3 state; later phases add to it.
 
 ```text
-Makefile                     # setup, build, run, typecheck, lint, test + the ingest targets
+Makefile                     # setup, build, run, typecheck, lint, test + the ingest and analysis targets
 .agent/checks.json           # declares the three tiers as `make <target>`
 README.md
 .nvmrc                       # Node 24.18.0
@@ -302,12 +468,25 @@ backend/
       coingecko.py           # one-year crypto cross-check
       fred.py                # FRED, keyless CSV or keyed JSON
       bundled.py             # the committed offline dataset, checksum-verified
+    analysis/
+      __init__.py            # the package's public surface (no CLI import)
+      settings.py            # SeriesMeta, SeriesView, AnalysisResult, the closed Key literal
+      series.py              # PriceSeries, build_series, the yield guard, warning vocabulary
+      adjust.py              # deflate, rebase, moving_average, smooth, to_usd
+      reference.py           # load_cpi, load_fx over the committed reference data
+      episodes.py            # drawdown, underwater curve, both crash definitions
+      peaks.py               # all-time high and age, rolling N-year highs and lows
+      metrics.py             # the eighteen statistics of the block
+      correlation.py         # align, correlation matrix, combined crash timeline
+      cli.py                 # `analyze` subcommand and its renderers
     data/
       registry.yaml          # the 21 tracked series
       reference/             # committed offline bundle: manifest.json, demo/*.csv.gz, CPI CSV
+      reference/fx/          # committed EUR/GBP/JPY rates, USD per one foreign unit
   scripts/
     build_reference_data.py  # rebuilds the bundle; the one networked code path
   tests/                     # unit and integration tests; all offline
+    test_analysis_end_to_end.py  # the phase acceptance run over the committed bundle
 frontend/
   package.json               # scripts: dev, build, typecheck, lint, test
   package-lock.json          # committed

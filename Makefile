@@ -27,11 +27,17 @@ UV_STAMP := backend/.venv/pyvenv.cfg
 NPM_STAMP := frontend/node_modules/.package-lock.json
 ENV_STAMPS := $(UV_STAMP) $(NPM_STAMP)
 
-.PHONY: setup build run typecheck lint test ingest ingest-full health offline-ingest
+.PHONY: setup build run typecheck lint test ingest ingest-full health offline-ingest analysis
 
 # Extra flags for the refresh targets, empty by default: `INGEST_FLAGS="--only gold" make
 # ingest`, or `make ingest INGEST_FLAGS="--db /tmp/scratch.db"`.
 INGEST_FLAGS ?=
+
+# Extra flags for `make analysis`. This variable exists because make swallows the CLI's own
+# `--only`: `make analysis --only sp500` is parsed by make and dies with
+# `unrecognized option '--only'` before the recipe runs. `ANALYSIS_FLAGS="--only sp500" make
+# analysis` is the spelling that works, and it is the same house pattern as INGEST_FLAGS.
+ANALYSIS_FLAGS ?=
 
 # Install both environments from their committed lockfiles. Idempotent: the work is in
 # the two stamp rules below, so a second `make setup` does nothing.
@@ -109,3 +115,12 @@ health: | $(ENV_STAMPS)
 # HTTP client constructed at all. `OFFLINE=1 make ingest` is the same run by environment.
 offline-ingest: | $(ENV_STAMPS)
 	$(UV_RUN) python -m app.ingest.cli refresh --offline
+
+# Statistics and crash episodes for one stored series, read off the database `make ingest`
+# filled. Read-only, so it opens the database and never creates a schema: before the first
+# ingest it exits 2 naming `make ingest`, like `make health` does.
+#
+# `--only` is required by the CLI and must travel through ANALYSIS_FLAGS, not after the target
+# name (see the comment on that variable): `ANALYSIS_FLAGS="--only sp500" make analysis`.
+analysis: | $(ENV_STAMPS)
+	$(UV_RUN) python -m app.analysis.cli analyze $(ANALYSIS_FLAGS)
