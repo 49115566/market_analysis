@@ -129,6 +129,7 @@ export function Shell() {
             <TabBody
               market={market}
               tab={tab}
+              search={search}
               pathname={route.kind === 'unknown' ? route.pathname : null}
             />
           </>
@@ -143,6 +144,8 @@ export function Shell() {
 interface TabBodyProps {
   readonly market: MarketRow | null
   readonly tab: 'overview' | PlaceholderTabId
+  /** The route's query string, forwarded to the one tab that owns a view. */
+  readonly search: string
   /** The unknown route's own pathname, when the route was not a market URL at all. */
   readonly pathname: string | null
 }
@@ -154,7 +157,7 @@ interface TabBodyProps {
  * rail is still there, so the reader can see which market they meant. An `unknown` pathname gets
  * the same panel, naming the path it was asked for.
  */
-function TabBody({ market, tab, pathname }: TabBodyProps) {
+function TabBody({ market, tab, search, pathname }: TabBodyProps) {
   if (market === null) {
     return (
       <p role="alert" style={alertStyle}>
@@ -170,7 +173,7 @@ function TabBody({ market, tab, pathname }: TabBodyProps) {
     )
   }
   return tab === 'overview' ? (
-    <OverviewTab market={market} />
+    <OverviewTab market={market} search={search} />
   ) : (
     <PlaceholderTab tab={tab} />
   )

@@ -1,8 +1,14 @@
 // The shell, the rail, the sparkline and the tab strip — one file, because none of these is
 // interesting alone: the rail needs the payload, the row needs the route and the strip needs both.
 //
+// Since milestone 8 the Overview tab also fetches: one series, one stats read, one episodes read
+// (with `both=true`) and one settings read for the market it is showing. This file's stub therefore
+// answers six routes rather than two — the same fixtures the rest of the suite uses — and the
+// assertions that used to say "Overview asks for nothing" now say the opposite, which is the whole
+// point of the milestone.
+//
 // Everything here is offline. `fetch` is replaced by a router-shaped stub serving the committed
-// `markets.json` fixture and a tiny hand-written series body, because:
+// fixtures and a tiny hand-written series body, because:
 //
 //   * jsdom would otherwise attempt a real relative request, which `client.ts` faithfully turns into
 //     a `network` failure that the shell renders as an alert — a confusing way for a test to fail;
@@ -23,7 +29,11 @@ import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-li
 
 import type { MarketRow, SeriesHealthRow } from '../api/types'
 import { FLAGS } from '../api/types'
+import episodesFixture from '../api/__fixtures__/episodes_sp500.json'
 import marketsFixture from '../api/__fixtures__/markets.json'
+import seriesFixture from '../api/__fixtures__/series_sp500.json'
+import settingsFixture from '../api/__fixtures__/settings.json'
+import statsFixture from '../api/__fixtures__/stats_sp500.json'
 import App from '../App'
 import {
   ASSET_CLASS_LABELS,
@@ -85,7 +95,23 @@ interface StubOptions {
 }
 
 /**
- * Replace `fetch` with a stub that answers the two routes the shell uses.
+ * The analysis bodies the Overview tab reads.
+ *
+ * The committed fixtures rather than hand-written minimal objects: the tab parses `first_level`,
+ * `moving_average_level` and `warnings` for its readout, and a stub that omitted a field would make
+ * a correct component render `undefined` and fail for the wrong reason.
+ */
+const STATS_BODY = statsFixture
+const EPISODES_BODY = episodesFixture
+const SETTINGS_BODY = settingsFixture
+
+/** Whether a `/series` URL is a rail sparkline: they are the ones that carry a window. */
+function isSparkline(url: string): boolean {
+  return url.includes('/series') && url.includes('start=')
+}
+
+/**
+ * Replace `fetch` with a stub that answers every route the shell and its live tab use.
  *
  * Routing on the URL rather than on call order keeps each test's assertions about *what was asked*
  * rather than about how many times something was asked — which is the property that matters for the
@@ -113,8 +139,16 @@ function stubApi(options: StubOptions = {}): ApiStub {
       if (options.seriesFailure === true) {
         return Promise.resolve(jsonResponse({ detail: 'this series cannot be analysed' }, 409))
       }
-      return Promise.resolve(jsonResponse(SERIES_BODY))
+      // The live curve is the recorded full history; a rail sparkline gets the tiny body above, so
+      // a test asserting a sparkline's own URL never has to parse 24 833 points.
+      return Promise.resolve(jsonResponse(isSparkline(url) ? SERIES_BODY : seriesFixture))
     }
+
+    if (/^\/api\/markets\/[^/?]+\/stats/.test(url)) return Promise.resolve(jsonResponse(STATS_BODY))
+    if (/^\/api\/markets\/[^/?]+\/episodes/.test(url)) {
+      return Promise.resolve(jsonResponse(EPISODES_BODY))
+    }
+    if (url.startsWith('/api/settings')) return Promise.resolve(jsonResponse(SETTINGS_BODY))
 
     return Promise.resolve(jsonResponse({ detail: `no stub for ${url}` }, 404))
   })
@@ -445,11 +479,12 @@ describe('the sparkline request discipline', () => {
   it('asks once per analysable row and no more', async () => {
     const stub = stubApi()
     await renderShell()
-    // 21 rows, one of which is a yield: twenty sparklines.
+    // 21 rows, one of which is a yield: twenty sparklines. The windowed URLs are the sparklines —
+    // the Overview tab's own curve has no window, and is asserted separately.
     await waitFor(() => {
-      expect(stub.seriesRequests).toHaveLength(20)
+      expect(stub.seriesRequests.filter(isSparkline)).toHaveLength(20)
     })
-    expect(new Set(stub.seriesRequests).size).toBe(20)
+    expect(new Set(stub.seriesRequests.filter(isSparkline)).size).toBe(20)
   })
 
   it('leaves the row intact when its sparkline fails', async () => {
@@ -552,17 +587,33 @@ describe('the four placeholder tabs', () => {
 })
 
 describe('the overview tab', () => {
-  it('states the market from the payload without a second request', async () => {
+  it('states the market from the payload and asks for its own analysis', async () => {
     const stub = stubApi()
     window.history.replaceState(null, '', '/markets/gold/overview')
     await renderShell()
 
     expect(await screen.findByRole('heading', { level: 2, name: 'Gold' })).toBeInTheDocument()
     expect(screen.getByText(ROWS.find((row) => row.id === 'gold')?.note ?? '')).toBeInTheDocument()
-    // Its own requests are sparklines only: no `/gold/stats`, no `/gold/episodes`.
-    expect(stub.requests.filter((url) => url.includes('/gold/') && !url.includes('/series'))).toEqual(
-      [],
-    )
+    // Milestone 8 inverted this assertion on purpose: the tab is no longer a paragraph about the
+    // registry row. It asks for the curve, the statistics, the episodes under both definitions, and
+    // the crash default its slider needs — all for the market it is showing, and no other.
+    await waitFor(() => {
+      expect(stub.requests).toContain('/api/markets/gold/stats')
+    })
+    expect(stub.requests).toContain('/api/markets/gold/episodes?both=true')
+    expect(stub.requests).toContain('/api/markets/gold/series')
+    expect(stub.requests).toContain('/api/settings?market=gold')
+    expect(stub.requests.some((url) => url.includes('/sp500/') && url.includes('stats'))).toBe(false)
+  })
+
+  it('draws the chart and the control bar for an analysable market', async () => {
+    stubApi()
+    window.history.replaceState(null, '', '/markets/gold/overview')
+    await renderShell()
+
+    expect(await screen.findByRole('img', { name: 'Gold chart' })).toBeInTheDocument()
+    expect(screen.getByRole('group', { name: 'Time window' })).toBeInTheDocument()
+    expect(screen.getByLabelText('From')).toBeInTheDocument()
   })
 
   it('states the yield caveat on the context series rather than pretending it is a price', async () => {
