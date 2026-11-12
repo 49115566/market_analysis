@@ -1,0 +1,649 @@
+// The shell, the rail, the sparkline and the tab strip — one file, because none of these is
+// interesting alone: the rail needs the payload, the row needs the route and the strip needs both.
+//
+// Everything here is offline. `fetch` is replaced by a router-shaped stub serving the committed
+// `markets.json` fixture and a tiny hand-written series body, because:
+//
+//   * jsdom would otherwise attempt a real relative request, which `client.ts` faithfully turns into
+//     a `network` failure that the shell renders as an alert — a confusing way for a test to fail;
+//   * the rail fetches one sparkline per analysable row, so the stub is also the thing that proves
+//     *which* rows asked at all. That is the plan's R2 discipline: yield and never-ingested rows must
+//     request nothing.
+//
+// Harness facts this file carries itself (`vite.config.ts` sets no `test.globals`, no
+// `restoreMocks`):
+//
+//   * `afterEach(cleanup)`, or the second render finds two trees;
+//   * `window.history.replaceState(null, '', '/')`, because jsdom's location persists across tests
+//     in a file and a test that navigates would otherwise set the next test's starting route;
+//   * `vi.unstubAllGlobals()`, to put the real `fetch` back.
+
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
+
+import type { MarketRow, SeriesHealthRow } from '../api/types'
+import { FLAGS } from '../api/types'
+import marketsFixture from '../api/__fixtures__/markets.json'
+import App from '../App'
+import {
+  ASSET_CLASS_LABELS,
+  FLAG_SEVERITY,
+  PACE_BAND_LABELS,
+  YIELD_NO_PACE,
+  groupByAssetClass,
+  healthLabel,
+  rowSeverity,
+  sparklineWindow,
+  yearBefore,
+} from './LeftRail'
+import { NOT_ADVICE, notFoundMessage } from './Shell'
+import { Sparkline, sparklinePoints } from './Sparkline'
+import { TAB_LABELS, TABS } from './router'
+
+afterEach(() => {
+  cleanup()
+  vi.unstubAllGlobals()
+  window.history.replaceState(null, '', '/')
+})
+
+/** The 21 recorded rows, in registry order. */
+const ROWS = marketsFixture.markets as unknown as readonly MarketRow[]
+
+/** A `SeriesResponse`-shaped body; the sparkline reads `values` and nothing else. */
+const SERIES_BODY = {
+  meta: { id: 'sp500', name: 'S&P 500', asset_class: 'equity', measure: 'price', currency: 'USD' },
+  view: {},
+  warnings: [],
+  thresholds: null,
+  dates: ['2025-11-10', '2026-05-10', '2026-11-10'],
+  values: [100, 90, 120],
+  basis: 'price',
+  source_span: ['2025-11-10', '2026-11-10'],
+}
+
+interface ApiStub {
+  /** Every URL requested, in order. */
+  readonly requests: string[]
+  /** Just the `/series` requests, which is what the sparkline discipline is asserted on. */
+  readonly seriesRequests: string[]
+}
+
+/** A JSON `Response`, at module scope so `stubApi` does not rebuild it on every call. */
+function jsonResponse(body: unknown, status = 200): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { 'Content-Type': 'application/json' },
+  })
+}
+
+interface StubOptions {
+  readonly rows?: readonly MarketRow[]
+  /** Answer `/api/markets` with a refusal instead of a payload. */
+  readonly marketsFailure?: { readonly status: number; readonly detail: string }
+  /** Answer every `/series` request with the shape a yield series gets: a 409. */
+  readonly seriesFailure?: boolean
+}
+
+/**
+ * Replace `fetch` with a stub that answers the two routes the shell uses.
+ *
+ * Routing on the URL rather than on call order keeps each test's assertions about *what was asked*
+ * rather than about how many times something was asked — which is the property that matters for the
+ * rail's twenty-one rows.
+ */
+function stubApi(options: StubOptions = {}): ApiStub {
+  const rows = options.rows ?? ROWS
+  const requests: string[] = []
+  const seriesRequests: string[] = []
+
+  vi.stubGlobal('fetch', (input: RequestInfo | URL) => {
+    const url = String(input)
+    requests.push(url)
+
+    if (url === '/api/markets') {
+      if (options.marketsFailure !== undefined) {
+        const failure = options.marketsFailure
+        return Promise.resolve(jsonResponse({ detail: failure.detail }, failure.status))
+      }
+      return Promise.resolve(jsonResponse({ markets: rows }))
+    }
+
+    if (/^\/api\/markets\/[^/?]+\/series/.test(url)) {
+      seriesRequests.push(url)
+      if (options.seriesFailure === true) {
+        return Promise.resolve(jsonResponse({ detail: 'this series cannot be analysed' }, 409))
+      }
+      return Promise.resolve(jsonResponse(SERIES_BODY))
+    }
+
+    return Promise.resolve(jsonResponse({ detail: `no stub for ${url}` }, 404))
+  })
+
+  return { requests, seriesRequests }
+}
+
+/** Render the shell and wait for the rail, which exists only once the payload has landed. */
+async function renderShell(): Promise<void> {
+  render(<App />)
+  await screen.findByRole('navigation', { name: 'Markets' })
+  await screen.findByRole('link', { name: 'S&P 500' })
+}
+
+/** The rail's links, in DOM order. */
+function railLinks(): HTMLElement[] {
+  return within(screen.getByRole('navigation', { name: 'Markets' })).getAllByRole('link')
+}
+
+/**
+ * The main pane.
+ *
+ * Needed because the rail's group headings are `h2`s too, so a bare `getByRole('heading', {level:
+ * 2})` finds seven of them plus the tab panel's — and the failure reads as a duplicate-heading bug
+ * rather than as a query that was not scoped.
+ */
+function mainPane(): HTMLElement {
+  return screen.getByRole('main')
+}
+
+/** A fixture row with fields overridden, for the states no recorded row is in. */
+function rowWith(overrides: Partial<MarketRow>): MarketRow {
+  return { ...ROWS[0], ...overrides }
+}
+
+/** A health row for a series that landed, so a constructed market can carry one. */
+const LANDED_HEALTH: SeriesHealthRow = {
+  slug: 'probe',
+  name: 'Probe',
+  source: 'bundled',
+  rows: 500,
+  first: '2025-11-10',
+  last: '2026-11-10',
+  gap_count: 0,
+  worst_gap_days: 3,
+  basis: 'price',
+  measure: 'price',
+  currency: 'USD',
+  last_refresh_at: '2026-11-12T00:00:00Z',
+  last_refresh_status: 'ok',
+  flags: [],
+}
+
+describe('the shell frame', () => {
+  it('keeps one h1 and the not-advice footer verbatim', async () => {
+    stubApi()
+    await renderShell()
+    expect(screen.getByRole('heading', { level: 1 })).toHaveTextContent('Market Analysis')
+    expect(screen.getByText(NOT_ADVICE)).toBeInTheDocument()
+    expect(NOT_ADVICE).toBe(
+      'A mechanical summary of past behaviour — not a forecast, and not financial advice.',
+    )
+  })
+
+  it('renders a loading state before the payload lands', () => {
+    // A promise that never settles: the shell stays in its first render, which is the state a slow
+    // `/api/markets` (360–650 ms per the plan's measurement) actually shows.
+    vi.stubGlobal('fetch', () => new Promise<Response>(() => {}))
+    render(<App />)
+    expect(screen.getByRole('status')).toHaveTextContent('Loading markets')
+    expect(screen.getByRole('heading', { level: 1 })).toBeInTheDocument()
+  })
+
+  it("renders the API's own sentence when the markets read fails", async () => {
+    stubApi({ marketsFailure: { status: 409, detail: 'the database is not available' } })
+    render(<App />)
+    expect(await screen.findByRole('alert')).toHaveTextContent('the database is not available')
+    // The frame survives a failed payload: a header, a footer and no invented rows.
+    expect(screen.getByRole('heading', { level: 1 })).toBeInTheDocument()
+    expect(screen.getByText(NOT_ADVICE)).toBeInTheDocument()
+    expect(screen.queryByRole('link', { name: 'S&P 500' })).not.toBeInTheDocument()
+  })
+})
+
+describe('the left rail', () => {
+  it('lists all 21 markets, grouped by asset class in first-appearance order', async () => {
+    stubApi()
+    await renderShell()
+
+    const groups = within(screen.getByRole('navigation', { name: 'Markets' })).getAllByRole(
+      'heading',
+      { level: 2 },
+    )
+    expect(groups.map((group) => group.textContent)).toEqual([
+      'Equity',
+      'Bonds',
+      'Commodities',
+      'Real assets',
+      'Currency',
+      'Crypto',
+      'Rates',
+    ])
+    expect(railLinks()).toHaveLength(21)
+  })
+
+  it('keeps registry order inside each group', async () => {
+    stubApi()
+    await renderShell()
+    const names = railLinks().map((link) => link.textContent)
+    expect(names.slice(0, 9)).toEqual([
+      'S&P 500',
+      'Nasdaq Composite',
+      'Russell 2000',
+      'FTSE 100',
+      'DAX',
+      'Nikkei 225',
+      'Euro Stoxx 50',
+      'MSCI World (URTH)',
+      'Emerging Markets (EEM)',
+    ])
+    // The last group is the one-row context series, which is the interesting end of the list.
+    expect(names.at(-1)).toBe('10-Year Treasury Yield (context)')
+  })
+
+  it('links every row to its market on the current tab', async () => {
+    stubApi()
+    window.history.replaceState(null, '', '/markets/gold/statistics')
+    await renderShell()
+
+    const link = screen.getByRole('link', { name: 'S&P 500' })
+    expect(link).toHaveAttribute('href', '/markets/sp500/statistics')
+    expect(railLinks().map((anchor) => anchor.getAttribute('href'))).toContain(
+      '/markets/tnx/statistics',
+    )
+  })
+
+  it('marks the current market and only the current market', async () => {
+    stubApi()
+    window.history.replaceState(null, '', '/markets/gold/overview')
+    await renderShell()
+
+    expect(screen.getByRole('link', { name: 'Gold' })).toHaveAttribute('aria-current', 'page')
+    expect(screen.getByRole('link', { name: 'Silver' })).not.toHaveAttribute('aria-current')
+    expect(railLinks().filter((link) => link.getAttribute('aria-current') === 'page')).toHaveLength(
+      1,
+    )
+  })
+
+  it('renders a yield series with no pace badge and the honest label', async () => {
+    stubApi()
+    await renderShell()
+
+    // R5: `tnx` has health and appears in the rail, but every analysis route refuses it, so a badge
+    // would be a permanent error beside a permanent row.
+    expect(screen.getByText(YIELD_NO_PACE)).toBeInTheDocument()
+    expect(YIELD_NO_PACE).toBe('No buy pace: a yield is not a price')
+    const yieldRow = screen.getByRole('link', { name: '10-Year Treasury Yield (context)' })
+      .parentElement
+    expect(yieldRow).not.toBeNull()
+    expect(within(yieldRow as HTMLElement).queryByLabelText(/^Buy pace/)).not.toBeInTheDocument()
+  })
+
+  it('renders a never-ingested market as a row, not as an omission', async () => {
+    // No fixture row has `health: null`, so the state is constructed — which is exactly why this
+    // test exists: "never landed" is a visible state and not a missing row.
+    const neverLanded = rowWith({
+      id: 'probe',
+      name: 'Probe Market',
+      health: null,
+      flags: [],
+      badge: null,
+    })
+    const stub = stubApi({ rows: [neverLanded] })
+    render(<App />)
+    window.history.replaceState(null, '', '/markets/probe/overview')
+    expect(await screen.findByRole('link', { name: 'Probe Market' })).toBeInTheDocument()
+    expect(screen.getByRole('img', { name: 'Health: not ingested' })).toBeInTheDocument()
+    // A row with no stored bars has nothing to plot, so it must not ask for a series.
+    expect(stub.seriesRequests).toEqual([])
+  })
+
+  it('says "not measurable" for a badge with no band, which is not the same as no badge', async () => {
+    const unmeasured = rowWith({
+      id: 'probe',
+      name: 'Probe Market',
+      health: LANDED_HEALTH,
+      flags: [],
+      badge: { band: null, score: null, as_of: null },
+    })
+    stubApi({ rows: [unmeasured] })
+    window.history.replaceState(null, '', '/markets/probe/overview')
+    render(<App />)
+    expect(await screen.findByText('not measurable')).toBeInTheDocument()
+  })
+
+  it('labels a pace badge with its band, score and read date', async () => {
+    // The recorded `sp500` badge is the bottom band with a zero score, read on 2026-11-10.
+    stubApi({ rows: [rowWith({ health: LANDED_HEALTH, flags: [] })] })
+    window.history.replaceState(null, '', '/markets/sp500/overview')
+    render(<App />)
+    const badge = await screen.findByRole('img', { name: /^Buy pace:/ })
+    expect(badge).toHaveAccessibleName('Buy pace: very slow (score 0.00), as of 10 Nov 2026')
+    expect(badge).toHaveTextContent(PACE_BAND_LABELS.very_slow)
+  })
+
+  it('gives a constructible row a humanised label for an asset class it does not know', async () => {
+    const exotic = rowWith({ id: 'probe', name: 'Probe Market', asset_class: 'fine_art' })
+    stubApi({ rows: [exotic] })
+    render(<App />)
+    expect(await screen.findByRole('heading', { level: 2, name: 'fine art' })).toBeInTheDocument()
+    expect(ASSET_CLASS_LABELS['fine_art']).toBeUndefined()
+  })
+})
+
+describe('the health dot and the flag table', () => {
+  it('grades every one of the thirteen flags', () => {
+    // Totality is what stops a flag added on the wire rendering as an unmarked dot.
+    expect(FLAGS).toHaveLength(13)
+    for (const flag of FLAGS) {
+      expect(['ok', 'info', 'warning', 'problem']).toContain(FLAG_SEVERITY[flag])
+    }
+    expect(Object.keys(FLAG_SEVERITY)).toHaveLength(13)
+  })
+
+  it('does not read `price_only` alone as a problem', () => {
+    const priceOnly = rowWith({ flags: ['price_only'], health: LANDED_HEALTH })
+    expect(rowSeverity(priceOnly)).toBe('info')
+    expect(healthLabel(priceOnly)).toBe('Health: 1 note: price only')
+  })
+
+  it('folds a row to its worst flag and names them all', () => {
+    const sp500 = ROWS[0]
+    expect(sp500.flags).toEqual(['long_gap', 'price_only'])
+    expect(rowSeverity(sp500)).toBe('warning')
+    expect(healthLabel(sp500)).toBe('Health: 2 warnings: long gap, price only')
+  })
+
+  it('calls a clean row good and a bad row a problem', () => {
+    expect(healthLabel(rowWith({ flags: [] }))).toBe('Health: good')
+    expect(healthLabel(rowWith({ flags: ['duplicate_dates'] }))).toBe(
+      'Health: 1 problem: duplicate dates',
+    )
+  })
+
+  it('treats a flag it has never heard of as a warning rather than ignoring it', () => {
+    const drifted = rowWith({ flags: ['a_flag_from_a_later_phase'] })
+    expect(rowSeverity(drifted)).toBe('warning')
+    expect(healthLabel(drifted)).toBe('Health: 1 warning: a flag from a later phase')
+  })
+})
+
+describe('the sparkline', () => {
+  it('splits a hole into two segments instead of drawing through it', () => {
+    const { segments, count } = sparklinePoints([1, 2, null, 3, 4], 64, 18)
+    expect(count).toBe(4)
+    expect(segments).toHaveLength(2)
+    expect(segments[0]).toHaveLength(2)
+    expect(segments[1]).toHaveLength(2)
+    // The right-hand segment starts at index 3 of 5, not where the left one left off.
+    expect(segments[1][0][0]).toBeCloseTo(1 + (3 / 4) * 62, 5)
+  })
+
+  it('draws a flat series through the middle, with no NaN', () => {
+    const { segments } = sparklinePoints([5, 5, 5], 64, 18)
+    expect(segments).toHaveLength(1)
+    for (const [, y] of segments[0]) expect(y).toBeCloseTo(9, 5)
+  })
+
+  it('draws nothing for fewer than two finite values', () => {
+    for (const values of [[], [1], [null, 3], [null, null]]) {
+      const geometry = sparklinePoints(values, 64, 18)
+      expect(geometry.segments).toEqual([])
+    }
+  })
+
+  it('keeps every coordinate finite and inside the box', () => {
+    const values = [0, -1e6, 3.5, null, 1e9, -0.5, 2]
+    for (const segment of sparklinePoints(values, 64, 18).segments) {
+      for (const [x, y] of segment) {
+        expect(Number.isFinite(x)).toBe(true)
+        expect(Number.isFinite(y)).toBe(true)
+        expect(x).toBeGreaterThanOrEqual(0)
+        expect(x).toBeLessThanOrEqual(64)
+        expect(y).toBeGreaterThanOrEqual(0)
+        expect(y).toBeLessThanOrEqual(18)
+      }
+    }
+  })
+
+  it('renders nothing at all for a single value', () => {
+    const { container } = render(<Sparkline values={[1]} />)
+    expect(container.querySelector('svg')).toBeNull()
+  })
+
+  it('renders one polyline per segment, hidden from assistive technology', () => {
+    const { container } = render(<Sparkline values={[1, 2, null, 3, 4]} />)
+    const svg = container.querySelector('svg')
+    expect(svg).not.toBeNull()
+    expect(svg).toHaveAttribute('aria-hidden', 'true')
+    expect(container.querySelectorAll('polyline')).toHaveLength(2)
+  })
+})
+
+describe('the sparkline request discipline', () => {
+  it('asks for a one-year window ending at the series own last observation', async () => {
+    const stub = stubApi()
+    await renderShell()
+
+    // `sp500`'s last stored observation is 2026-11-10, so the window is data-derived, never the
+    // wall clock — which is what keeps this assertion from being a time bomb.
+    expect(sparklineWindow(ROWS[0])).toEqual({ start: '2025-11-10', end: '2026-11-10' })
+    await waitFor(() => {
+      expect(stub.seriesRequests).toContain(
+        '/api/markets/sp500/series?start=2025-11-10&end=2026-11-10',
+      )
+    })
+  })
+
+  it('asks nothing for a yield series', async () => {
+    const stub = stubApi()
+    await renderShell()
+    await waitFor(() => {
+      expect(stub.seriesRequests.length).toBeGreaterThan(0)
+    })
+    expect(stub.seriesRequests.some((url) => url.includes('/tnx/'))).toBe(false)
+  })
+
+  it('asks once per analysable row and no more', async () => {
+    const stub = stubApi()
+    await renderShell()
+    // 21 rows, one of which is a yield: twenty sparklines.
+    await waitFor(() => {
+      expect(stub.seriesRequests).toHaveLength(20)
+    })
+    expect(new Set(stub.seriesRequests).size).toBe(20)
+  })
+
+  it('leaves the row intact when its sparkline fails', async () => {
+    stubApi({ seriesFailure: true })
+    await renderShell()
+    await waitFor(() => {
+      expect(screen.getByRole('link', { name: 'S&P 500' })).toBeInTheDocument()
+    })
+    // A failed curve is decoration missing, not an error state: no alert, and the row keeps its
+    // name, dot and badge.
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+    const sp500Row = screen.getByRole('link', { name: 'S&P 500' }).parentElement as HTMLElement
+    expect(within(sp500Row).getByRole('img', { name: /^Health: 2 warnings/ })).toBeInTheDocument()
+  })
+})
+
+describe('the year-before helper', () => {
+  it('subtracts one calendar year', () => {
+    expect(yearBefore('2026-11-10')).toBe('2025-11-10')
+  })
+
+  it('clamps 29 February to 28 February rather than rolling into March', () => {
+    expect(yearBefore('2024-02-29')).toBe('2023-02-28')
+    expect(yearBefore('2028-02-29')).toBe('2027-02-28')
+  })
+})
+
+describe('the tab strip', () => {
+  it('renders the five tabs with their labels and marks the current one', async () => {
+    stubApi()
+    window.history.replaceState(null, '', '/markets/gold/statistics')
+    await renderShell()
+
+    const strip = within(screen.getByRole('navigation', { name: 'Market tabs' }))
+    expect(strip.getAllByRole('link').map((link) => link.textContent)).toEqual([
+      'Overview',
+      'Peaks & crashes',
+      'Statistics',
+      'Backtest',
+      'Data & quality',
+    ])
+    expect(TABS.map((tab) => TAB_LABELS[tab])).toEqual(
+      strip.getAllByRole('link').map((link) => link.textContent),
+    )
+    expect(strip.getByRole('link', { name: 'Statistics' })).toHaveAttribute(
+      'aria-current',
+      'page',
+    )
+    expect(strip.getAllByRole('link', { name: 'Overview' })).toHaveLength(1)
+    expect(strip.getByRole('link', { name: 'Overview' })).not.toHaveAttribute('aria-current')
+  })
+
+  it('carries the view query across a tab switch', async () => {
+    stubApi()
+    window.history.replaceState(null, '', '/markets/gold/statistics?moving_average=200')
+    await renderShell()
+
+    const strip = within(screen.getByRole('navigation', { name: 'Market tabs' }))
+    expect(strip.getByRole('link', { name: 'Backtest' })).toHaveAttribute(
+      'href',
+      '/markets/gold/backtest?moving_average=200',
+    )
+    // The rail keeps it too, so switching market does not drop the view either.
+    expect(screen.getByRole('link', { name: 'Silver' })).toHaveAttribute(
+      'href',
+      '/markets/silver/statistics?moving_average=200',
+    )
+  })
+
+  it('switches the main pane when a tab is clicked, without a reload', async () => {
+    stubApi()
+    await renderShell()
+    const strip = within(screen.getByRole('navigation', { name: 'Market tabs' }))
+
+    fireEvent.click(strip.getByRole('link', { name: 'Backtest' }))
+
+    expect(await screen.findByRole('heading', { level: 2, name: 'Backtest' })).toBeInTheDocument()
+    expect(window.location.pathname).toBe('/markets/sp500/backtest')
+  })
+})
+
+describe('the four placeholder tabs', () => {
+  it.each(['peaks', 'statistics', 'backtest', 'data-quality'] as const)(
+    'names %s and says what it will hold',
+    async (tab) => {
+      stubApi()
+      window.history.replaceState(null, '', `/markets/gold/${tab}`)
+      await renderShell()
+
+      expect(
+        await screen.findByRole('heading', { level: 2, name: TAB_LABELS[tab] }),
+      ).toBeInTheDocument()
+      const note = screen.getByRole('status')
+      expect(note.textContent).toContain('Phase 7 builds it.')
+      // No fake numbers and no empty chart frame.
+      expect(document.querySelector('svg[role="presentation"]')).not.toBeNull()
+      expect(screen.queryByRole('table')).not.toBeInTheDocument()
+    },
+  )
+})
+
+describe('the overview tab', () => {
+  it('states the market from the payload without a second request', async () => {
+    const stub = stubApi()
+    window.history.replaceState(null, '', '/markets/gold/overview')
+    await renderShell()
+
+    expect(await screen.findByRole('heading', { level: 2, name: 'Gold' })).toBeInTheDocument()
+    expect(screen.getByText(ROWS.find((row) => row.id === 'gold')?.note ?? '')).toBeInTheDocument()
+    // Its own requests are sparklines only: no `/gold/stats`, no `/gold/episodes`.
+    expect(stub.requests.filter((url) => url.includes('/gold/') && !url.includes('/series'))).toEqual(
+      [],
+    )
+  })
+
+  it('states the yield caveat on the context series rather than pretending it is a price', async () => {
+    stubApi()
+    window.history.replaceState(null, '', '/markets/tnx/overview')
+    await renderShell()
+
+    expect(within(mainPane()).getByRole('heading', { level: 2 })).toHaveTextContent(
+      '10-Year Treasury Yield (context)',
+    )
+    expect(within(mainPane()).getByRole('note')).toHaveTextContent(
+      'This is a yield, not a price',
+    )
+  })
+})
+
+describe('the root redirect', () => {
+  it('replaces / with the first curated market, without pushing a history entry', async () => {
+    stubApi()
+    const before = window.history.length
+    render(<App />)
+
+    await waitFor(() => {
+      expect(window.location.pathname).toBe('/markets/sp500/overview')
+    })
+    await screen.findByRole('link', { name: 'S&P 500' })
+    expect(window.history.length).toBe(before)
+    expect(screen.getByRole('link', { name: 'S&P 500' })).toHaveAttribute('aria-current', 'page')
+    expect(within(mainPane()).getByRole('heading', { level: 2 })).toHaveTextContent('S&P 500')
+  })
+
+  it('does not redirect before the payload lands', async () => {
+    vi.stubGlobal('fetch', () => new Promise<Response>(() => {}))
+    render(<App />)
+    // An early redirect would spell `/markets/undefined/overview`; the loading state is the proof
+    // that the first market is read from the payload and not guessed.
+    expect(window.location.pathname).toBe('/')
+    expect(screen.getByRole('status')).toHaveTextContent('Loading markets')
+  })
+})
+
+describe('routes this app does not have', () => {
+  it('shows a not-found panel for an unknown market and keeps the rail', async () => {
+    stubApi()
+    window.history.replaceState(null, '', '/markets/no_such_market/overview')
+    await renderShell()
+
+    expect(screen.getByRole('alert')).toHaveTextContent(
+      notFoundMessage('/markets/no_such_market/overview'),
+    )
+    expect(railLinks()).toHaveLength(21)
+    // A typo must not bounce the reader somewhere they did not ask for.
+    expect(window.location.pathname).toBe('/markets/no_such_market/overview')
+  })
+
+  it('shows a not-found panel for a path that is not a market at all', async () => {
+    stubApi()
+    window.history.replaceState(null, '', '/settings')
+    await renderShell()
+
+    expect(screen.getByRole('alert')).toHaveTextContent(notFoundMessage('/settings'))
+    expect(screen.queryByRole('navigation', { name: 'Market tabs' })).not.toBeInTheDocument()
+  })
+})
+
+describe('the rail helpers', () => {
+  it('groups in first-appearance order and keeps within-group order', () => {
+    const groups = groupByAssetClass(ROWS)
+    expect(groups.map((group) => group.assetClass)).toEqual([
+      'equity',
+      'bond',
+      'commodity',
+      'real_asset',
+      'currency',
+      'crypto',
+      'rate',
+    ])
+    expect(groups.map((group) => group.markets.length)).toEqual([9, 3, 4, 1, 1, 2, 1])
+    expect(groups[0].markets.map((market) => market.id).slice(0, 2)).toEqual([
+      'sp500',
+      'nasdaq_composite',
+    ])
+  })
+})
