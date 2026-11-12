@@ -72,7 +72,9 @@ def test_api_route_survives_catch_all(client: TestClient) -> None:
     response = client.get("/api/health")
 
     assert response.status_code == 200
-    assert response.json() == {"status": "ok"}
+    # The field, not the whole body: the payload gained as_of/stale/counts when the route became a
+    # real report, and this test exists to prove the catch-all did not swallow the API route.
+    assert response.json()["status"] == "ok"
 
 
 def test_unknown_api_path_is_not_the_shell(client: TestClient) -> None:
