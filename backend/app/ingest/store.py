@@ -1,7 +1,12 @@
-"""Typed, idempotent persistence: observations, health, flags and refresh runs.
+"""Typed, idempotent persistence: observations, health, flags, runs and rule thresholds.
 
 Every raw ``sqlite3`` statement about market data lives here so ``app.db`` stays mechanism
 and callers get dataclasses with real types instead of ``sqlite3.Row``.
+
+The threshold functions store a name and a float and know nothing about what either means:
+which names exist, what range a value may take and what a threshold decides are the analysis
+layer's questions, and this module must not import them. In particular a value is *not*
+validated here beyond being a finite real, so a caller has to validate before persisting.
 """
 
 from __future__ import annotations
@@ -12,8 +17,15 @@ import sqlite3
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from decimal import Decimal
+from typing import Literal
 
 from app.db import transaction
+
+# The two scopes a stored threshold can live in, as the store spells them. This is the
+# persistence vocabulary, not the rule vocabulary: ``global`` is a row with no series id and
+# ``market`` is a row naming one, which is exactly what the two partial indexes in
+# ``db.SCHEMA_V2`` make a constraint rather than a convention.
+ThresholdScope = Literal["global", "market"]
 
 # SQLite stores infinities happily and rejects NaN with a misleading NOT NULL error, so
 # finiteness is enforced here, in Python, where the error can say what actually happened.
@@ -60,6 +72,22 @@ class RefreshRun:
     series_ok: int
     series_failed: int
     note: str | None
+
+
+@dataclass(frozen=True)
+class RuleThreshold:
+    """One stored threshold value; ``series_id is None`` is the global default.
+
+    ``name`` is a plain string rather than the analysis layer's closed literal, because this
+    module deliberately knows no rule names: a value read out of the table is resolved
+    against the vocabulary by the caller, and an unknown name stored by an older or newer
+    build is reported there instead of being hidden here.
+    """
+
+    series_id: str | None
+    name: str
+    value: float
+    updated_at: dt.datetime
 
 
 _UPSERT_OBSERVATION = """
@@ -331,6 +359,172 @@ def open_runs(conn: sqlite3.Connection) -> Sequence[RefreshRun]:
         "SELECT id FROM refresh_runs WHERE finished_at IS NULL ORDER BY id"
     ).fetchall()
     return [run for run in (read_run(conn, int(row["id"])) for row in rows) if run is not None]
+
+
+# Keyed on the partial index each scope owns, so an upsert can never fall through to the
+# other scope: the conflict target names the WHERE clause that defines the key, which is what
+# makes "one global row per name" and "one row per (market, name)" separate constraints.
+_UPSERT_GLOBAL_THRESHOLD = """
+INSERT INTO rule_threshold (series_id, name, value, updated_at)
+VALUES (NULL, ?, ?, ?)
+ON CONFLICT (name) WHERE series_id IS NULL DO UPDATE SET
+    value = excluded.value,
+    updated_at = excluded.updated_at
+"""
+
+_UPSERT_MARKET_THRESHOLD = """
+INSERT INTO rule_threshold (series_id, name, value, updated_at)
+VALUES (?, ?, ?, ?)
+ON CONFLICT (series_id, name) WHERE series_id IS NOT NULL DO UPDATE SET
+    value = excluded.value,
+    updated_at = excluded.updated_at
+"""
+
+
+def has_rule_threshold_table(conn: sqlite3.Connection) -> bool:
+    """Return whether this database has the ``rule_threshold`` table at all.
+
+    An explicit ``sqlite_master`` lookup rather than a ``try``/``except OperationalError``:
+    a v1 database predates the table and must read as "everything at its default", while a
+    genuinely corrupt one must still raise. The two are different facts and only a catalog
+    query can tell them apart.
+    """
+    row = conn.execute(
+        "SELECT count(*) AS n FROM sqlite_master WHERE type = 'table' AND name = ?",
+        ("rule_threshold",),
+    ).fetchone()
+    return row is not None and int(row["n"]) == 1
+
+
+def read_rule_thresholds(
+    conn: sqlite3.Connection, series_id: str | None
+) -> dict[ThresholdScope, dict[str, float]]:
+    """Return the stored overrides for one market, split into the two scopes.
+
+    ``series_id`` is the market being read; its own rows go under ``market`` and the rows
+    with no series id go under ``global``, which is the precedence order ``resolve`` applies.
+    ``series_id=None`` reads the global scope alone, so a caller that has no market in hand
+    still gets an answer.
+
+    A database without the table — a v1 file that ``analyze`` opened read-only — returns two
+    empty mappings instead of raising, which makes every threshold fall back to its module
+    default. Neither mapping is ever ``None``, so callers need no nullable check.
+    """
+    empty: dict[ThresholdScope, dict[str, float]] = {"global": {}, "market": {}}
+    if not has_rule_threshold_table(conn):
+        return empty
+    rows = conn.execute(
+        """
+        SELECT series_id, name, value
+          FROM rule_threshold
+         WHERE series_id IS NULL OR series_id = ?
+         ORDER BY name
+        """,
+        (series_id,),
+    )
+    result: dict[ThresholdScope, dict[str, float]] = {"global": {}, "market": {}}
+    for row in rows:
+        # ``series_id`` NULL is the global scope; anything else the query returned is this
+        # market's own row, because the WHERE clause admits no third possibility.
+        scope: ThresholdScope = "global" if row["series_id"] is None else "market"
+        result[scope][str(row["name"])] = float(row["value"])
+    return result
+
+
+def read_rule_threshold_rows(
+    conn: sqlite3.Connection, series_id: str | None
+) -> list[RuleThreshold]:
+    """Return the stored rows as :class:`RuleThreshold` values, global scope first.
+
+    ``read_rule_thresholds`` answers "what are the values, by scope", which is what resolving
+    a threshold needs; this answers "which rows exist, set when, in which scope", which is
+    what a settings screen shows and what ``RuleThreshold`` exists to type. A v1 database
+    likewise reads as an empty list.
+    """
+    if not has_rule_threshold_table(conn):
+        return []
+    rows = conn.execute(
+        """
+        SELECT series_id, name, value, updated_at
+          FROM rule_threshold
+         WHERE series_id IS NULL OR series_id = ?
+         ORDER BY series_id IS NULL DESC, name
+        """,
+        (series_id,),
+    )
+    return [
+        RuleThreshold(
+            series_id=None if row["series_id"] is None else str(row["series_id"]),
+            name=str(row["name"]),
+            value=float(row["value"]),
+            updated_at=_from_iso_dt(str(row["updated_at"])),
+        )
+        for row in rows
+    ]
+
+
+def upsert_rule_threshold(
+    conn: sqlite3.Connection,
+    *,
+    series_id: str | None,
+    name: str,
+    value: Real,
+    updated_at: dt.datetime | None = None,
+) -> None:
+    """Insert or replace one threshold value in one scope.
+
+    ``series_id=None`` writes the global default and any other id writes that market's
+    override; the two coexist for the same name by construction. Setting a value twice
+    updates the stored row rather than adding a second one, which is what makes the table's
+    two partial unique indexes safe to rely on.
+
+    A market id the ``series`` table does not know is refused by the foreign key, so an
+    override can never be an orphan. ``updated_at`` defaults to now and is always rewritten,
+    so the timestamp always says when the stored value was last set.
+    """
+    number = _to_real(value, field="value")
+    stamp = dt.datetime.now(dt.UTC) if updated_at is None else updated_at
+    with transaction(conn):
+        if series_id is None:
+            conn.execute(_UPSERT_GLOBAL_THRESHOLD, (name, number, _to_iso_dt(stamp)))
+        else:
+            conn.execute(_UPSERT_MARKET_THRESHOLD, (series_id, name, number, _to_iso_dt(stamp)))
+
+
+def delete_rule_threshold(conn: sqlite3.Connection, *, series_id: str | None, name: str) -> bool:
+    """Delete one stored threshold and report whether a row actually went away.
+
+    ``True`` means an override was removed and the name now falls back to the next scope or
+    to its module default; ``False`` means there was nothing to remove, which lets a reset
+    command say "unchanged" instead of claiming an edit it did not make.
+    """
+    with transaction(conn):
+        cursor = conn.execute(
+            "DELETE FROM rule_threshold WHERE series_id IS ? AND name = ?", (series_id, name)
+        )
+        return cursor.rowcount > 0
+
+
+def reset_rule_thresholds(conn: sqlite3.Connection, *, series_id: str | None = None) -> int:
+    """Delete stored overrides and return how many rows were removed.
+
+    With no ``series_id`` every row goes, global and per-market alike: that is "reset to
+    defaults in one click", after which every threshold is the module's own default. With a
+    ``series_id`` only that market's rows go, so the market falls back to the *global* value
+    rather than skipping it — "forget this market's overrides" is not "forget the global
+    default", and the return value distinguishes the two cases for the caller.
+
+    A database without the table has no overrides to forget, so it returns 0 rather than
+    raising, matching ``read_rule_thresholds``'s v1 behaviour.
+    """
+    if not has_rule_threshold_table(conn):
+        return 0
+    with transaction(conn):
+        if series_id is None:
+            cursor = conn.execute("DELETE FROM rule_threshold")
+        else:
+            cursor = conn.execute("DELETE FROM rule_threshold WHERE series_id = ?", (series_id,))
+        return cursor.rowcount
 
 
 def _to_real(value: Real, *, field: str) -> float:
