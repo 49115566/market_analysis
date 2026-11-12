@@ -11,9 +11,10 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
 
-# Bump this and add a matching block in _migrate() when the schema changes. Phase 2 needs
+# Bump this and add a matching block in _migrate() when the schema changes. Phase 2 needed
 # one version; later phases key their changes off this integer instead of rewriting db.py.
-SCHEMA_VERSION = 1
+# Version 2 adds the rule_threshold table, so a v1 database still opens and migrates.
+SCHEMA_VERSION = 2
 
 # Five seconds is long enough for a concurrent reader to finish and short enough that a
 # genuinely stuck writer fails with "database is locked" rather than hanging a refresh.
@@ -82,6 +83,32 @@ SCHEMA_V1: tuple[str, ...] = (
     """,
 )
 
+# Version 2: the tunable rule thresholds. One table covers both scopes — a NULL series_id is
+# the global default, a non-NULL one is that market's override — because the two partial
+# unique indexes below make each scope a real constraint rather than a convention. A plain
+# UNIQUE (name) would admit one global row *per NULL*, and a plain UNIQUE (series_id, name)
+# admits many NULLs; only the WHERE clause says what the key actually is. The FK cascade is
+# deliberate: an override naming a series that is later removed disappears with it, while the
+# global row (series_id NULL) is never a dependent of anything and survives.
+SCHEMA_V2: tuple[str, ...] = (
+    """
+    CREATE TABLE rule_threshold (
+        series_id  TEXT REFERENCES series (id) ON DELETE CASCADE,
+        name       TEXT NOT NULL,
+        value      REAL NOT NULL,
+        updated_at TEXT NOT NULL
+    ) STRICT
+    """,
+    """
+    CREATE UNIQUE INDEX rule_threshold_global
+        ON rule_threshold (name) WHERE series_id IS NULL
+    """,
+    """
+    CREATE UNIQUE INDEX rule_threshold_series
+        ON rule_threshold (series_id, name) WHERE series_id IS NOT NULL
+    """,
+)
+
 # A pragma cannot take a bound parameter, so the version is interpolated from a module
 # constant that is an int and is never user input.
 SET_USER_VERSION = f"PRAGMA user_version = {SCHEMA_VERSION:d}"
@@ -130,9 +157,18 @@ def init_db(conn: sqlite3.Connection) -> None:
 
 
 def _migrate(conn: sqlite3.Connection, from_version: int) -> None:
-    """Apply every schema step after ``from_version``; called inside the transaction."""
+    """Apply every schema step after ``from_version``; called inside the transaction.
+
+    The steps are independent and each is guarded by its own integer, so a brand new
+    database (``from_version == 0``) runs all of them in order and a v1 database runs only
+    the v2 step. A failing step rolls back the tables *and* the version bump, because the
+    caller holds the whole thing in one transaction.
+    """
     if from_version < 1:
         for statement in SCHEMA_V1:
+            conn.execute(statement)
+    if from_version < 2:
+        for statement in SCHEMA_V2:
             conn.execute(statement)
 
 
