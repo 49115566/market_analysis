@@ -102,6 +102,7 @@ from app.api.deps import UnknownSeries
 from app.api.health import router as health_router
 from app.api.keys import router as keys_router
 from app.api.markets import router as markets_router
+from app.api.peaks import router as peaks_router
 from app.api.refresh import RefreshRunner, RefreshSettings, _run_target
 from app.api.refresh import router as refresh_router
 from app.api.rules import router as rules_router
@@ -178,6 +179,7 @@ def create_app(
     application.include_router(markets_router)
     application.include_router(series_router)
     application.include_router(rules_router)
+    application.include_router(peaks_router)
     application.include_router(settings_router)
     application.include_router(keys_router)
     application.include_router(health_router)

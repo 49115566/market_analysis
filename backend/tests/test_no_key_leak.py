@@ -3,7 +3,7 @@
 Plan §4's exit condition has two halves. ``test_api_contracts.py`` is the first — a contract test
 over every route. This module is the second, and it is deliberately shaped as **one ordered walk
 over every route the app serves** rather than as a per-route parametrisation, because the claim is a
-property of nineteen real responses and of the log records they emit, and only a sweep can make it.
+property of twenty real responses and of the log records they emit, and only a sweep can make it.
 
 Four things are asserted, and they are different claims:
 
@@ -314,6 +314,7 @@ def _sweep(client: TestClient) -> list[_Hit]:
     hit("GET", "/api/markets/{market_id}/stats", f"/api/markets/{CHEAP_SERIES}/stats")
     hit("GET", "/api/markets/{market_id}/episodes", f"/api/markets/{CHEAP_SERIES}/episodes")
     hit("GET", "/api/markets/{market_id}/pace", f"/api/markets/{CHEAP_SERIES}/pace")
+    hit("GET", "/api/markets/{market_id}/peaks", f"/api/markets/{CHEAP_SERIES}/peaks")
     # ``bitcoin`` with ``contributions``: plan §2.5 measures it at 0.37 s, against 4.8 s for the
     # same mode on ``sp500`` and 35.4 s for a lump-sum run. The sweep wants the route exercised, not
     # the arithmetic re-proved — ``test_api_rules.py`` owns the numbers.
@@ -524,7 +525,7 @@ def test_the_whole_sweep_logs_no_key_at_info(
     """Across every route, at INFO, no captured record carries the key.
 
     This is the claim that is genuinely new over M6, which proved the belt on unit-level records
-    rather than across nineteen real responses. The ``httpx`` logger is raised here too, so the
+    rather than across twenty real responses. The ``httpx`` logger is raised here too, so the
     key-test route's real keyed fetch emits its access line *inside* this capture — which is why
     ``REDACTED`` is asserted present: it proves a secret-bearing record was captured, so the absence
     of the sentinel is a fact about redaction rather than about a silent capture.

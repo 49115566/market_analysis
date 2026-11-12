@@ -106,7 +106,7 @@ def get_episodes(
     ``run_analyze`` again under :func:`dataclasses.replace`'s ``crash=<the other kind>``, so the
     numbers are by construction the ones a standalone request for that definition returns. Calling
     ``episodes_for`` on a series rebuilt here would be cheaper and would duplicate ``run_analyze``'s
-    five-step adjustment order — the exact hazard ``app.api.series._compose_curve`` documents and
+    five-step adjustment order — the exact hazard ``app.api.series.compose_curve`` documents and
     mitigates with a test, and not a second instance worth adding.
 
     The replaced view keeps ``crash_threshold`` and ``volatility_k`` unchanged, which is correct

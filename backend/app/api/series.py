@@ -12,7 +12,7 @@ is derived. What differs between them is only which part of the returned payload
   ``SeriesResponse`` docstring reserves that for this milestone).
 
 **Composing the curve is the one piece of arithmetic in this module, and its order is the pipeline's
-order.** :func:`_compose_curve` restates ``run_analyze``'s five steps — basis, then currency, then
+order.** :func:`compose_curve` restates ``run_analyze``'s five steps — basis, then currency, then
 deflation, then rebase, then smoothing, then the inclusive window — because the composition of
 adjustments is not exposed as a public analysis-layer function and promoting it would be an
 analysis-layer change this phase does not own (plan §4). Restating it is a real hazard, and it is
@@ -117,7 +117,7 @@ def get_series(
     resolved = view.to_view()
     result = _analyze(registry, conn, cache, market_id, resolved)
     observations = store.read_observations(conn, market_id)
-    dates, values, span = _compose_curve(result.meta, observations, resolved)
+    dates, values, span = compose_curve(result.meta, observations, resolved)
     return SeriesResponse.from_result(
         result,
         dates=dates,
@@ -144,12 +144,18 @@ def _analyze(
     return cached_analyze(registry, conn, cache, series_id, view)
 
 
-def _compose_curve(
+def compose_curve(
     meta: SeriesMeta,
     observations: Sequence[Observation],
     view: SeriesView,
 ) -> tuple[list[dt.date], list[float], tuple[dt.date, dt.date]]:
     """Return ``(dates, values, source_span)`` for the curve, in the pipeline's own order.
+
+    Public because there is a **second** caller: ``GET /api/markets/{id}/peaks`` scans the adjusted
+    curve for an all-time high and a peak/trough table, and reusing this function is why that route
+    does not restate the five-step order. The dependency is one-way — ``app.api.peaks`` imports this
+    module and this module never imports it — so promoting the name added no edge in the other
+    direction.
 
     The five steps are ``run_analyze``'s, restated here because the analysis layer does not expose
     the composition (see the module docstring). Each is the analysis layer's own function, applied
