@@ -1,6 +1,6 @@
 // The one place the browser talks to the API.
 //
-// Six functions, one per route the shell reads, and one internal `request` that every one of them
+// Eight functions, one per route the shell reads, and one internal `request` that every one of them
 // goes through. The rules this module exists to enforce:
 //
 // 1. **Nothing outside this file calls `fetch`.** A screen that reached for the network itself
@@ -12,6 +12,10 @@
 //    that differs from the default says so in exactly the parameters that differ. The predicate is
 //    equality-with-default, never truthiness: `crash_threshold: 0` and `moving_average: 0` are
 //    values a person can pick, and `volatility_k: 1.5` is the default that must not be sent.
+// 4. **One fetch path, with or without a body.** The backtest is the only `POST`, and it goes
+//    through the same `request` as the seven `GET`s so its refusals reach the same parser: a 422
+//    about a body field must render as the server's own sentence exactly as a 422 about a query
+//    parameter does. A second `fetch` call for one route is the drift clause 1 exists to prevent.
 //
 // URLs are relative (`/api/...`) because `vite.config.ts` proxies `/api` to the backend in dev and
 // the built shell is served by the same process in production. There is no base URL to configure.
@@ -22,9 +26,12 @@ import {
   type ApiFailure,
   type ApiProblem,
   type ApiResult,
+  type BacktestRequestIn,
+  type BacktestResponse,
   type EpisodesResponse,
   type MarketsResponse,
   type PaceResponse,
+  type PeaksResponse,
   type SeriesResponse,
   type SettingsResponse,
   type StatsResponse,
@@ -111,6 +118,42 @@ export function pace(marketId: string, view: ViewState): Promise<ApiResult<PaceR
 }
 
 /**
+ * `GET /api/markets/{id}/peaks` — the all-time high and one peak/trough row per calendar window.
+ *
+ * The width of the window is the server's constant and travels back in `window_years`; there is no
+ * parameter for it here because it changes the numbers and the analysis cache does not key on it.
+ */
+export function peaks(marketId: string, view: ViewState): Promise<ApiResult<PeaksResponse>> {
+  return request<PeaksResponse>(`/markets/${encodeURIComponent(marketId)}/peaks`, toQuery(view))
+}
+
+/**
+ * `POST /api/markets/{id}/backtest` — one backtest's terms, its curves and the comparison.
+ *
+ * The only write in this module, and it goes through the same `request` as everything else. The
+ * view still rides the **query string** (`post_backtest` takes it as a `Query()` model) while the
+ * plan rides the body, so a backtest is `?basis=…` plus `{"mode": …}` rather than one or the other.
+ *
+ * The parameter is named `body` rather than `request`: `request` is this module's fetch function,
+ * and a parameter of that name would shadow it inside the one place that has to call it.
+ *
+ * Validation is the server's. A `lump_sum` body with no `lump_sum_date`, a non-zero `tax_rate` or a
+ * `start` past the last observation answers a 422 whose sentence is meant to be rendered verbatim,
+ * so nothing here refuses a body before it is sent.
+ */
+export function backtest(
+  marketId: string,
+  view: ViewState,
+  body: BacktestRequestIn,
+): Promise<ApiResult<BacktestResponse>> {
+  return request<BacktestResponse>(
+    `/markets/${encodeURIComponent(marketId)}/backtest`,
+    toQuery(view),
+    { method: 'POST', body },
+  )
+}
+
+/**
  * `GET /api/settings` — policy, crash defaults, backtest terms, resolved thresholds, masked keys.
  *
  * `market` scopes the threshold block to one market's resolved overrides; its absence is the
@@ -129,17 +172,36 @@ function joinQuery(first: string, second: string): string {
 }
 
 /**
+ * A write: the only non-GET shape this module will send.
+ *
+ * Modelled as a discriminated shape rather than a loose `{method?, body?}` bag so that "GET with a
+ * body" is unrepresentable — `fetch` rejects that combination outright, and a bag would let a caller
+ * write it and fail at runtime instead. `undefined` in `request`'s third position means GET.
+ */
+interface JsonPost {
+  readonly method: 'POST'
+  readonly body: unknown
+}
+
+/**
  * Perform one request and map its outcome onto an `ApiResult`.
  *
  * The three failure kinds are decided here and nowhere else: a rejected promise is `network`, a
  * 404/409/422 is a `refusal` (the server's sentence is the payload worth rendering), and every
  * other non-2xx — or a 2xx whose body is not JSON — is `unexpected`.
+ *
+ * `post` absent is a GET, and a GET carries no `Content-Type`: only a request with a body has one,
+ * and the body is serialised in this one place so there is no second JSON encoder to drift.
  */
-async function request<T>(path: string, query: string): Promise<ApiResult<T>> {
+async function request<T>(
+  path: string,
+  query: string,
+  post?: JsonPost,
+): Promise<ApiResult<T>> {
   const url = query === '' ? `${API_PREFIX}${path}` : `${API_PREFIX}${path}?${query}`
   let response: Response
   try {
-    response = await fetch(url, { headers: { Accept: 'application/json' } })
+    response = await fetch(url, initFor(post))
   } catch (error) {
     // `fetch` rejects only when the request never completed: DNS, offline, a refused connection.
     return {
@@ -171,6 +233,21 @@ async function request<T>(path: string, query: string): Promise<ApiResult<T>> {
         message: `${path}: the response body was not JSON.`,
       },
     }
+  }
+}
+
+/**
+ * The `fetch` init for one call: a bare `Accept` read, or a JSON post.
+ *
+ * `Content-Type` is added **only** with a body — a GET carrying one is meaningless — and the body
+ * is serialised here, the single place this module encodes JSON for the wire.
+ */
+function initFor(post: JsonPost | undefined): RequestInit {
+  if (post === undefined) return { headers: { Accept: 'application/json' } }
+  return {
+    method: post.method,
+    headers: { Accept: 'application/json', 'Content-Type': 'application/json' },
+    body: JSON.stringify(post.body),
   }
 }
 
