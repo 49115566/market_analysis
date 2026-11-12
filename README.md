@@ -4,7 +4,7 @@ A local, single-user dashboard for tracking market behaviour over time. Built to
 mechanical summary of past behaviour — not a forecast, and not financial advice.
 
 **Phase 5 status:** the skeleton, a data pipeline, an analysis layer and the JSON API over it. An
-API of nineteen routes and an app shell served by one process, and behind it a SQLite database at
+API of twenty routes and an app shell served by one process, and behind it a SQLite database at
 `data/market.db` filled by an ingest CLI over a curated registry of 21 series — twenty markets
 plus the 10-year Treasury yield as a yield-measure context series. Every series carries a health
 record and a closed set of quality flags. On top of that sits `backend/app/analysis/`: pure
@@ -46,7 +46,7 @@ make run
 
 One command: builds `frontend/dist` with Vite, then starts a single uvicorn process that
 serves both the API and the built shell. Open **http://127.0.0.1:8000**. The API answers under
-`/api` — nineteen routes, listed in [The API](#the-api) — and a path outside `/api` returns the
+`/api` — twenty routes, listed in [The API](#the-api) — and a path outside `/api` returns the
 shell, so client-side routes work on a reload. An unknown `/api/*` path is a **404 JSON**, not the
 shell, so an API typo cannot masquerade as a page. `/docs` is FastAPI's interactive API page.
 
@@ -54,7 +54,7 @@ shell, so an API typo cannot masquerade as a page. `/docs` is FastAPI's interact
 
 ## The API
 
-Nineteen routes under `/api`, one per job. `/docs` serves the same table interactively, and
+Twenty routes under `/api`, one per job. `/docs` serves the same table interactively, and
 `backend/tests/test_api_contracts.py` asserts this list against the app's own route table in **both**
 directions — a route added without a contract case fails the suite, and so does a declared route the
 app does not serve.
@@ -70,6 +70,7 @@ app does not serve.
 | `GET` | `/api/markets/{id}/episodes` | The episode table; `both=true` adds the other crash definition in the same response. |
 | `GET` | `/api/markets/{id}/pace` | Buy pace and sell urgency, each with its full why-breakdown, plus the thresholds in force. |
 | `POST` | `/api/markets/{id}/backtest` | One of the two modes: paired curves, summary, assumptions, `in_sample`. |
+| `GET` | `/api/markets/{id}/peaks` | The all-time high with its date and both ages, and one peak/trough row per calendar year over a one-year window. |
 
 `{id}` is the registry slug (`sp500`, `tnx`, …). Every route above accepts the same **view query
 parameters**, which are the analysis layer's own vocabulary and its own defaults: `basis`
@@ -145,7 +146,7 @@ The belt that keeps a key out of log lines this codebase does not write (`httpx`
 uvicorn traceback) is `backend/app/redaction.py`: a record factory that rewrites any registered key
 out of every record before a handler formats it. `backend/tests/test_no_key_leak.py` proves it by
 storing a sentinel and asserting it appears in no response body, no response header and no captured
-log record across every one of the nineteen routes.
+log record across every one of the twenty routes.
 
 ## The three tiers
 

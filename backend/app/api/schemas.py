@@ -70,6 +70,7 @@ from app.analysis.pace import (
     UrgencyBand,
     UrgencyRead,
 )
+from app.analysis.peaks import AllTimeHigh, PeakTroughRow
 from app.analysis.rules import (
     ResolvedThresholds,
     RuleThresholdName,
@@ -94,6 +95,7 @@ if TYPE_CHECKING:  # pragma: no cover - annotations only, so app.ingest.cli is n
 
 __all__ = [
     "EXCLUDED_SETTINGS_FIELDS",
+    "AllTimeHighOut",
     "AnalysisEnvelope",
     "BacktestAssumptionsOut",
     "BacktestResponse",
@@ -113,6 +115,8 @@ __all__ = [
     "MetaOut",
     "PaceBadge",
     "PaceResponse",
+    "PeakTroughRowOut",
+    "PeaksResponse",
     "RefreshPolicyOut",
     "RuleInputOut",
     "RuleReadOut",
@@ -616,6 +620,138 @@ class EpisodesResponse(AnalysisEnvelope):
             threshold=payload.threshold,
             volatility_k=payload.volatility_k,
             alternate=None if alternate is None else EpisodesUnderDefinition.from_result(alternate),
+        )
+
+
+class AllTimeHighOut(_Model):
+    """The highest observation, the date it was first made, and how long ago that was.
+
+    Mirrors :class:`~app.analysis.peaks.AllTimeHigh`, field for field, because every one of the four
+    is a fact the Peaks & crashes tab renders: a level with no date says nothing, and an age is what
+    makes the level a statement about *now* rather than about a chart. ``date`` is the **earliest**
+    observation that touched ``value`` and both ages run to the last observation rather than to
+    today (``peaks.py``'s clauses 1 and 2), which is the analysis layer's rule and is not restated
+    here.
+
+    ``value`` is :data:`FiniteFloat`, so it is ``number | null`` on the wire even though
+    :func:`~app.analysis.peaks.all_time_high` cannot emit a non-finite one — it reads a
+    ``PriceSeries``, whose invariant is finite positive values. The consequence is for M2's mirrored
+    TypeScript type: it must accept ``null`` on both ``value`` and ``PeakTroughRowOut``'s ``high``/
+    ``low``, because the alias is what makes a ``NaN`` a ``null`` rather than a 500 (rule 4).
+    """
+
+    value: FiniteFloat
+    date: dt.date
+    age_days: int
+    age_sessions: int
+
+    @classmethod
+    def from_high(cls, high: AllTimeHigh) -> Self:
+        """Map the analysis layer's record onto its wire shape."""
+        return cls(
+            value=high.value,
+            date=high.date,
+            age_days=high.age_days,
+            age_sessions=high.age_sessions,
+        )
+
+
+class PeakTroughRowOut(_Model):
+    """One row of the peak/trough table: a window's high and low, each with the date it was made.
+
+    Mirrors :class:`~app.analysis.peaks.PeakTroughRow`, field for field. ``window_start`` and
+    ``window_end`` are **observation dates** from the series rather than the nominal window edges,
+    so a row click can write them into a chart's ``start``/``end`` and land on a bar.
+
+    ``high`` and ``low`` are :data:`FiniteFloat` — ``number | null`` on the wire — for the same
+    reason as :class:`AllTimeHighOut`'s ``value``, and for the same M2 consequence.
+    """
+
+    window_start: dt.date
+    window_end: dt.date
+    high: FiniteFloat
+    high_date: dt.date
+    low: FiniteFloat
+    low_date: dt.date
+
+    @classmethod
+    def from_row(cls, row: PeakTroughRow) -> Self:
+        """Map one table row onto its wire shape."""
+        return cls(
+            window_start=row.window_start,
+            window_end=row.window_end,
+            high=row.high,
+            high_date=row.high_date,
+            low=row.low,
+            low_date=row.low_date,
+        )
+
+
+class PeaksResponse(AnalysisEnvelope):
+    """The all-time high and the peak/trough table over a documented window (plan §4.1, D1).
+
+    ``window_years`` states the width :func:`~app.analysis.peaks.peak_trough_table` was asked for,
+    so the tab's caption can say which window the rows describe without a second constant kept in
+    step on the client. It is a payload field rather than a hidden default on purpose: D2 makes the
+    width a module constant, and a payload that names it turns a later change into a visible one.
+
+    **The high and the rows are computed on the composed curve**, not on the stored series: the
+    route hands :func:`~app.api.series.compose_curve`'s output to ``peaks.py``, so a view carrying
+    ``start``/``end`` reports the high *of that window* and a view carrying ``smooth`` reports the
+    table over the smoothed curve. That is ``peaks.py``'s clause 5 taken at its word, and it is what
+    makes this payload agree with the chart drawn beside it. ``peak_trough`` is an empty list —
+    never ``null`` and never a partial row — when the curve holds no full window (clause 3).
+
+    ``_check_rows`` refuses a row set whose dates contradict their own window, or whose windows do
+    not ascend: both are comparisons over non-nullable dates, so they can be made unconditionally.
+    ``high >= low`` is deliberately **not** checked here — both are the nullable alias, so the
+    comparison would be a conditional that reads as assurance it does not give. ``test_api_peaks``
+    owns that assertion, on real payloads where both values are present.
+    """
+
+    window_years: int
+    all_time_high: AllTimeHighOut
+    peak_trough: list[PeakTroughRowOut]
+
+    @model_validator(mode="after")
+    def _check_rows(self) -> Self:
+        """Refuse a row whose dates fall outside its own window, or windows that do not ascend."""
+        for row in self.peak_trough:
+            if not row.window_start <= row.high_date <= row.window_end:
+                raise ValueError(
+                    f"high_date {row.high_date} falls outside {row.window_start}..{row.window_end}"
+                )
+            if not row.window_start <= row.low_date <= row.window_end:
+                raise ValueError(
+                    f"low_date {row.low_date} falls outside {row.window_start}..{row.window_end}"
+                )
+        for earlier, later in itertools.pairwise(self.peak_trough):
+            if earlier.window_end >= later.window_end:
+                raise ValueError(
+                    "peak_trough windows must ascend, got window_end "
+                    f"{earlier.window_end} then {later.window_end}"
+                )
+        return self
+
+    @classmethod
+    def from_result(
+        cls,
+        result: AnalysisResult[AnalysisPayload],
+        *,
+        high: AllTimeHigh,
+        peak_trough: Sequence[PeakTroughRow],
+        window_years: int,
+    ) -> Self:
+        """Build the payload from the pipeline's result plus the two records a caller computed."""
+        built = envelope(result)
+        return cls(
+            meta=built.meta,
+            view=built.view,
+            warnings=built.warnings,
+            thresholds=built.thresholds,
+            window_years=window_years,
+            all_time_high=AllTimeHighOut.from_high(high),
+            peak_trough=[PeakTroughRowOut.from_row(row) for row in peak_trough],
         )
 
 
