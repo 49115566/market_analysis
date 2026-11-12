@@ -26,14 +26,8 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { getInstanceByDom, type EChartsType } from 'echarts/core'
 
-import {
-  NOT_STORED,
-  OverviewTab,
-  YIELD_NOT_CHARTED,
-  episodesFor,
-  episodesQueryView,
-  readoutLines,
-} from './OverviewTab'
+import { NOT_STORED, OverviewTab, YIELD_NOT_CHARTED, readoutLines } from './OverviewTab'
+import { episodesFor, episodesQueryView } from './episodeSelection'
 import type {
   EpisodesResponse,
   MarketRow,

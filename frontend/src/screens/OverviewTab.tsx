@@ -2,193 +2,74 @@
 //
 // This is phase 6's exit condition in one screen. The tab holds **one** `ViewState` (plan D7's
 // twelve-field mirror of `SeriesViewQuery`), writes it to the URL, and lets every control change
-// what is drawn and what is read out. Five decisions shape the file:
+// what is drawn and what is read out. Five decisions shape what it renders — and the first four are
+// now *implemented elsewhere*, so each one points at the module that owns it rather than restating
+// it here:
 //
-// 1. **The URL is the view's storage, and `replace` is how it is written.** Each change rewrites
-//    `?<toQuery(view)>` with `history.replaceState` (via `navigate(..., { replace: true })`), so a
-//    slider drag does not flood the back stack; the cost, accepted in the plan (§9 Q2), is that
-//    Back does not undo a control. The write is guarded by comparing against
-//    `pathname + search`, so the effect cannot storm: after a write the location already equals
-//    the target and the next pass is a no-op.
+// 1. **The URL is the view's storage, and `replace` is how it is written** — `useView` in
+//    `screens/useView.ts`. The `replace`, the location compare that stops the effect storming and
+//    the mount-is-the-read seeding all live there, because every tab of phase 7 writes the same
+//    mirror and four copies of it would be four places for the guard to go missing.
 //
-// 2. **The query string is the identity of a request.** Each fetch effect depends on
-//    `toQuery(view)` — a string — rather than on the `view` object, and parses it back with
-//    `fromQuery` inside the effect. That is what makes the dependency list complete and stable
-//    (an object literal rebuilt every render would re-request on every keystroke), and it is the
-//    house pattern `LeftRail` established with its `ignore` flag.
+// 2. **The query string is the identity of a request** — `useSlot` in `screens/useView.ts`. The
+//    hook depends on `toQuery(view)` (a string) and parses it back with `fromQuery` inside the
+//    effect, so the dependency list is complete and stable. The consequence is a rule for this
+//    file: the loaders passed to `useSlot` are module-level client functions (`series`, `stats`,
+//    `loadEpisodesBoth`), never closures built in render.
 //
-// 3. **Three independent result slots.** A failed `stats` must not blank the chart, and a refused
-//    `series` must not hide the bar: each of series, stats and episodes keeps its own data and its
-//    own failure, and the readout renders whatever is available. The previous curve is kept while a
-//    new window loads (so a control change does not flash an empty box) and cleared when the request
-//    is **refused** (a curve drawn for a window the server would not answer would be a lie beside
-//    the refusal).
+// 3. **Three independent result slots** — one `useSlot` per route, also in `screens/useView.ts`. A
+//    failed `stats` must not blank the chart, and a refused `series` must not hide the bar; each
+//    slot keeps its own data and its own failure, and the readout renders whatever is available. A
+//    slot keeps its previous payload while a request is pending and drops it on **any** failure.
 //
-// 4. **`/episodes?both=true` is fetched under the default crash *kind*.** D5 buys an instant flip
-//    between the two definitions, and it only pays if flipping the switch does not re-request:
-//    `episodesFor` therefore reads the payload's own table when its `view.crash` agrees with the
-//    current one and the `alternate` table when it does not. A changed threshold still re-requests,
-//    because a threshold changes which episodes exist.
+// 4. **`/episodes?both=true` is fetched under the default crash *kind*** — `episodesQueryView` and
+//    `episodesFor` in `screens/episodeSelection.ts`. D5 buys an instant flip between the two
+//    definitions, and it only pays if flipping the switch does not re-request: `episodesFor` reads
+//    the payload's own table when its `view.crash` agrees with the current one and the `alternate`
+//    table when it does not. A changed threshold still re-requests, because a threshold changes
+//    which episodes exist. That is why the tab still computes its own `episodesKey`.
 //
-// 5. **The readout reads payloads, never the view.** `axis` is display-only (§4.2), so the readout
-//    is a function of the `series`/`stats`/`episodes` responses alone — which is the sharpest claim
+// 5. **The readout reads payloads, never the view** — and this one stays here, because
+//    `readoutLines` is this screen's text. `axis` is display-only (§4.2), so the readout is a
+//    function of the `series`/`stats`/`episodes` responses alone — which is the sharpest claim
 //    `OverviewTab.test.tsx` makes: the text is identical under `linear` and `log`.
 //
+// What stays in the file deliberately, with the extraction behind it: `hasNothing` (each tab
+// decides what it has to ask for, and this screen's answer is a `yield` or a never-ingested row),
+// the two honest-absence sentences, `caveatFor`, `readoutLines` and the whole render.
+//
 // What this milestone deliberately leaves out: the 18-statistic block, the episode table and the
-// backtest (phase 7's tabs), and the glossary *page* — `onGlossary` is a documented no-op here and
-// phase 8 routes it.
+// backtest (phase 7's other tabs), and the glossary *page* — `onGlossary` is a documented no-op here
+// and phase 8 routes it.
 //
 // A `yield` market never requests anything (plan R5): every analysis route answers it with a 409,
 // so the tab says so in one honest panel rather than drawing an empty chart and three refusals.
+// Passing `hasNothing` to the hooks as their `enabled` flag is what makes "requests nothing" true of
+// the network rather than only of the rendering.
 
-import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from 'react'
 
-import { episodes, series, settings, stats } from '../api/client'
-import type {
-  ApiFailure,
-  EpisodeOut,
-  EpisodesResponse,
-  IsoDate,
-  MarketRow,
-  SeriesResponse,
-  StatsResponse,
-  ViewState,
-} from '../api/types'
-import { DEFAULT_VIEW, VIEW_FIELDS } from '../api/types'
+import { useCallback, useMemo, type CSSProperties } from 'react'
+
+import type { IsoDate, MarketRow, StatsResponse } from '../api/types'
+import { series, stats } from '../api/client'
 import { buildOption } from '../charts/option'
 import { MarketChart } from '../charts/MarketChart'
-import { ControlBar, crashDefaultFor } from '../controls/ControlBar'
-import { fromQuery, toQuery } from '../controls/view'
+import { ControlBar } from '../controls/ControlBar'
+import { toQuery } from '../controls/view'
 import { delta, humanDate, level, percent, ratio } from '../format/numbers'
 import type { ExplanationId } from '../glossary/model'
 import { humaniseAssetClass } from '../shell/LeftRail'
-import { href, navigate } from '../shell/router'
-
-/** How long a drag is allowed to settle before it becomes a request (plan R4). */
-export const DRAG_DEBOUNCE_MS = 120
-
-/**
- * What one request's result looks like: a payload, a refusal, or neither yet.
- *
- * There is no separate `loading` flag on purpose. "Nothing yet" is `data === null && error ===
- * null`, which cannot disagree with the payload, and which lets the effects below call `setState`
- * only from a resolved promise — never synchronously, which is the shape a lint rule (rightly)
- * refuses.
- *
- * `data` survives a pending request and is dropped by a failure, for the reason in the header: a
- * curve that is one window behind is better than a flash of nothing, while a curve drawn for a
- * window the server refused is worse than no curve.
- */
-interface Slot<T> {
-  readonly data: T | null
-  readonly error: ApiFailure | null
-}
-
-/** The one empty slot; `never` is assignable to every payload, so no cast is needed per slot. */
-const EMPTY: Slot<never> = { data: null, error: null }
-
-/** Whether a slot has neither answered nor failed yet. */
-function isPending(slot: Slot<unknown>): boolean {
-  return slot.data === null && slot.error === null
-}
-
-/** The episode table the current crash definition actually produced. */
-export interface EpisodeSelection {
-  readonly episodes: readonly EpisodeOut[]
-  /** The threshold the selected definition used: a fraction, or `null` under `volatility`. */
-  readonly threshold: number | null
-  /** The multiple the selected definition used, or `null` under `percentage`. */
-  readonly volatilityK: number | null
-}
-
-/**
- * Pick the episode table that belongs to the current crash definition.
- *
- * The request is made with `both=true`, so the payload holds both definitions' tables and the two
- * fields that record how each was found. The primary table is the one the *request's* view named;
- * `alternate` is the other. When the current view names a different definition from the request's,
- * the alternate is the right answer — and using it is what makes the switch instant instead of a
- * round trip (plan D5).
- *
- * A payload recorded without `both=true` has `alternate: null`; then the only honest answer for a
- * definition it did not compute is an empty list, never the other definition's episodes under a
- * borrowed label.
- */
-export function episodesFor(
-  payload: EpisodesResponse | null,
-  view: ViewState,
-): EpisodeSelection {
-  if (payload === null) return { episodes: [], threshold: null, volatilityK: null }
-  if (payload.view.crash === view.crash) {
-    return {
-      episodes: payload.episodes,
-      threshold: payload.threshold,
-      volatilityK: payload.volatility_k,
-    }
-  }
-  const alternate = payload.alternate
-  if (alternate === null) return { episodes: [], threshold: null, volatilityK: null }
-  return {
-    episodes: alternate.episodes,
-    threshold: alternate.threshold,
-    volatilityK: alternate.volatility_k,
-  }
-}
-
-/**
- * The view an episodes request is made under: the crash *kind* pinned to the default.
- *
- * Everything else — the window, the threshold, the multiple — is left exactly as the view has it,
- * because those change which episodes exist. Only the kind is pinned, and only so that switching it
- * is served from `alternate` rather than from a new request. `DEFAULT_VIEW.crash` is the pin rather
- * than a literal `'percentage'` so a changed default moves both together.
- */
-export function episodesQueryView(view: ViewState): ViewState {
-  return view.crash === DEFAULT_VIEW.crash ? view : { ...view, crash: DEFAULT_VIEW.crash }
-}
-
-/**
- * A lookup from a view field to the sentence a 422 named for it, or a function that always
- * returns `null` when there was no refusal.
- *
- * `ApiProblem.field` is the query parameter (`basis`), which is also the `ViewState` key — the
- * backend's names are the view's names on purpose (D7). A field this screen has no control for is
- * ignored here rather than trusted: `smooth`, for instance, is a view field §4.2 ships no control
- * for, so a refusal naming it belongs in the page-level sentence, not on a picker that is absent.
- */
-export function problemLookup(
-  failure: ApiFailure | null,
-): (field: keyof ViewState) => string | null {
-  if (failure === null || failure.kind !== 'refusal' || failure.problems.length === 0) {
-    return () => null
-  }
-  const byField = new Map<keyof ViewState, string>()
-  const known = new Set<string>(VIEW_FIELDS)
-  for (const problem of failure.problems) {
-    const field = problem.field
-    if (field === null || !known.has(field)) continue
-    if (!byField.has(field as keyof ViewState)) {
-      byField.set(field as keyof ViewState, problem.msg)
-    }
-  }
-  return (field) => byField.get(field) ?? null
-}
-
-/**
- * The sentence to render beside the pickers for this screen's failures.
- *
- * The order is the order of consequence: a refused series explains the blank chart, so it wins; a
- * refused stats read explains the missing readout; a refused episode read explains the missing
- * shading. `null` when everything succeeded (or is still loading), so the component has one place
- * to decide whether a refusal is on screen.
- */
-export function refusalOf(
-  seriesSlot: Slot<unknown>,
-  statsSlot: Slot<unknown>,
-  episodesSlot: Slot<unknown>,
-): ApiFailure | null {
-  return seriesSlot.error ?? statsSlot.error ?? episodesSlot.error
-}
+import { episodesFor, episodesQueryView, type EpisodeSelection } from './episodeSelection'
+import {
+  isPending,
+  loadEpisodesBoth,
+  problemLookup,
+  refusalOf,
+  useCrashDefault,
+  useSlot,
+  useView,
+  useWindowChange,
+} from './useView'
 
 /** What the tab says when the market has never landed a bar, so there is nothing to ask for. */
 export const NOT_STORED =
@@ -294,112 +175,26 @@ export interface OverviewTabProps {
 }
 
 export function OverviewTab({ market, search = '' }: OverviewTabProps) {
-  // Seeded once from the URL. The mount is the read; every later change comes from a control, so a
-  // reader never sees their own edit round-tripped back through `fromQuery` and normalised.
-  const [view, setView] = useState<ViewState>(() => fromQuery(search))
-  const query = toQuery(view)
+  // One view, one URL mirror, one fetch per slot: all four come from `useView`, the pattern this
+  // tab's tests proved and the other four tabs inherit (plan D4).
+  const { view, query, patch } = useView({ marketId: market.id, tab: 'overview', search })
   const isYield = market.measure === 'yield'
   // Two markets have nothing to request at all: a yield, which every analysis route refuses (R5),
   // and one that has never been ingested, whose series route has no rows to answer with. Requesting
-  // either would turn an honest absence into three refusals.
+  // either would turn an honest absence into three refusals — so the flag is handed to every hook
+  // rather than checked after a request is in flight.
   const hasNothing = isYield || market.health === null
 
-  const [seriesState, setSeriesState] = useState<Slot<SeriesResponse>>(
-    EMPTY as Slot<SeriesResponse>,
-  )
-  const [statsState, setStatsState] = useState<Slot<StatsResponse>>(EMPTY as Slot<StatsResponse>)
-  const [episodesState, setEpisodesState] = useState<Slot<EpisodesResponse>>(
-    EMPTY as Slot<EpisodesResponse>,
-  )
-  const [crashDefault, setCrashDefault] = useState<number | null>(null)
-
-  const patch = useCallback((next: Partial<ViewState>) => {
-    setView((previous) => ({ ...previous, ...next }))
-  }, [])
-
-  // --- The URL mirror -------------------------------------------------------------------------
-  useEffect(() => {
-    const target = href(market.id, 'overview', query === '' ? '' : `?${query}`)
-    const current = `${window.location.pathname}${window.location.search}`
-    // The location is the guard: after the replace, `current` equals `target` and every later pass
-    // is a no-op — including `StrictMode`'s second mount and the re-render the popstate causes.
-    if (current === target) return
-    navigate(target, { replace: true })
-  }, [market.id, query])
-
-  // --- The three reads, each keyed on the query string ----------------------------------------
+  // The episodes request keeps its own key: `both=true` is fetched under the *default* crash kind,
+  // so the request string and the view `episodesFor` is asked about deliberately disagree about
+  // exactly one field (D5, `episodeSelection.ts`).
   const episodesKey = toQuery(episodesQueryView(view))
 
-  useEffect(() => {
-    if (hasNothing) return
-    let ignore = false
-    void series(market.id, fromQuery(query)).then((result) => {
-      if (ignore) return
-      setSeriesState(result.ok ? { data: result.data, error: null } : { data: null, error: result.error })
-    })
-    return () => {
-      ignore = true
-    }
-  }, [market.id, hasNothing, query])
-
-  useEffect(() => {
-    if (hasNothing) return
-    let ignore = false
-    void stats(market.id, fromQuery(query)).then((result) => {
-      if (ignore) return
-      setStatsState(result.ok ? { data: result.data, error: null } : { data: null, error: result.error })
-    })
-    return () => {
-      ignore = true
-    }
-  }, [market.id, hasNothing, query])
-
-  useEffect(() => {
-    if (hasNothing) return
-    let ignore = false
-    void episodes(market.id, fromQuery(episodesKey), { both: true }).then((result) => {
-      if (ignore) return
-      setEpisodesState(result.ok ? { data: result.data, error: null } : { data: null, error: result.error })
-    })
-    return () => {
-      ignore = true
-    }
-  }, [market.id, hasNothing, episodesKey])
-
-  // --- The crash default, once per market -----------------------------------------------------
-  //
-  // A failure here is not a failure of the screen: the slider disables itself (decision 3 in
-  // `ControlBar`), which is why this effect stores only the number and no error.
-  useEffect(() => {
-    if (hasNothing) return
-    let ignore = false
-    void settings({ market: market.id }).then((result: Awaited<ReturnType<typeof settings>>) => {
-      if (ignore || !result.ok) return
-      setCrashDefault(crashDefaultFor(result.data.crash_defaults.thresholds, market.asset_class))
-    })
-    return () => {
-      ignore = true
-    }
-  }, [market.id, market.asset_class, hasNothing])
-
-  // --- Drag-to-zoom, written back after the gesture settles (plan R4) --------------------------
-  const dragTimer = useRef<number | null>(null)
-  const onWindowChange = useCallback(
-    (start: IsoDate, end: IsoDate) => {
-      if (dragTimer.current !== null) window.clearTimeout(dragTimer.current)
-      dragTimer.current = window.setTimeout(() => {
-        dragTimer.current = null
-        patch({ start, end })
-      }, DRAG_DEBOUNCE_MS)
-    },
-    [patch],
-  )
-  useEffect(
-    () => () => {
-      if (dragTimer.current !== null) window.clearTimeout(dragTimer.current)
-    },
-    [],
-  )
+  const seriesState = useSlot(!hasNothing, market.id, query, series)
+  const statsState = useSlot(!hasNothing, market.id, query, stats)
+  const episodesState = useSlot(!hasNothing, market.id, episodesKey, loadEpisodesBoth)
+  const crashDefault = useCrashDefault(!hasNothing, market)
+  const onWindowChange = useWindowChange(patch)
 
   // --- What is drawn --------------------------------------------------------------------------
   const selection = useMemo(
