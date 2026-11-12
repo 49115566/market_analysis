@@ -1,13 +1,13 @@
-"""The buy pace engine: four named inputs, a weighted score, five bands and the "why" breakdown.
+"""The two pace engines: four buy inputs over five bands, three sell inputs over four.
 
-A pace read answers one question — "how willing should a buyer be today?" — and answers it the only
-way this project will accept: four named inputs, each with its current value, the threshold it was
-compared against, the direction of that comparison, whether it fired and the weight it carries;
-one integer-weighted sum over those flags; and one of five named bands. Every number a band was
-derived from is in the payload, so phase 7 can explain a level without re-deriving it and a reader
-can disagree with a threshold rather than with a verdict. Nine decisions are written down because
-the code cannot explain them on its own, and each has a test in
-``tests/test_analysis_pace.py``:
+A read answers one of two questions — "how willing should a buyer be today?" or "how urgent is a
+seller's case?" — and answers it the only way this project will accept: a fixed, named, ordered set
+of inputs, each carrying its current value, the threshold it was compared against, the direction of
+that comparison, whether it fired and the weight it carries; one integer-weighted sum over those
+flags; and one of a closed set of named bands. Every number a band was derived from is in the
+payload, so phase 7 can explain a level without re-deriving it and a reader can disagree with a
+threshold rather than with a verdict. Fourteen decisions are written down because the code cannot
+explain them on its own, and each has a test in ``tests/test_analysis_pace.py``:
 
 1. **Four inputs, one fixed order, one arithmetic.** The inputs are, in this order and no other,
    ``drawdown``, ``slope``, ``volatility_ratio`` and ``recovery`` — the description's own order, and
@@ -136,22 +136,104 @@ the code cannot explain them on its own, and each has a test in
    whose fit is unmeasurable, and ``window < 2`` is refused because a line through one point has no
    slope.
 
-9. **``pace_read_from_inputs`` is the public score-to-band seam.** It takes four :class:`RuleInput`
-   values plus the date and the resolved thresholds and returns a :class:`PaceRead`, and
-   :func:`buy_pace` is "evaluate the four inputs, then call this". It is public deliberately:
-   clause 4's complementarity means the sixteen flag combinations cannot be produced by series
-   fixtures, and M4's urgency engine, M6's band-to-multiplier table and phase 7's explanation all
-   need exactly this arithmetic without re-deriving it. The alternative — a private band selector
+9. **``pace_read_from_inputs`` is the public score-to-band seam, and ``urgency_read_from_inputs`` is
+   its urgency twin.** Each takes the evaluated :class:`RuleInput` values plus the date and the
+   resolved thresholds and returns the matching read, and :func:`buy_pace`/:func:`sell_urgency` are
+   "evaluate the inputs, then call this". Both are public deliberately: clause 4's complementarity
+   puts half the pace masks out of reach of series fixtures, the two engines' scores must not drift
+   apart, and M5's resolved read, M6's band-to-multiplier table and phase 7's explanation all need
+   exactly this arithmetic without re-deriving it. The alternative — a private band selector
    imported by a test — matches no convention in this repository.
 
-What this module deliberately does *not* do: the sell urgency engine (M4 adds ``sell_urgency``,
-:data:`UrgencyBand` and the ``trend_stretch``/``crash`` inputs declared in :data:`RuleInputName`
-here); ``read_pace``/``read_urgency``, the ``as_of`` prefix slice and the no-look-ahead test (M5);
-resolve, validate or persist a threshold (M1 and M2 own that, and this module reads a resolved set);
-turn a band into a multiplier or a trade (M6 owns that table); and render, cache, store or explain
-any of it, or read a clock, a file or a database (plan D3 — M8 and phase 7 own the surface). It
-imports no ``sqlite3``, ``pathlib``, ``open`` or ``datetime.now``, so plan §7's purity walk passes
-it unchanged.
+10. **The sell engine: three inputs, one fixed order, the *opposite* slope polarity from buy pace.**
+
+    ================  ================================  ============  ==========================
+    input             measured as                       compared      threshold
+    ================  ================================  ============  ==========================
+    ``trend_stretch`` ``metrics.trend_deviation``       ``at_least``  ``urgency_trend_stretch``
+    ``slope``         trailing 21-session log slope     ``at_most``   ``urgency_slope``
+    ``crash``         depth below the running peak      ``at_least``  ``urgency_crash``
+    ================  ================================  ============  ==========================
+
+    The order is the description's own ("stretched … no longer rising … a crash is under way"), the
+    order of ``UrgencyRead.inputs`` and the column order of the table in clause 11. **``slope`` is
+    the mirror image of its buy-pace namesake**: a buyer wants "has turned up", so ``pace_slope``
+    fires at or *above* zero; a seller wants "has stopped rising", so ``urgency_slope`` fires at or
+    *below* zero. The two inputs share a name and differ in every other respect — a different
+    threshold name and a different weight name — which is why a test pins the wiring rather than a
+    comment.
+
+11. **The four urgency bands, the three cuts, and all eight flag combinations.** Same closed-lower
+    selection as clause 4, with ``urgency_cut_1..3`` = ``0.25, 0.5, 0.75`` and the shipped weights
+    ``2, 2, 4`` (a crash weighs as much as the other two together). The mask is written in the fixed
+    input order ``trend_stretch, slope, crash``:
+
+    ======  ===========================  =====  ===========
+    mask    fired inputs                 score  band
+    ======  ===========================  =====  ===========
+    ``000`` —                            0.0   hold
+    ``001`` crash                        0.5   trim_faster
+    ``010`` slope                       0.25   trim_slowly
+    ``011`` slope, crash                0.75   sell_all
+    ``100`` trend_stretch               0.25   trim_slowly
+    ``101`` trend_stretch, crash        0.75   sell_all
+    ``110`` trend_stretch, slope         0.5   trim_faster
+    ``111`` all three                    1.0   sell_all
+    ======  ===========================  =====  ===========
+
+    The description's ordering requirement falls out of this and is asserted as a test:
+    stretched-but-rising (``100``, ``trim_slowly``) reads strictly *slower* than a crash under way
+    (``001``, ``trim_faster``). Masks ``001`` and ``101`` — a crash *without* a non-positive recent
+    slope — are unreachable from price data, because a crash of any depth drags the one-month slope
+    negative; they are declared here so the arithmetic is total, and clause 9's seam is what drives
+    them.
+
+12. **``band_cut is None`` means *hold*, and unlike ``very_slow`` that is a real state.** ``hold``
+    has the implicit ``-inf`` cut (``urgency_cut_0`` is not a threshold and is not invented), so the
+    field is ``None`` there; ``band`` is what distinguishes "holding" from "nothing measurable", and
+    only an all-unknown read reports ``band is None``. That state is reachable through
+    :func:`urgency_read_from_inputs` and not through :func:`sell_urgency`, because ``crash`` is
+    measurable from a single observation — it is always either an episode state or a depth.
+
+13. **The ``crash`` input reports a *depth* and echoes ``urgency_crash``, but its flag comes from
+    the episode scan — the one input whose ``fired`` is not ``value >= threshold``.**
+    ``urgency_crash`` is a sentinel: ``0.0`` means "use the view's crash definition" (plan §6.1), so
+    it cannot also be a live comparison threshold — with a ``0``-or-``1`` indicator, ``0.0 >= 0.0``
+    would fire on a calm market, which is the inversion this whole module exists to prevent. So:
+
+    * ``value`` is always the current depth below the running peak, ``-episodes.current_drawdown``,
+      which is the same unit as buy pace's ``drawdown`` so one unit serves the phase;
+    * ``threshold`` always echoes ``urgency_crash``;
+    * ``fired`` is **the episode state** when ``urgency_crash == 0.0`` — an episode exists and its
+      last one is not recovered — and the flat test ``value >= urgency_crash`` when it is positive.
+
+    The consequence is stated rather than hidden: in sentinel mode the payload contains a flag its
+    own two numbers do not explain, because a crash is an episode *state* and not a scalar crossing.
+    A market that peaked at 100, fell to 70 and has climbed back to 95 is unrecovered — still "a
+    crash under way" — while its current depth is 5 %, far under any flat threshold. That series is
+    a test, and it is what proves the flag comes from :func:`app.analysis.correlation.episodes_for`
+    rather than from a second, scalar copy of the crash rule.
+
+14. **Two refusals and one import that changes this module's dependency story.** An empty series is
+    refused by :func:`sell_urgency` exactly as by :func:`buy_pace` (clause 6's *Refused* state), and
+    so is an empty ``values`` passed to any input builder. And :func:`sell_urgency` takes a
+    :class:`~app.analysis.series.PriceSeries` plus a
+    :class:`~app.analysis.settings.SeriesView` where :func:`buy_pace` takes a bare ``pd.Series``: a
+    crash is defined relative to the *view* — its ``crash`` kind, its ``crash_threshold`` and its
+    ``volatility_k`` — and :func:`~app.analysis.correlation.episodes_for` resolves that three-way
+    choice in one place. Importing it makes this module transitively import
+    ``correlation → series → app.ingest.store → sqlite3``, which plan §7's walk allows because it
+    checks what a module *references* (no connection, no file, no clock — this module still has
+    none) rather than what its imports drag in; :mod:`app.analysis.series` records the same fact.
+    The alternative, taking the crash answer as a pre-computed value from the caller, would put the
+    view resolution at every call site and let two of them disagree.
+
+What this module deliberately does *not* do: ``read_pace``/``read_urgency``, the ``as_of`` prefix
+slice and the no-look-ahead test (M5); resolve, validate or persist a threshold (M1 and M2 own that,
+and this module reads a resolved set); turn a band into a multiplier or a trade (M6 owns that
+table); and render, cache, store or explain any of it, or read a clock, a file or a database
+(plan D3 — M8 and phase 7 own the surface). It references no ``sqlite3``, ``pathlib``, ``open`` or
+``datetime.now``, so plan §7's purity walk passes it unchanged.
 """
 
 from __future__ import annotations
@@ -164,19 +246,35 @@ from typing import Literal
 
 import pandas as pd
 
+from app.analysis.correlation import episodes_for
 from app.analysis.episodes import current_drawdown
-from app.analysis.metrics import VOLATILITY_WINDOW, annualised_volatility, linear_trend
+from app.analysis.metrics import (
+    VOLATILITY_WINDOW,
+    annualised_volatility,
+    linear_trend,
+    trend_deviation,
+)
 from app.analysis.peaks import all_time_high
 from app.analysis.rules import ResolvedThresholds, RuleThresholdName
+from app.analysis.series import PriceSeries
+from app.analysis.settings import SeriesView
 
 # The bands, worst to best. A closed vocabulary, so a report or a chart cannot invent a sixth level,
 # and the order is load-bearing: selection walks this tuple and takes the last cut the score clears
 # (docstring clause 4).
 PaceBand = Literal["very_slow", "slow", "steady", "fast", "very_fast"]
 
+# The sell bands, least urgent to most (docstring clause 11). Closed for the same reason, and
+# ``hold`` is the implicit ``-inf`` cut, so ``band_cut`` is ``None`` there (clause 12).
+UrgencyBand = Literal["hold", "trim_slowly", "trim_faster", "sell_all"]
+
 # The band vocabulary in ascending order, from the literal so there is no second list to keep in
 # step. ``very_slow`` has the implicit ``-inf`` cut, so the four names below pair with four cuts.
 PACE_BANDS: tuple[PaceBand, ...] = ("very_slow", "slow", "steady", "fast", "very_fast")
+
+# The urgency band vocabulary in ascending order (docstring clause 11). ``hold`` is the implicit
+# ``-inf`` cut, so the three names below pair with the three urgency cuts.
+URGENCY_BANDS: tuple[UrgencyBand, ...] = ("hold", "trim_slowly", "trim_faster", "sell_all")
 
 # Which cut name selects each band above ``very_slow``, in band order (docstring clauses 4 and 5).
 # Written out literally rather than built with an f-string: mypy strict refuses a plain ``str``
@@ -186,6 +284,14 @@ BAND_CUT_NAMES: tuple[RuleThresholdName, ...] = (
     "pace_cut_2",
     "pace_cut_3",
     "pace_cut_4",
+)
+
+# Which cut name selects each urgency band above ``hold``, in band order (clause 11). Three cuts
+# divide four bands, and the same literal-vs-``str`` lesson applies.
+URGENCY_CUT_NAMES: tuple[RuleThresholdName, ...] = (
+    "urgency_cut_1",
+    "urgency_cut_2",
+    "urgency_cut_3",
 )
 
 # The closed input vocabulary. All six members are declared here even though M3 measures only the
@@ -204,6 +310,10 @@ RuleInputName = Literal[
 # The four inputs M3 evaluates, in the description's order: the order of ``PaceRead.inputs`` and of
 # the mask column of the docstring's table (docstring clause 1).
 PACE_INPUT_NAMES: tuple[RuleInputName, ...] = ("drawdown", "slope", "volatility_ratio", "recovery")
+
+# The three inputs the sell engine evaluates, in the description's order: the order of
+# ``UrgencyRead.inputs`` and of the mask column of clause 11's table.
+URGENCY_INPUT_NAMES: tuple[RuleInputName, ...] = ("trend_stretch", "slope", "crash")
 
 # Which direction of comparison fires an input (docstring clause 2). Spelled as a type rather than a
 # bool so a payload can be read without knowing which side the input is on.
@@ -227,8 +337,11 @@ FAST_VOLATILITY_WINDOW = 21
 
 # The warning vocabulary. ``PaceRead.warnings`` is a ``tuple[str, ...]``, so phase 7 can only match
 # on text: pinning the shape here is what stops a renderer chasing drifting prose — the same
-# discipline ``series.WARNING_FLAG_TEMPLATE`` states.
+# discipline ``series.WARNING_FLAG_TEMPLATE`` states. The urgency engine gets its *own* template
+# rather than sharing "rule input …": the pace string is asserted verbatim in M3's tests, so a
+# renaming here would be a phase-wide edit, not this milestone's.
 WARNING_UNKNOWN_INPUT_TEMPLATE = "pace input {name} is not measurable as of {as_of}"
+WARNING_UNKNOWN_URGENCY_INPUT_TEMPLATE = "urgency input {name} is not measurable as of {as_of}"
 
 
 @dataclass(frozen=True)
@@ -279,6 +392,35 @@ class PaceRead:
     """
 
     band: PaceBand | None
+    score: float | None
+    inputs: tuple[RuleInput, ...]
+    band_cut: float | None
+    as_of: dt.date
+    thresholds: ResolvedThresholds
+    warnings: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class UrgencyRead:
+    """A sell urgency read: the band, the score, the inputs that produced them, and provenance.
+
+    Field for field :class:`PaceRead`'s twin, differing only in the band vocabulary, so a renderer
+    that can print one can print the other and neither can grow a field the other lacks. ``inputs``
+    is the insertion-ordered tuple of the description's three inputs (docstring clause 10);
+    ``score`` is ``None`` exactly when no input was measurable, and ``band`` is ``None`` with it
+    (clause 12). ``band_cut`` is the cut that selected the band, and it is ``None`` for ``hold`` —
+    whose cut is the implicit ``-inf`` — and for the unmeasurable read, so ``band`` is what tells
+    those two apart.
+
+    ``as_of`` is the **last observation's** date, never today (clause 7), and ``thresholds`` is the
+    resolved set the read was computed from, carried for the reader and for phase 5's cache key.
+    ``warnings`` names every unmeasurable input and is empty for a fully measured read.
+
+    Frozen and scalars-only apart from the threshold record and the tuple, so a read is comparable
+    and cannot be edited in place by the renderer that prints it.
+    """
+
+    band: UrgencyBand | None
     score: float | None
     inputs: tuple[RuleInput, ...]
     band_cut: float | None
@@ -366,8 +508,59 @@ def pace_read_from_inputs(
     total = math.fsum(rule_input.weight for rule_input in known)
     raised = math.fsum(rule_input.weight for rule_input in known if rule_input.fired)
     score = raised / total
-    band, band_cut = _select_band(score, thresholds)
+    band, band_cut = _select_band(score, PACE_BANDS, BAND_CUT_NAMES, thresholds)
     return PaceRead(
+        band=band,
+        score=score,
+        inputs=tuple(inputs),
+        band_cut=band_cut,
+        as_of=as_of,
+        thresholds=thresholds,
+        warnings=warnings,
+    )
+
+
+def urgency_read_from_inputs(
+    inputs: Sequence[RuleInput], *, as_of: dt.date, thresholds: ResolvedThresholds
+) -> UrgencyRead:
+    """Turn three evaluated :class:`RuleInput` values into an urgency score, band and warnings.
+
+    The sell engine's twin of :func:`pace_read_from_inputs`, and deliberately the same arithmetic:
+    the weighted sum over the **known** inputs, ``math.fsum`` for the same bit-exact reason, the
+    closed-lower ``>=`` cut selection and the unmeasurable-input warnings, differing only in the
+    band vocabulary it selects from (docstring clauses 11 and 12) and in the warning template, so
+    the two engines' payloads cannot drift apart. Public for the same reason as its twin (clause 9):
+    masks ``001``/``101`` are unreachable from price data (clause 11), so the eight-row table is
+    only testable through this seam.
+
+    ``inputs`` is echoed as a tuple in the order given, so the caller decides the order the
+    breakdown prints in; ``as_of`` and ``thresholds`` are recorded rather than consulted, which is
+    what lets this be called with a date M5's prefix slice produced.
+    """
+    warnings = tuple(
+        WARNING_UNKNOWN_URGENCY_INPUT_TEMPLATE.format(name=rule_input.name, as_of=as_of.isoformat())
+        for rule_input in inputs
+        if not rule_input.known
+    )
+    known = tuple(rule_input for rule_input in inputs if rule_input.known)
+    if not known:
+        # Nothing measurable: no score, no band, and the warnings above name every input that could
+        # not be read (clause 12). Deliberately not a score of zero, which would read as "hold".
+        return UrgencyRead(
+            band=None,
+            score=None,
+            inputs=tuple(inputs),
+            band_cut=None,
+            as_of=as_of,
+            thresholds=thresholds,
+            warnings=warnings,
+        )
+
+    total = math.fsum(rule_input.weight for rule_input in known)
+    raised = math.fsum(rule_input.weight for rule_input in known if rule_input.fired)
+    score = raised / total
+    band, band_cut = _select_band(score, URGENCY_BANDS, URGENCY_CUT_NAMES, thresholds)
+    return UrgencyRead(
         band=band,
         score=score,
         inputs=tuple(inputs),
@@ -493,6 +686,133 @@ def _recovery_input(values: pd.Series[float], thresholds: ResolvedThresholds) ->
     )
 
 
+def sell_urgency(
+    series: PriceSeries, *, view: SeriesView, thresholds: ResolvedThresholds
+) -> UrgencyRead:
+    """Read the sell urgency at the last observation of ``series``, with the "why" breakdown.
+
+    The three inputs, in the description's order, each measured through the phase-3 function that
+    already owns the arithmetic (docstring clauses 10 and 11):
+
+    * ``trend_stretch`` — :func:`app.analysis.metrics.trend_deviation`, the signed fraction by which
+      the last observation sits above its log-linear trend, fired at or above
+      ``urgency_trend_stretch``. Unmeasurable only for a series too short to fit a line, which fires
+      nothing and is warned about.
+    * ``slope`` — :func:`recent_slope` over :data:`SLOPE_WINDOW` sessions, fired at or **below**
+      ``urgency_slope``: "no longer rising", the mirror image of buy pace's ``at_least``.
+    * ``crash`` — "a crash is under way", which is
+      :func:`app.analysis.correlation.episodes_for`'s last episode being unrecovered while
+      ``urgency_crash`` holds its ``0.0`` sentinel, or a flat depth comparison when it is positive
+      (clause 13). Always measurable on a non-empty series.
+
+    The score, the band and the warnings are :func:`urgency_read_from_inputs`' (clause 9).
+    ``as_of`` is the last observation's date (clause 7); this milestone takes no date parameter, so
+    every input is a function of the whole series it is handed — M5 adds the prefix slice that makes
+    it causal.
+
+    ``view`` reaches only the crash input: a crash is defined relative to it, so
+    :func:`~app.analysis.correlation.episodes_for` resolves the view's ``crash`` kind,
+    ``crash_threshold`` and ``volatility_k`` in one place rather than every call site deciding
+    (clause 14).
+
+    Raises
+    ------
+    ValueError
+        ``series`` is empty: there is no observation to read an urgency at. Or ``view`` asks for a
+        crash definition :mod:`app.analysis.episodes` refuses — no observations, a threshold that is
+        not a fraction in ``(0, 1)``, or a ``k`` that is not finite and positive.
+
+    """
+    if series.values.empty:
+        raise ValueError("cannot compute a sell urgency read for an empty series")
+
+    as_of = pd.Timestamp(series.index[-1]).date()
+    inputs = (
+        _trend_stretch_input(series.values, thresholds),
+        _urgency_slope_input(series.values, thresholds),
+        _crash_input(series, view=view, thresholds=thresholds),
+    )
+    return urgency_read_from_inputs(inputs, as_of=as_of, thresholds=thresholds)
+
+
+def _trend_stretch_input(values: pd.Series[float], thresholds: ResolvedThresholds) -> RuleInput:
+    """Return the ``trend_stretch`` input: the signed trend deviation, fired at or above.
+
+    A whole-history statistic, so "stretched" on a thirty-year series and on a three-year one mean
+    different things; that is the plan's unit (``metrics.trend_deviation``) and it is documented
+    rather than corrected, because no shorter window is given for it.
+    """
+    return _rule_input(
+        "trend_stretch",
+        trend_deviation(values),
+        "at_least",
+        thresholds=thresholds,
+        threshold_name="urgency_trend_stretch",
+        weight_name="urgency_weight_stretch",
+    )
+
+
+def _urgency_slope_input(values: pd.Series[float], thresholds: ResolvedThresholds) -> RuleInput:
+    """Return the ``slope`` input: the trailing one-month slope, fired at or **below** (clause 10).
+
+    The wiring trap this function exists next to: the input name is shared with buy pace's
+    ``slope``, but the threshold, the weight and the direction are all the urgency engine's. A
+    seller wants a market that has *stopped* rising, so ``at_most``; a test pins the pair.
+    """
+    return _rule_input(
+        "slope",
+        recent_slope(values),
+        "at_most",
+        thresholds=thresholds,
+        threshold_name="urgency_slope",
+        weight_name="urgency_weight_slope",
+    )
+
+
+def _crash_input(
+    series: PriceSeries, *, view: SeriesView, thresholds: ResolvedThresholds
+) -> RuleInput:
+    """Return the ``crash`` input: depth as the value, the episode state as the flag (clause 13).
+
+    The one input whose ``fired`` is not ``value >= threshold``, and deliberately so:
+    ``urgency_crash``'s ``0.0`` is the sentinel "use the view's crash definition", so it is echoed
+    as ``threshold`` but never compared when it holds that value — a ``0.0 >= 0.0`` test on an
+    indicator would fire on a calm market. ``value`` is the current depth below the running peak, in
+    buy pace's own ``drawdown`` unit, so one input unit serves the phase.
+
+    A crash is an episode *state*, not a scalar crossing: a market that peaked at 100, fell to 70
+    and has since climbed to 95 is unrecovered while its current depth is only 5 %. That is why the
+    payload can hold a flag its own two numbers do not explain, and it is stated in the docstring
+    rather than hidden.
+    """
+    depth = -current_drawdown(series.values)
+    threshold = thresholds.values["urgency_crash"]
+    if threshold == 0.0:
+        fired = _crash_under_way(series, view=view)
+    else:
+        fired = _fires(depth, threshold, "at_least")
+    return _rule_input(
+        "crash",
+        depth,
+        "at_least",
+        thresholds=thresholds,
+        threshold_name="urgency_crash",
+        weight_name="urgency_weight_crash",
+        fired=fired,
+    )
+
+
+def _crash_under_way(series: PriceSeries, *, view: SeriesView) -> bool:
+    """Return whether ``view``'s crash definition leaves an episode unrecovered (clause 13).
+
+    Kept as its own small function on purpose: ``episodes_for`` is an O(n) full-history scan, so
+    when M6 needs the crash flag faster this is the one place to change it rather than a rule
+    scattered through the builder.
+    """
+    found = episodes_for(series, view=view)
+    return bool(found) and not found[-1].recovered
+
+
 def _rule_input(
     name: RuleInputName,
     value: float | None,
@@ -501,6 +821,7 @@ def _rule_input(
     thresholds: ResolvedThresholds,
     threshold_name: RuleThresholdName,
     weight_name: RuleThresholdName,
+    fired: bool | None = None,
 ) -> RuleInput:
     """Build one :class:`RuleInput`, deciding ``fired`` from ``known`` and the comparison.
 
@@ -509,6 +830,12 @@ def _rule_input(
     refused anything that is not a positive whole number over a total of ``WEIGHT_TOTAL``, so the
     resolved ``float`` is integral and ``int`` loses nothing. ``fired`` is decided *after* the
     ``None`` check so an unmeasurable input can never fire, whatever its comparison (clause 6).
+
+    ``fired`` overrides the value-against-threshold decision, and exists for exactly one caller:
+    the urgency ``crash`` input, whose flag is an episode *state* rather than a scalar crossing
+    (docstring clause 13). The override is still filtered through ``known``, so an unmeasurable
+    input cannot fire through it either. Every other input leaves it ``None`` and gets the
+    comparison.
     """
     weight = int(thresholds.values[weight_name])
     threshold = thresholds.values[threshold_name]
@@ -527,7 +854,7 @@ def _rule_input(
         value=value,
         threshold=threshold,
         comparison=comparison,
-        fired=_fires(value, threshold, comparison),
+        fired=_fires(value, threshold, comparison) if fired is None else fired,
         weight=weight,
         known=True,
     )
@@ -538,17 +865,29 @@ def _fires(value: float, threshold: float, comparison: Comparison) -> bool:
     return value >= threshold if comparison == "at_least" else value <= threshold
 
 
-def _select_band(score: float, thresholds: ResolvedThresholds) -> tuple[PaceBand, float | None]:
-    """Return the band ``score`` lands in and the cut that selected it (docstring clauses 4 and 5).
+def _select_band[BandType: str](
+    score: float,
+    bands: tuple[BandType, ...],
+    cut_names: tuple[RuleThresholdName, ...],
+    thresholds: ResolvedThresholds,
+) -> tuple[BandType, float | None]:
+    """Return the band ``score`` lands in and the cut that selected it (docstring clauses 4, 5, 11).
+
+    Parameterised over the band vocabulary so the two engines share one selection rather than two
+    copies that can drift: ``bands`` is the closed vocabulary in ascending order and ``cut_names``
+    the cut that divides each band from the one below, in the same order. The ``zip``'s
+    ``strict=True`` is what keeps the 5-bands/4-cuts and 4-bands/3-cuts pairings checked rather than
+    assumed.
 
     The cuts strictly increase — :func:`app.analysis.rules.resolve_thresholds` refuses a set where
     they do not — so walking them in band order and keeping the last one the score clears is the
-    same as taking the highest satisfied cut. ``very_slow`` keeps the implicit ``-inf`` and
-    therefore a ``band_cut`` of ``None``, which is why the return type allows it.
+    same as taking the highest satisfied cut. The lowest band (``very_slow`` for pace, ``hold`` for
+    urgency) keeps the implicit ``-inf`` and therefore a ``band_cut`` of ``None``, which is why the
+    return type allows it.
     """
-    band: PaceBand = PACE_BANDS[0]
+    band: BandType = bands[0]
     band_cut: float | None = None
-    for candidate, cut_name in zip(PACE_BANDS[1:], BAND_CUT_NAMES, strict=True):
+    for candidate, cut_name in zip(bands[1:], cut_names, strict=True):
         cut = thresholds.values[cut_name]
         if score >= cut:
             band = candidate

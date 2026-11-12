@@ -1,11 +1,11 @@
-"""Tests for the buy pace engine: the slope primitive, the four inputs and the score-to-band table.
+"""Tests for the two pace engines: the slope primitive, the inputs, and the score-to-band tables.
 
-Every expected number here is written out in this file — the docstring's table and the plan's §6.1
-thresholds, restated — so a wrong weight, a swapped comparison or a drifted cut cannot make a test
-agree with the implementation. Each section names the docstring clause of :mod:`app.analysis.pace`
-it pins, so a regression says which decision it broke.
+Every expected number here is written out in this file — the module docstring's tables and the
+plan's §6.1 thresholds, restated — so a wrong weight, a swapped comparison or a drifted cut cannot
+make a test agree with the implementation. Each section names the docstring clause of
+:mod:`app.analysis.pace` it pins, so a regression says which decision it broke.
 
-Five fixtures carry the weight of this milestone, and each exists because a plausible wrong
+Five fixtures carry the weight of the buy-pace milestone, and each exists because a plausible wrong
 implementation passes without it:
 
 * **The exact exponential** (``100·exp(g·t)`` over a business-day index, with
@@ -34,10 +34,26 @@ implementation passes without it:
   bundle — where the unknown input fires nothing, the score is normalised over the *known* weights,
   and the warning names the input.
 
-What this file deliberately does *not* test: the sell urgency engine, ``read_pace``/``read_urgency``
-and the causal prefix slice (M4/M5 own them), the threshold vocabulary and its defaults (M1), and
-any band-to-multiplier or trading arithmetic (M6). Nothing here needs a database, a fixture from
-``conftest.py`` or a clock.
+The sell-urgency section reuses that discipline, and its own three fixtures exist for the reasons
+clause 11 and 13 give:
+
+* **The eight-row table** (:data:`EXPECTED_URGENCY_TABLE`), in the fixed order
+  ``trend_stretch, slope, crash``. Masks ``001`` and ``101`` are unreachable from price data — a
+  crash of any depth drags the one-month slope negative — so, exactly as for pace, the table is
+  asserted through the public seam rather than through eight contrived series.
+* **The stretched-but-rising market** (a long gentle trend plus a final spurt whose last month is
+  still climbing) is the description's ``trend_stretch`` case stated as a designed experiment: the
+  premise (``trend_deviation >= 0.25`` *and* ``recent_slope > 0``) is asserted before the
+  conclusion, because ``trend_deviation`` refits the whole history and a naive "+35 % spurt" does
+  not read as 35 % above trend.
+* **The partially recovered market** (``100 → 70 → 95``) is the strongest test in the milestone:
+  its episode is unrecovered — still "a crash under way" — while its current depth is 5 %, so it
+  proves the ``crash`` flag comes from ``episodes_for`` and not from a second, scalar copy of the
+  crash rule (clause 13).
+
+What this file deliberately does *not* test: ``read_pace``/``read_urgency`` and the causal prefix
+slice (M5 owns them), the threshold vocabulary and its defaults (M1), and any band-to-multiplier or
+trading arithmetic (M6). Nothing here needs a database, a fixture from ``conftest.py`` or a clock.
 """
 
 from __future__ import annotations
@@ -56,16 +72,23 @@ from app.analysis.pace import (
     MIN_POINTS_FOR_SLOPE,
     PACE_INPUT_NAMES,
     SLOPE_WINDOW,
+    URGENCY_INPUT_NAMES,
     Comparison,
     PaceBand,
     PaceRead,
     RuleInput,
     RuleInputName,
+    UrgencyBand,
+    UrgencyRead,
     buy_pace,
     pace_read_from_inputs,
     recent_slope,
+    sell_urgency,
+    urgency_read_from_inputs,
 )
 from app.analysis.rules import ResolvedThresholds, RuleThresholdName, resolve_thresholds
+from app.analysis.series import PriceSeries
+from app.analysis.settings import SeriesMeta, SeriesView
 
 # The module's two exported constants, restated by hand: one trading month of sessions, and the two
 # points a line needs. Derived from nothing, so a changed constant fails here first.
@@ -132,6 +155,62 @@ EXPECTED_BAND_CUTS: dict[PaceBand, float | None] = {
 # date (docstring clause 7), and these reads are not computed from a series at all.
 AS_OF = dt.date(2024, 3, 1)
 
+# --- the sell engine's restated vocabulary (docstring clauses 10-12) ------------------
+
+# The three sell inputs in the description's order — the order of ``UrgencyRead.inputs`` and of the
+# urgency mask column below.
+EXPECTED_URGENCY_INPUT_ORDER: tuple[RuleInputName, ...] = ("trend_stretch", "slope", "crash")
+
+# Per input: the threshold name it is compared against, the weight name it carries, and the
+# direction of the comparison. ``slope`` is the mirror of its buy-pace namesake — ``at_most`` here,
+# ``at_least`` there — which is the wiring this table exists to pin (clause 10).
+URGENCY_INPUT_SPECS: tuple[
+    tuple[RuleInputName, RuleThresholdName, RuleThresholdName, Comparison], ...
+] = (
+    ("trend_stretch", "urgency_trend_stretch", "urgency_weight_stretch", "at_least"),
+    ("slope", "urgency_slope", "urgency_weight_slope", "at_most"),
+    ("crash", "urgency_crash", "urgency_weight_crash", "at_least"),
+)
+
+# The module docstring's eight-row urgency table, the 2/2/4 weights restated, in the fixed input
+# order ``trend_stretch, slope, crash``. Written out by hand and deliberately not derived.
+EXPECTED_URGENCY_TABLE: tuple[tuple[str, float, UrgencyBand], ...] = (
+    ("000", 0.0, "hold"),
+    ("001", 0.5, "trim_faster"),
+    ("010", 0.25, "trim_slowly"),
+    ("011", 0.75, "sell_all"),
+    ("100", 0.25, "trim_slowly"),
+    ("101", 0.75, "sell_all"),
+    ("110", 0.5, "trim_faster"),
+    ("111", 1.0, "sell_all"),
+)
+
+# The cut that selects each urgency band at the shipped defaults. ``hold``'s cut is the implicit
+# ``-inf``, so its ``band_cut`` is ``None`` — a real state, not "no band" (clause 12).
+EXPECTED_URGENCY_BAND_CUTS: dict[UrgencyBand, float | None] = {
+    "hold": None,
+    "trim_slowly": 0.25,
+    "trim_faster": 0.5,
+    "sell_all": 0.75,
+}
+
+# The meta every hand-built ``PriceSeries`` here carries. ``crash_threshold=None`` on a view means
+# this class's default, which is what the view-dependence test leans on.
+SP500_META = SeriesMeta(
+    id="sp500",
+    name="S&P 500",
+    asset_class="equity",
+    measure="price",
+    currency="USD",
+)
+BOND_META = SeriesMeta(
+    id="tlt",
+    name="Treasuries",
+    asset_class="bond",
+    measure="price",
+    currency="USD",
+)
+
 # One 10 %-a-year exact exponential's per-calendar-day log growth, so its annualised slope is 0.10
 # (an independent figure, not read back off the module).
 GROWTH_10_PCT_PER_YEAR = math.log(1.10) / 365.25
@@ -194,6 +273,130 @@ def _read_for_mask(mask: str, thresholds: ResolvedThresholds | None = None) -> P
     return pace_read_from_inputs(
         _inputs_from_mask(mask, resolved), as_of=AS_OF, thresholds=resolved
     )
+
+
+def _price_series(values: Sequence[float], *, meta: SeriesMeta = SP500_META) -> PriceSeries:
+    """Build a ``PriceSeries`` directly over consecutive calendar days, with no store involved.
+
+    Constructed rather than built so these tests stay offline and independent of ``build_series``'s
+    windowing and duplicate rules: the invariants ``PriceSeries`` documents (a sorted, unique index;
+    ``float64`` values in one order) are written here by hand, exactly as
+    ``test_analysis_correlation.py`` does for the same reason.
+    """
+    index = pd.DatetimeIndex(
+        [dt.date(2020, 1, 1) + dt.timedelta(days=offset) for offset in range(len(values))],
+        name="date",
+    )
+    series = pd.Series([float(value) for value in values], index=index, dtype="float64")
+    return PriceSeries(
+        meta=meta,
+        index=index,
+        values=series,
+        basis="price",
+        source_span=(index[0].date(), index[-1].date()),
+    )
+
+
+def _price_series_from(values: pd.Series[float], *, meta: SeriesMeta = SP500_META) -> PriceSeries:
+    """Wrap an already-indexed ``values`` series in a ``PriceSeries``, index and all.
+
+    Needed wherever the *index itself* is part of the experiment: the slope is a log-linear fit
+    against calendar days, so a business-day fixture rebuilt over consecutive calendar days would
+    measure a different slope. Wrapping preserves the fixture exactly.
+    """
+    return PriceSeries(
+        meta=meta,
+        index=pd.DatetimeIndex(values.index, name="date"),
+        values=values,
+        basis="price",
+        source_span=(
+            pd.Timestamp(values.index[0]).date(),
+            pd.Timestamp(values.index[-1]).date(),
+        ),
+    )
+
+
+def _urgency_inputs_from_mask(mask: str, thresholds: ResolvedThresholds) -> tuple[RuleInput, ...]:
+    """Return three known :class:`RuleInput` values whose flags are ``mask``, in input order."""
+    return tuple(
+        RuleInput(
+            name=name,
+            value=1.0,
+            threshold=thresholds.values[threshold_name],
+            comparison=comparison,
+            fired=flag == "1",
+            weight=int(thresholds.values[weight_name]),
+            known=True,
+        )
+        for (name, threshold_name, weight_name, comparison), flag in zip(
+            URGENCY_INPUT_SPECS, mask, strict=True
+        )
+    )
+
+
+def _urgency_read_for_mask(mask: str, thresholds: ResolvedThresholds | None = None) -> UrgencyRead:
+    """Return the urgency read the seam produces for one flag combination."""
+    resolved = resolve_thresholds() if thresholds is None else thresholds
+    return urgency_read_from_inputs(
+        _urgency_inputs_from_mask(mask, resolved), as_of=AS_OF, thresholds=resolved
+    )
+
+
+def _stretched_and_rising_values() -> list[float]:
+    """Return a long gentle rise plus a final spurt whose last month is still climbing.
+
+    The description's ``trend_stretch`` case: ``100·exp(0.0003·days)`` for 250 sessions, then a
+    cumulative ``exp(0.01·spurt)`` on top of it, so the last :data:`SLOPE_WINDOW` observations rise
+    briskly and ``trend_deviation`` reads well above ``urgency_trend_stretch``. The spurt is
+    cumulative rather than a single jump, because a step would leave the one-month slope
+    meaningless (one big move and twenty flat ones).
+
+    Calibrated, not guessed: ``trend_deviation`` refits the whole history *including* the spurt, so
+    the stretch is far smaller than the spurt's own size — a +35 % end-spurt does not read 35 %
+    above trend. The tests assert the premise (``>= 0.25`` and ``slope > 0``) separately from the
+    conclusion, so a miscalibration says which half broke.
+    """
+    index = pd.bdate_range(start=dt.date(2015, 1, 6), periods=300)
+    values: list[float] = []
+    for position, day in enumerate(index):
+        value = 100.0 * math.exp(0.0003 * (day - index[0]).days)
+        if position >= 250:
+            value *= math.exp(0.01 * (position - 250 + 1))
+        values.append(value)
+    return values
+
+
+def _rise_then_fall_values() -> list[float]:
+    """Return a 30-session rise followed by a 30 % fall: a crash an equity view recognises.
+
+    The fall is multiplicative off the peak so the depth *is* 30 %, which is what makes the premise
+    (``depth >= 0.20``, an unrecovered episode) checkable at a glance rather than a number to take
+    on trust.
+    """
+    rising = [100.0 + offset for offset in range(30)]
+    peak = rising[-1]
+    return rising + [peak * factor for factor in (0.95, 0.90, 0.85, 0.80, 0.75, 0.70)]
+
+
+def _partially_recovered_values() -> list[float]:
+    """Return ``100 → 70 → 95``: unrecovered, but only 5 % below the high (clause 13).
+
+    The series that proves the ``crash`` flag is an episode *state*: the running peak is 100, the
+    fall to 70 is a 30 % episode an equity view reports as unrecovered, and the climb back to 95
+    takes the **current depth** down to 5 % — well under any flat ``urgency_crash`` and well under
+    the view's own 20 %. A scalar re-implementation of the crash rule would report no crash.
+    """
+    return [100.0] * 10 + [70.0] + [95.0] * 5
+
+
+def _flat_then_fall_values(count: int, *, fall: float) -> list[float]:
+    """Return ``count - 1`` observations at 100 followed by one at ``100·(1 - fall)``.
+
+    The shape the view-dependence test needs: a single fall whose *size* is the only variable, so
+    the same values under a bond view (10 % default) and an equity view (20 % default) differ in
+    exactly one thing — which crash definition the view supplies.
+    """
+    return [100.0] * (count - 1) + [100.0 * (1.0 - fall)]
 
 
 def _ordering_series(*, turned_up: bool) -> pd.Series[float]:
@@ -570,3 +773,440 @@ def test_a_deep_and_falling_read_scores_below_a_deep_and_turned_up_one() -> None
     assert falling.score is not None
     assert turned_up.score is not None
     assert falling.score < turned_up.score
+
+
+# --- clauses 10-12: the sell vocabulary, the order and the eight-row table -------------
+
+
+def test_the_urgency_vocabulary_is_closed_at_four_bands() -> None:
+    """The sell bands and the three sell inputs are closed vocabularies (clauses 10 and 11)."""
+    assert set(get_args(UrgencyBand)) == {"hold", "trim_slowly", "trim_faster", "sell_all"}
+    assert URGENCY_INPUT_NAMES == EXPECTED_URGENCY_INPUT_ORDER
+    # The two engines share exactly one input *name*, and it is ``slope``.
+    assert set(URGENCY_INPUT_NAMES) & set(PACE_INPUT_NAMES) == {"slope"}
+
+
+@pytest.mark.parametrize(("mask", "score", "band"), EXPECTED_URGENCY_TABLE)
+def test_every_urgency_flag_combination_lands_on_the_documented_band(
+    mask: str, score: float, band: UrgencyBand
+) -> None:
+    """All eight masks land on the docstring's table, score and band (clause 11).
+
+    Asserted on the arithmetic rather than on eight price series because masks ``001`` and ``101`` —
+    a crash without a non-positive recent slope — are unreachable from price data: a fall deep
+    enough to be an episode drags the one-month slope negative. Declaring them here is what makes
+    the arithmetic total, and the seam is public so a test can drive them (clause 9).
+    """
+    read = _urgency_read_for_mask(mask)
+
+    assert read.score == score
+    assert read.band == band
+    assert read.band_cut == EXPECTED_URGENCY_BAND_CUTS[band]
+    assert read.warnings == ()
+    assert read.as_of == AS_OF
+
+
+def test_all_four_urgency_bands_are_reachable() -> None:
+    """Every band appears in the table, and ``hold`` is the only one with no cut (clause 12)."""
+    bands = {band for _, _, band in EXPECTED_URGENCY_TABLE}
+
+    assert bands == set(EXPECTED_URGENCY_BAND_CUTS)
+    no_cut = [mask for mask, _, band in EXPECTED_URGENCY_TABLE if band == "hold"]
+    assert no_cut == ["000"]
+
+
+def test_every_non_hold_band_starts_exactly_on_its_cut() -> None:
+    """The lowest score in each non-hold band *is* that band's cut (clauses 11 and 12).
+
+    The phase's cleanest boundary statement, and why the ``2/2/4`` weights were chosen: ``0.25``,
+    ``0.5`` and ``0.75`` are all exact in binary, so a band's floor is a value rather than a
+    straddle (plan §2.2, D6). ``sell_all`` covers two reachable scores, so its floor is asserted
+    rather than its every member.
+    """
+    floors = {
+        band: min(score for _, score, candidate in EXPECTED_URGENCY_TABLE if candidate == band)
+        for band in EXPECTED_URGENCY_BAND_CUTS
+        if band != "hold"
+    }
+
+    assert floors == {
+        band: cut for band, cut in EXPECTED_URGENCY_BAND_CUTS.items() if cut is not None
+    }
+    # And each floor is the resolved cut itself, not merely equal to the literal above.
+    thresholds = resolve_thresholds()
+    assert floors["trim_slowly"] == thresholds.values["urgency_cut_1"] == 0.25
+    assert floors["trim_faster"] == thresholds.values["urgency_cut_2"] == 0.5
+    assert floors["sell_all"] == thresholds.values["urgency_cut_3"] == 0.75
+
+
+def test_the_seam_normalises_the_urgency_score_over_eight() -> None:
+    """A fully measured sell score is ``raised / 8``, so every reachable value is dyadic."""
+    for mask, score, _ in EXPECTED_URGENCY_TABLE:
+        read = _urgency_read_for_mask(mask)
+        raised = sum(rule_input.weight for rule_input in read.inputs if rule_input.fired)
+        assert read.score == raised / 8
+        assert read.score == score
+
+
+def test_a_reweighted_stretch_flag_lands_exactly_on_the_second_cut() -> None:
+    """``4/8 == urgency_cut_2`` exactly, so a stretch-only read is ``trim_faster`` at weight four.
+
+    A re-weighting of ``stretch 4, slope 2, crash 2`` totals eight, so
+    :func:`app.analysis.rules.resolve_thresholds` accepts it, and it puts one fired input exactly on
+    the second cut — plan D6's closed-lower rule stated where it is representable. The same mask at
+    the shipped ``2/2/4`` is ``0.25``, which is ``trim_slowly``.
+    """
+    reweighted = resolve_thresholds(
+        {"urgency_weight_stretch": 4.0, "urgency_weight_slope": 2.0, "urgency_weight_crash": 2.0}
+    )
+    assert reweighted.values["urgency_cut_2"] == 0.5
+
+    exact = _urgency_read_for_mask("100", reweighted)
+    assert exact.score == reweighted.values["urgency_cut_2"]
+    assert exact.band == "trim_faster"
+    assert exact.band_cut == 0.5
+
+    shipped = _urgency_read_for_mask("100", resolve_thresholds())
+    assert shipped.score == 0.25
+    assert shipped.band == "trim_slowly"
+
+    # The same edit on a real series, so the seam's arithmetic is not the only witness.
+    stretched = sell_urgency(
+        _price_series(_stretched_and_rising_values()),
+        view=SeriesView(),
+        thresholds=reweighted,
+    )
+    assert [rule_input.fired for rule_input in stretched.inputs] == [True, False, False]
+    assert stretched.score == 0.5
+    assert stretched.band == "trim_faster"
+
+
+# --- clauses 10 and 14: the shared ``slope`` name, and the two engines' own wiring ------
+
+
+def test_the_two_slope_inputs_carry_their_own_thresholds_and_weights() -> None:
+    """``slope`` is the one shared name, and it is the likeliest wiring bug (clause 10).
+
+    Both engines measure the same trailing slope, but a buyer wants "has turned up" (``at_least``)
+    and a seller wants "has stopped rising" (``at_most``). The threshold name, the weight name and
+    the direction must all be the urgency engine's inside an urgency read — a copy-paste of the pace
+    wiring would read ``pace_slope``'s threshold and fire on the opposite sign.
+    """
+    values = _exponential_series(GROWTH_10_PCT_PER_YEAR, 40)
+    thresholds = resolve_thresholds()
+
+    pace_read = buy_pace(values, thresholds=thresholds)
+    urgency_read = sell_urgency(
+        _price_series_from(values), view=SeriesView(), thresholds=thresholds
+    )
+
+    pace_slope = pace_read.inputs[1]
+    urgency_slope = urgency_read.inputs[1]
+    assert pace_slope.name == urgency_slope.name == "slope"
+    assert pace_slope.comparison == "at_least"
+    assert urgency_slope.comparison == "at_most"
+    assert pace_slope.threshold == thresholds.values["pace_slope"]
+    assert urgency_slope.threshold == thresholds.values["urgency_slope"]
+    assert pace_slope.weight == 2
+    assert urgency_slope.weight == 2
+    # Same measurement, opposite verdict: a rising market turns a buyer on and a seller off.
+    assert pace_slope.value == urgency_slope.value
+    assert pace_slope.fired is True
+    assert urgency_slope.fired is False
+
+
+# --- clauses 10, 11 and 13: real-series fixtures ---------------------------------------
+
+
+def test_a_calm_and_rising_market_is_a_hold() -> None:
+    """Nothing is stretched, nothing has stopped rising, no crash: the empty mask is ``hold``.
+
+    The fixture keeps its own business-day index (``_price_series_from``), because the slope is a
+    fit against *calendar* days: relabelling the same values onto consecutive calendar days would
+    compress a year of sessions into a season and change the number under test.
+    """
+    values = _exponential_series(GROWTH_10_PCT_PER_YEAR, 300)
+
+    read = sell_urgency(
+        _price_series_from(values), view=SeriesView(), thresholds=resolve_thresholds()
+    )
+
+    # The premise, before the conclusion: an exact exponential sits *on* its own trend, so the
+    # stretch is ~0 and the slope is the fixture's independent 10 %.
+    assert read.inputs[0].value == pytest.approx(0.0, abs=1e-9)
+    assert read.inputs[1].value == pytest.approx(0.10, rel=1e-9)
+    assert [rule_input.fired for rule_input in read.inputs] == [False, False, False]
+    assert read.score == 0.0
+    assert read.band == "hold"
+    assert read.band_cut is None
+
+
+def test_a_stretched_but_rising_market_trims_slowly() -> None:
+    """The description's ``trend_stretch`` case: stretched alone reads ``trim_slowly`` (clause 11).
+
+    A designed experiment, not a tuned fixture. The premise is asserted first — the last
+    observation really is at least ``urgency_trend_stretch`` above its log-linear trend *and* the
+    one-month slope really is positive — because ``trend_deviation`` refits the whole history
+    including the end-spurt, so the stretch is much smaller than the spurt itself. If that premise
+    ever fails, the default is wrong rather than the implementation, and this test says which.
+    """
+    series = _price_series(_stretched_and_rising_values())
+
+    read = sell_urgency(series, view=SeriesView(), thresholds=resolve_thresholds())
+
+    stretch, slope, crash = read.inputs
+    assert stretch.value is not None
+    assert stretch.value >= 0.25
+    assert slope.value is not None
+    assert slope.value > 0.0
+    assert stretch.fired is True
+    assert slope.fired is False
+    assert crash.fired is False
+    assert read.score == 0.25
+    assert read.band == "trim_slowly"
+    assert read.band_cut == 0.25
+
+
+def test_a_crash_under_way_reads_faster_than_a_stretched_but_rising_market() -> None:
+    """The description's ordering on real fixtures: stretch alone is slower than a crash.
+
+    The same assertion the eight-row table makes arithmetically (``100`` against ``001``/``011``),
+    driven here through two price series so a fixture and its arithmetic cannot disagree.
+    """
+    stretched = sell_urgency(
+        _price_series(_stretched_and_rising_values()),
+        view=SeriesView(),
+        thresholds=resolve_thresholds(),
+    )
+    crashing = sell_urgency(
+        _price_series(_rise_then_fall_values()),
+        view=SeriesView(),
+        thresholds=resolve_thresholds(),
+    )
+
+    # Each premise: the first fires stretch alone, the second fires slope and crash.
+    assert [rule_input.fired for rule_input in stretched.inputs] == [True, False, False]
+    assert [rule_input.fired for rule_input in crashing.inputs] == [False, True, True]
+
+    assert stretched.score is not None
+    assert crashing.score is not None
+    assert stretched.score < crashing.score
+    assert stretched.band == "trim_slowly"
+    assert crashing.band == "sell_all"
+
+
+def test_a_rise_then_a_thirty_percent_fall_is_a_crash_under_way() -> None:
+    """A 30 % fall off the peak is an unrecovered episode for an equity view, so ``crash`` fires."""
+    series = _price_series(_rise_then_fall_values())
+
+    read = sell_urgency(series, view=SeriesView(), thresholds=resolve_thresholds())
+
+    crash = read.inputs[2]
+    # The premise: the depth really is 30 %, well past the equity class' own 20 %.
+    assert crash.value is not None
+    assert crash.value == pytest.approx(0.30)
+    assert crash.value >= 0.20
+    assert crash.fired is True
+    assert crash.threshold == 0.0
+    assert crash.comparison == "at_least"
+    assert read.band == "sell_all"
+
+
+# --- clause 13: the crash flag is an episode state, not a scalar crossing ---------------
+
+
+def test_a_partially_recovered_market_is_still_a_crash_under_way() -> None:
+    """``100 → 70 → 95``: unrecovered, but only 5 % below the high (clause 13).
+
+    The strongest test in the milestone. The episode's peak is 100 and its trough 70, and 95 is
+    below 100, so ``episodes_for`` reports an unrecovered episode — "a crash is under way". The
+    current depth, though, is 5 %: far under any flat ``urgency_crash`` and far under the view's own
+    20 %. A second, scalar copy of the crash rule would therefore report no crash, and this test is
+    what proves the flag comes from the episode scan.
+    """
+    series = _price_series(_partially_recovered_values())
+
+    read = sell_urgency(series, view=SeriesView(), thresholds=resolve_thresholds())
+
+    crash = read.inputs[2]
+    assert crash.value is not None
+    assert crash.value == pytest.approx(0.05)
+    assert crash.value < 0.20
+    assert crash.fired is True
+    # The payload says so honestly: the flag and its own two numbers do not agree, by design.
+    assert crash.threshold == 0.0
+
+    # ``slope`` is unmeasurable on a 16-observation series, so the score is normalised over the
+    # known weights — ``2 + 4`` — and ``4/6`` is not dyadic. That is clause 3's stated cost.
+    slope = read.inputs[1]
+    assert slope.known is False
+    assert slope.fired is False
+    assert read.score == pytest.approx(4 / 6)
+    assert read.band == "trim_faster"
+    assert read.warnings == (
+        f"urgency input slope is not measurable as of {read.as_of.isoformat()}",
+    )
+
+
+@pytest.mark.parametrize(("meta", "expected_fired"), [(BOND_META, True), (SP500_META, False)])
+def test_the_same_fifteen_percent_fall_is_a_crash_for_bonds_and_not_for_equities(
+    meta: SeriesMeta, expected_fired: bool
+) -> None:
+    """``crash_threshold=None`` means the asset class' own default, resolved in one place.
+
+    The same values, the same view, the same 15 % fall: a bond's default threshold is 10 % so the
+    episode exists, an equity's is 20 % so it does not. That flip is only possible if
+    :func:`app.analysis.correlation.episodes_for` is the single resolution of "what a crash is"
+    rather than a second copy here — a copy would have to know ``asset_class`` and would either
+    agree twice or drift.
+    """
+    series = _price_series(_flat_then_fall_values(25, fall=0.15), meta=meta)
+    assert series.meta.asset_class == meta.asset_class
+
+    read = sell_urgency(series, view=SeriesView(), thresholds=resolve_thresholds())
+
+    crash = read.inputs[2]
+    # The premise: the depth is the same 15 % under both metas, and the slope is measurable.
+    assert crash.value == pytest.approx(0.15)
+    assert read.inputs[1].known is True
+    assert crash.fired is expected_fired
+
+
+def test_a_positive_urgency_crash_threshold_overrides_the_view_with_a_flat_depth() -> None:
+    """A positive ``urgency_crash`` is a flat threshold of its own, not the sentinel (clause 13).
+
+    A 5 % dip is no crash under the equity view, and the sentinel run says so. Editing the threshold
+    down to ``0.02`` makes the same depth fire — and ``0.10`` makes it not fire — so the override
+    branch really is ``depth >= urgency_crash`` rather than a silently retained episode scan.
+    """
+    series = _price_series([100.0] * 20 + [95.0])
+
+    sentinel = sell_urgency(series, view=SeriesView(), thresholds=resolve_thresholds())
+    low = sell_urgency(
+        series, view=SeriesView(), thresholds=resolve_thresholds({"urgency_crash": 0.02})
+    )
+    high = sell_urgency(
+        series, view=SeriesView(), thresholds=resolve_thresholds({"urgency_crash": 0.10})
+    )
+
+    assert sentinel.inputs[2].value == pytest.approx(0.05)
+    assert sentinel.inputs[2].fired is False
+    assert low.inputs[2].threshold == 0.02
+    assert low.inputs[2].fired is True
+    assert high.inputs[2].threshold == 0.10
+    assert high.inputs[2].fired is False
+
+
+# --- clauses 9, 12 and 14: the seam's measurability states, refusals and echo -------------
+
+
+def test_a_short_series_leaves_the_slope_unknown_and_warns() -> None:
+    """Below one full window the slope is unmeasurable, fires nothing and is named."""
+    series = _price_series([100.0 * (1.01**step) for step in range(SLOPE_WINDOW - 1)])
+
+    read = sell_urgency(series, view=SeriesView(), thresholds=resolve_thresholds())
+
+    slope = read.inputs[1]
+    assert slope.value is None
+    assert slope.known is False
+    assert slope.fired is False
+    # The threshold is echoed even when it could not be compared, and so is the direction.
+    assert slope.threshold == 0.0
+    assert slope.comparison == "at_most"
+    assert slope.weight == 2
+    assert read.warnings == (
+        f"urgency input slope is not measurable as of {read.as_of.isoformat()}",
+    )
+    # The two measurable inputs still produce a band: this is clause 6's partially-measurable state.
+    assert read.band is not None
+    assert read.score is not None
+
+
+def test_no_known_urgency_input_gives_no_band_and_no_score() -> None:
+    """With nothing measurable the read is ``None``, not ``hold`` (clause 12).
+
+    Unreachable through :func:`sell_urgency` on a non-empty series — the ``crash`` input is always
+    measurable — so it is driven through the seam, which is why the seam is public (clause 9).
+    """
+    thresholds = resolve_thresholds()
+    unknown = tuple(
+        RuleInput(
+            name=name,
+            value=None,
+            threshold=thresholds.values[threshold_name],
+            comparison=comparison,
+            fired=False,
+            weight=int(thresholds.values[weight_name]),
+            known=False,
+        )
+        for name, threshold_name, weight_name, comparison in URGENCY_INPUT_SPECS
+    )
+
+    read = urgency_read_from_inputs(unknown, as_of=AS_OF, thresholds=thresholds)
+
+    assert read.band is None
+    assert read.score is None
+    assert read.band_cut is None
+    assert read.inputs == unknown
+    assert len(read.warnings) == 3
+    # The urgency vocabulary, not the pace one: the two templates stay distinct.
+    assert read.warnings[0] == "urgency input trend_stretch is not measurable as of 2024-03-01"
+
+
+def test_an_empty_series_is_refused_by_the_sell_engine() -> None:
+    """There is no observation to read an urgency at (clause 14)."""
+    empty_index = pd.DatetimeIndex([], name="date")
+    series = PriceSeries(
+        meta=SP500_META,
+        index=empty_index,
+        values=_empty_series(),
+        basis="price",
+        source_span=(dt.date(2020, 1, 1), dt.date(2020, 1, 1)),
+    )
+
+    with pytest.raises(ValueError, match="empty series"):
+        sell_urgency(series, view=SeriesView(), thresholds=resolve_thresholds())
+    # A one-observation series is *not* empty: it is a valid, if useless, read.
+    single = _price_series([100.0])
+    assert sell_urgency(single, view=SeriesView(), thresholds=resolve_thresholds()).band == "hold"
+
+
+def test_a_sell_read_carries_its_documented_directions_and_provenance() -> None:
+    """Order, directions, weights, thresholds, the date and the echoed set (clauses 10 and 7)."""
+    thresholds = resolve_thresholds()
+    series = _price_series(_stretched_and_rising_values())
+
+    read = sell_urgency(series, view=SeriesView(), thresholds=thresholds)
+
+    assert tuple(rule_input.name for rule_input in read.inputs) == EXPECTED_URGENCY_INPUT_ORDER
+    assert tuple(rule_input.comparison for rule_input in read.inputs) == (
+        "at_least",
+        "at_most",
+        "at_least",
+    )
+    assert tuple(rule_input.weight for rule_input in read.inputs) == (2, 2, 4)
+    assert tuple(rule_input.threshold for rule_input in read.inputs) == (0.25, 0.0, 0.0)
+    assert all(rule_input.known for rule_input in read.inputs)
+    assert read.warnings == ()
+    # The resolved object itself, not a copy, and the last observation's date rather than today.
+    assert read.thresholds is thresholds
+    assert read.as_of == series.index[-1].date()
+
+
+def test_the_crash_input_reports_a_depth_in_the_buy_engines_own_unit() -> None:
+    """``crash.value`` is the positive depth ``-current_drawdown``, not the episode's signed one.
+
+    One input unit serves the phase: buy pace's ``drawdown`` and sell urgency's ``crash`` are the
+    same number on the same series, so a reader comparing the two payloads is not asked to flip a
+    sign. An episode's own ``depth`` is negative and is not what this payload carries.
+    """
+    series = _price_series(_rise_then_fall_values())
+
+    urgency = sell_urgency(series, view=SeriesView(), thresholds=resolve_thresholds())
+    pace = buy_pace(series.values, thresholds=resolve_thresholds())
+
+    crash = urgency.inputs[2]
+    drawdown = pace.inputs[0]
+    assert crash.value is not None
+    assert drawdown.value == crash.value
+    assert crash.value > 0.0
