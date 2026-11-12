@@ -56,9 +56,11 @@ from fastapi.staticfiles import StaticFiles
 
 from app.analysis.reference import ReferenceDataError
 from app.analysis.series import NotAnalysable
+from app.api.cache import AnalysisCache
 from app.api.deps import UnknownSeries
 from app.api.health import router as health_router
 from app.api.markets import router as markets_router
+from app.api.series import router as series_router
 from app.config import FRONTEND_DIST, settings
 from app.ingest.registry import Registry, load_registry
 from app.sources.base import Source
@@ -94,9 +96,13 @@ def create_app(
     application.state.sources = sources
     application.state.refresh_on_startup = refresh_on_startup
     application.state.now = now
+    # One cache per app, so two apps over two databases can never share an entry — see
+    # ``app.api.cache.get_cache`` for why a module-level singleton would be wrong.
+    application.state.analysis_cache = AnalysisCache()
 
     _register_handlers(application)
     application.include_router(markets_router)
+    application.include_router(series_router)
     application.include_router(health_router)
     _mount_frontend(application, FRONTEND_DIST if frontend_dist is None else frontend_dist)
     return application
