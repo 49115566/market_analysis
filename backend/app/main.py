@@ -6,12 +6,16 @@ thrown-away database without patching anything. ``frontend_dist`` stays **first*
 five call sites in ``tests/test_static.py`` pass it positionally, and keeping the position is what
 leaves that file's wiring assertions alone.
 
-* ``sources`` is consumed by the key-test route (M6) and recorded for the refresh route (M7), whose
-  knob it is. Storing it on ``app.state`` now means neither had to change this signature, and
+* ``sources`` is consumed by the key-test route (M6) and by the refresh trigger (M7), whose knob it
+  was recorded for. Storing it on ``app.state`` means neither had to change this signature, and
   *constructing* nothing here matters: ``build_sources`` needs an HTTP client, and building one at
   app-creation time would make importing this module a network-shaped action.
-* ``now`` and ``refresh_on_startup`` are the startup check's (M8), accepted and recorded but not
-  consumed here.
+* ``now`` is the refresh trigger's clock (M7) — the one ``run_refresh`` is given, so a test can make
+  ``today``, the TTL and the ``max_seconds`` deadline deterministic — and the startup check's (M8).
+  ``refresh_on_startup`` remains M8's: accepted and recorded, not consumed here.
+* ``refresh_runner`` is the one-run-at-a-time lock and the live run it guards, built per app for the
+  same reason ``analysis_cache`` is: two apps over two databases are two deployments, and a run
+  started through one must not block a run started through the other.
 
 The four refusal handlers are registered here, in one place, because they are a property of the app
 rather than of any route:
@@ -69,6 +73,8 @@ from app.api.deps import UnknownSeries
 from app.api.health import router as health_router
 from app.api.keys import router as keys_router
 from app.api.markets import router as markets_router
+from app.api.refresh import RefreshRunner
+from app.api.refresh import router as refresh_router
 from app.api.rules import router as rules_router
 from app.api.series import router as series_router
 from app.api.settings import router as settings_router
@@ -106,9 +112,11 @@ def create_app(
       ``app.api.deps`` opens it per request and never creates it.
     * ``offline`` — from settings, so ``/api/health`` can say whether this process may fetch at all.
     * ``sources`` — the mapping the key-test route asks for a provider's adapter and the refresh
-      route (M7) will drive; recorded here because constructing one needs an HTTP client, and doing
+      trigger (M7) drives; recorded here because constructing one needs an HTTP client, and doing
       that at app-creation time would make importing this module a network-shaped action.
-    * ``refresh_on_startup``/``now`` — the startup check's (M8), unused here.
+    * ``now`` — the refresh trigger's clock (M7) and the startup check's (M8).
+    ``refresh_on_startup``
+      is M8's alone: accepted and recorded, not consumed here.
     """
     application = FastAPI(title="Market Analysis", version="0.1.0")
     application.state.registry = load_registry() if registry is None else registry
@@ -120,6 +128,9 @@ def create_app(
     # One cache per app, so two apps over two databases can never share an entry — see
     # ``app.api.cache.get_cache`` for why a module-level singleton would be wrong.
     application.state.analysis_cache = AnalysisCache()
+    # One runner per app for the same reason: it is the one-run-at-a-time lock, and two apps in one
+    # process are two deployments that must not block each other.
+    application.state.refresh_runner = RefreshRunner()
 
     # Plan §2.1's two leak fixes, applied to every app this function builds: the logger silenced and
     # the belt installed. Both are idempotent, so building a second app in the same process (every
@@ -134,6 +145,10 @@ def create_app(
     application.include_router(settings_router)
     application.include_router(keys_router)
     application.include_router(health_router)
+    # ``/api/refresh/latest`` is declared before ``/api/refresh/{run_id}`` inside that module,
+    # because Starlette matches path segments positionally; including the router here keeps the two
+    # adjacent.
+    application.include_router(refresh_router)
     _mount_frontend(application, FRONTEND_DIST if frontend_dist is None else frontend_dist)
     return application
 
