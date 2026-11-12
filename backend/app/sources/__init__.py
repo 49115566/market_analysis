@@ -30,6 +30,7 @@ from app.sources.stooq import StooqSource
 from app.sources.yahoo import YahooSource
 
 __all__ = [
+    "KEYED_SOURCE_NAMES",
     "SOURCE_NAMES",
     "Basis",
     "BundledDataError",
@@ -65,13 +66,20 @@ SOURCE_NAMES: frozenset[str] = frozenset(
     }
 )
 
+# The adapters that accept an API key: the one place a stored key changes a request. Named here
+# rather than derived from ``build_sources``' signature, so a second keyed adapter is a change to
+# ``build_sources`` *and* to this set — an edit that is visible rather than inferred. Kept beside
+# ``SOURCE_NAMES`` because it is the same kind of fact: which names mean something to a fetch.
+KEYED_SOURCE_NAMES: frozenset[str] = frozenset({"fred"})
+
 
 def build_sources(http: HttpClient, *, fred_api_key: str | None = None) -> dict[str, Source]:
     """Build every adapter, keyed by its ``name``.
 
     ``fred_api_key`` is passed in rather than read here so a caller decides whether the key
     comes from the environment (:meth:`FredSource.from_env`) or not at all; both routes stay
-    available without this function touching ``os.environ``.
+    available without this function touching ``os.environ``. Since M6 it can also come from the
+    ``provider_key`` table, which is what ``POST /api/settings/keys`` writes.
     """
     fred = FredSource(http) if fred_api_key is None else FredSource(http, api_key=fred_api_key)
     return {

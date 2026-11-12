@@ -6,16 +6,12 @@ thrown-away database without patching anything. ``frontend_dist`` stays **first*
 five call sites in ``tests/test_static.py`` pass it positionally, and keeping the position is what
 leaves that file's wiring assertions alone.
 
-Three of the keywords are accepted and recorded but not consumed here, which is a deliberate split
-rather than an oversight:
-
-* ``sources`` and ``now`` are the refresh route's (M7) and the startup check's (M8). Storing them on
-  ``app.state`` now means neither has to change this signature later, and *constructing* nothing
-  here matters: ``build_sources`` needs an HTTP client, and building one at app-creation time would
-  make importing this module a network-shaped action.
-* ``refresh_on_startup`` is M8's knob, defaulted to ``False`` so no existing test can acquire a
-  background fetch by accident — which plan §2.6 makes safe anyway, because a plain ``TestClient``
-  never runs the lifespan.
+* ``sources`` is consumed by the key-test route (M6) and recorded for the refresh route (M7), whose
+  knob it is. Storing it on ``app.state`` now means neither had to change this signature, and
+  *constructing* nothing here matters: ``build_sources`` needs an HTTP client, and building one at
+  app-creation time would make importing this module a network-shaped action.
+* ``now`` and ``refresh_on_startup`` are the startup check's (M8), accepted and recorded but not
+  consumed here.
 
 The four refusal handlers are registered here, in one place, because they are a property of the app
 rather than of any route:
@@ -42,15 +38,27 @@ are what keeps the interesting cases off that path.
 Every handler returns ``{"detail": ...}`` and nothing else — never a traceback, never the request
 body. That is the shape M6's no-key-leak work leans on (plan §2.2), which is why the handlers read
 the exception's message and nothing else about it.
+
+**Six registrations, not four, and the extra two are M6's leak fixes.** A fifth handler answers
+:class:`~fastapi.exceptions.RequestValidationError` with ``loc``/``msg``/``type`` and **never**
+``input`` (plan D6, §6 V2): the default handler echoes the offending input, and when the
+offending field is a *sibling* of the key, that input is the whole request body — the key
+included, returned to the browser with no logging configuration involved. The sixth is not an
+exception handler at all: the ``httpx`` logger is pinned to ``WARNING`` here, at app
+construction, because §2.1 proves its ``INFO`` access line carries the full URL including the
+query string, and :func:`app.redaction.install` puts the belt over every log record for the
+loggers this codebase does not own.
 """
 
 from __future__ import annotations
 
 import datetime as dt
+import logging
 from collections.abc import Callable, Mapping
 from pathlib import Path
 
 from fastapi import FastAPI, HTTPException, Request
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 
@@ -59,15 +67,24 @@ from app.analysis.series import NotAnalysable
 from app.api.cache import AnalysisCache
 from app.api.deps import UnknownSeries
 from app.api.health import router as health_router
+from app.api.keys import router as keys_router
 from app.api.markets import router as markets_router
 from app.api.rules import router as rules_router
 from app.api.series import router as series_router
 from app.api.settings import router as settings_router
 from app.config import FRONTEND_DIST, settings
 from app.ingest.registry import Registry, load_registry
+from app.redaction import HTTPX_LOGGER, redact
+from app.redaction import install as install_redaction
 from app.sources.base import Source
 
 __all__ = ["create_app"]
+
+# The level the ``httpx`` logger is pinned to. ``WARNING`` is also the root default, which is the
+# point: this line changes nothing today and is what keeps a future
+# ``logging.basicConfig(level=INFO)`` or ``uvicorn --log-level info`` from printing every keyed
+# request's URL (plan §2.1, D7).
+HTTPX_LOG_LEVEL = logging.WARNING
 
 
 def create_app(
@@ -88,8 +105,10 @@ def create_app(
     * ``db_path`` — the effective path, defaulting to :data:`app.config.settings`' ``db_path``.
       ``app.api.deps`` opens it per request and never creates it.
     * ``offline`` — from settings, so ``/api/health`` can say whether this process may fetch at all.
-    * ``sources``/``refresh_on_startup``/``now`` — recorded for M7/M8, unused here (see the module
-      docstring).
+    * ``sources`` — the mapping the key-test route asks for a provider's adapter and the refresh
+      route (M7) will drive; recorded here because constructing one needs an HTTP client, and doing
+      that at app-creation time would make importing this module a network-shaped action.
+    * ``refresh_on_startup``/``now`` — the startup check's (M8), unused here.
     """
     application = FastAPI(title="Market Analysis", version="0.1.0")
     application.state.registry = load_registry() if registry is None else registry
@@ -102,11 +121,18 @@ def create_app(
     # ``app.api.cache.get_cache`` for why a module-level singleton would be wrong.
     application.state.analysis_cache = AnalysisCache()
 
+    # Plan §2.1's two leak fixes, applied to every app this function builds: the logger silenced and
+    # the belt installed. Both are idempotent, so building a second app in the same process (every
+    # test that builds one) costs one extra filter comparison.
+    logging.getLogger(HTTPX_LOGGER).setLevel(HTTPX_LOG_LEVEL)
+    install_redaction()
+
     _register_handlers(application)
     application.include_router(markets_router)
     application.include_router(series_router)
     application.include_router(rules_router)
     application.include_router(settings_router)
+    application.include_router(keys_router)
     application.include_router(health_router)
     _mount_frontend(application, FRONTEND_DIST if frontend_dist is None else frontend_dist)
     return application
@@ -119,11 +145,88 @@ def _register_handlers(application: FastAPI) -> None:
     is keyed by class but its typing says the handler takes ``Exception``, so a narrower callable
     reads as incompatible under mypy strict. Nothing here needs the exception's attributes — the
     message is the payload — so no narrowing is required either.
+
+    The validation handler is the one exception, and it is why it is appended here rather than
+    written as an inline decorator on the app: a fifth ``add_exception_handler`` call is the same
+    registration path as the other four, so "every handler the app has is installed in one function"
+    stays true — which is what ``tests/test_api_markets.py``'s registration assertion checks.
     """
     application.add_exception_handler(UnknownSeries, _refusal(404))
     application.add_exception_handler(NotAnalysable, _refusal(409))
     application.add_exception_handler(ReferenceDataError, _refusal(422))
     application.add_exception_handler(ValueError, _refusal(422))
+    application.add_exception_handler(RequestValidationError, _validation_refusal)
+
+
+def _validation_refusal(_request: Request, exc: Exception) -> Response:
+    """Answer a pydantic validation failure with ``loc``/``msg``/``type``, and never ``input``.
+
+    Plan §2.2 is the reason this exists: FastAPI's default handler includes the offending
+    ``input``, so a key-bearing body with one malformed *sibling* field answers with the entire
+    body — the key — in the response. Dropping ``input`` is the whole fix, and it is one line of
+    comprehension away from being lost, so the shape is pinned by ``tests/test_api_keys.py``.
+
+    The ``detail`` list is kept exactly as FastAPI shapes it otherwise. Three existing tests
+    (``test_api_schemas.py``, ``test_api_markets.py``, ``test_api_series.py``) read
+    ``detail[0]["loc"]`` and one reads ``detail[0]["type"]``, so this handler may only *remove* the
+    ``input`` key — reformatting it into the app's string-shaped ``{"detail": "..."}`` would break
+    the locator those tests exist to prove.
+
+    ``exc`` is typed ``Exception`` because that is what Starlette's registry stores; the cast is
+    safe because this handler is registered for exactly one class. A non-dict error entry is
+    rendered as-is rather than dropped, so a pydantic change cannot make a 422 silently empty.
+    """
+    if not isinstance(exc, RequestValidationError):  # pragma: no cover - registration guarantees it
+        raise exc
+    return JSONResponse(
+        status_code=422,
+        content={"detail": [_problem(error) for error in exc.errors()]},
+    )
+
+
+def _problem(error: Mapping[str, object]) -> dict[str, object]:
+    """Render one pydantic error as ``type``/``loc``/``msg``/``ctx``, with ``input`` removed.
+
+    ``ctx`` is kept when pydantic supplies it because several errors carry the *reason* there (a
+    ``literal_error``'s ``expected``, a ``greater_than`` bound) and the locator tests rely on
+    ``type``/``loc`` being unchanged.
+
+    Every value in ``ctx`` is coerced to something ``JSONResponse`` can render, which is the one
+    thing this handler must not forget. FastAPI's default handler ran the whole error list through
+    ``jsonable_encoder``; a validator that raises ``ValueError`` — which is exactly what
+    :func:`app.api.schemas._require_finite` does — puts the **exception object** in
+    ``ctx["error"]``, and handing that to ``json.dumps`` is a ``TypeError`` in the response
+    serialiser, i.e. a 500 on the response to a refusal. ``_json_scalar`` states the coercion
+    rather than leaving it to ``jsonable_encoder``'s per-type guesswork.
+
+    Every rendered string is then scrubbed with :func:`app.redaction.redact`: ``ctx`` is the one
+    part of an error pydantic composes from validator arguments, and this handler is the last place
+    a request value could reach a response.
+    """
+    rendered: dict[str, object] = {
+        key: error[key] for key in ("type", "loc", "msg") if key in error
+    }
+    context = error.get("ctx")
+    if isinstance(context, dict):
+        rendered["ctx"] = {str(key): _json_scalar(value) for key, value in context.items()}
+    return rendered
+
+
+def _json_scalar(value: object) -> object:
+    """Return ``value`` if JSON can carry it, and its redacted ``str`` otherwise.
+
+    A ``str`` is redacted; ``None``/``bool``/``int``/``float`` pass through untouched so a bound or
+    an ``expected`` list stays typed for a client; anything else — a ``ValueError`` from a
+    validator, a custom exception class, a Decimal — becomes its own message, which is the part a
+    person needs.
+    """
+    if isinstance(value, str):
+        return redact(value)
+    if value is None or isinstance(value, (bool, int, float)):
+        return value
+    if isinstance(value, (list, tuple)):
+        return [_json_scalar(item) for item in value]
+    return redact(str(value))
 
 
 def _refusal(status: int) -> Callable[[Request, Exception], Response]:

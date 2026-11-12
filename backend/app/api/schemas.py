@@ -35,8 +35,8 @@ the CLI refuse the same things in the same place and M2's handlers turn the ``Va
 query string — is refused here, with a locator naming the parameter.
 
 Later milestones extend this module rather than restating it: M2 adds the markets and health rows,
-M5 the settings writes, M6 the masked key records (:class:`MaskedKeyOut` is declared now and is
-always an empty list until a key can be stored).
+M5 the settings writes, M6 the masked key records (:class:`MaskedKeyOut`, :class:`KeysResponse` and
+:class:`KeyTestOut`).
 """
 
 from __future__ import annotations
@@ -104,6 +104,8 @@ __all__ = [
     "FiniteFloat",
     "FiniteQueryFloat",
     "HealthResponse",
+    "KeyTestOut",
+    "KeysResponse",
     "MarketDetailResponse",
     "MarketRow",
     "MarketsResponse",
@@ -1017,14 +1019,43 @@ class MaskedKeyOut(_Model):
     entry in the committed registry is ``[yahoo, bundled]`` (plan R11, D13), so a stored FRED key
     changes no fetch yet, and reporting that honestly is the point.
 
-    Declared in M1 and always an empty list until M6 can store a key, so :class:`SettingsResponse`
-    has its final shape from the start.
+    Declared in M1 so :class:`SettingsResponse` has its final shape from the start; M6 fills it.
     """
 
     provider: str
     mask: str
     added_at: dt.datetime
     used_by: list[str] = Field(default_factory=list)
+
+
+class KeysResponse(_Model):
+    """The masked key list on its own route: every stored provider, and nothing unmasked.
+
+    A wrapper object rather than a bare list because §4.1's other list route
+    (:class:`MarketsResponse`) is one too, so a client reads the same shape in both places and a
+    later field — a count, a "which providers could take a key" list — can be added without
+    changing the type of the response.
+    """
+
+    keys: list[MaskedKeyOut] = Field(default_factory=list)
+
+
+class KeyTestOut(_Model):
+    """One key test's answer: whether the provider accepted the stored key, and a line saying why.
+
+    ``message`` is the adapter's own sentence on failure and a short confirmation on success,
+    passed through :func:`app.redaction.redact` first — a transport message is written by code
+    this codebase does not own, so the belt is applied even though
+    :func:`app.sources.http._describe` already drops a key's query string.
+
+    ``ok`` rather than an HTTP status for the failure case: a provider rejecting a key is a
+    *successful test* that reports a negative answer, and answering 4xx would make a screen unable
+    to distinguish "your key is wrong" from "this route does not exist".
+    """
+
+    provider: str
+    ok: bool
+    message: str
 
 
 class SettingsResponse(_Model):
