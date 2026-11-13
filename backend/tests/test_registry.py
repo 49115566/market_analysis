@@ -44,6 +44,7 @@ from app.ingest.registry import (
     Registry,
     RegistryEntry,
     RegistryError,
+    entry_problems,
     load_registry,
     seed_series,
 )
@@ -1279,6 +1280,195 @@ def test_a_broken_file_names_both_sources_when_a_table_was_merged(
         load_registry(_write(tmp_path, document), conn=conn)
 
     assert excinfo.value.source.endswith("and the user_series table")
+
+
+# --------------------------------------------------------------------------------------
+# entry_problems: the one public validator, which the add route leans on
+# --------------------------------------------------------------------------------------
+
+
+def test_entry_problems_accepts_a_valid_entry_and_returns_it() -> None:
+    """The committed file's own shape is accepted, and the entry carries what the mapping said.
+
+    ``sp500``'s real fields are used rather than a synthetic entry, because the claim this test
+    makes is "a curated market is a valid submission" — a claim a made-up entry could satisfy while
+    the real file's shape was refused.
+    """
+    mapping: dict[str, object] = {
+        "id": "sp500",
+        "name": "S&P 500",
+        "asset_class": "equity",
+        "measure": "price",
+        "currency": "USD",
+        "symbols": {"yahoo": "^GSPC"},
+        "priority": ["yahoo", "bundled"],
+        "min_years": 15,
+        "note": "the deepest, most-watched equity benchmark there is",
+    }
+
+    entry, problems = entry_problems(mapping)
+
+    assert problems == ()
+    assert entry is not None
+    assert entry.id == "sp500"
+    assert entry.name == "S&P 500"
+    assert entry.asset_class == "equity"
+    assert entry.measure == "price"
+    assert entry.currency == "USD"
+    assert entry.priority == ("yahoo", "bundled")
+    assert entry.min_years == 15
+    assert entry.note == "the deepest, most-watched equity benchmark there is"
+    assert entry.spec.symbols == {"yahoo": "^GSPC"}
+
+
+def test_entry_problems_refuses_a_slug_that_is_not_snake_case() -> None:
+    """The slug rule the file faces, in the same sentence, for a submitted entry."""
+    mapping = _base_entry("Not A Slug")
+
+    entry, problems = entry_problems(mapping)
+
+    assert entry is None
+    assert any("not lowercase snake_case" in problem for problem in problems)
+    assert problems[0].startswith("series (Not A Slug)")
+
+
+def test_entry_problems_refuses_an_unknown_source() -> None:
+    """A source with no adapter is refused, because the fetch could never ask it."""
+    mapping = _base_entry()
+    mapping["symbols"] = {"nosuchsource": "XYZ"}
+
+    entry, problems = entry_problems(mapping)
+
+    assert entry is None
+    assert any("is not a known source" in problem for problem in problems)
+
+
+def test_entry_problems_refuses_a_non_crypto_entry_without_min_years() -> None:
+    """``min_years: None`` on an equity is the file's own refusal, not a defaulted 15.
+
+    The key is present and null rather than absent, which is the only spelling that reaches this
+    rule once ``MarketIn`` defaults the field to 15 — the case the add route's test depends on.
+    """
+    mapping = _base_entry()
+    mapping["min_years"] = None
+
+    entry, problems = entry_problems(mapping)
+
+    assert entry is None
+    assert any("min_years: required for asset_class 'equity'" in problem for problem in problems)
+
+
+def test_entry_problems_allows_a_crypto_entry_without_min_years() -> None:
+    """The one class that may leave it out stays allowed, so the rule is not a blanket one."""
+    mapping = _base_entry("new_coin")
+    mapping["asset_class"] = "crypto"
+    mapping["min_years"] = None
+
+    entry, problems = entry_problems(mapping)
+
+    assert problems == ()
+    assert entry is not None
+    assert entry.min_years is None
+
+
+def test_entry_problems_refuses_a_note_that_repeats_the_name() -> None:
+    """The note must say why the market is here, not restate what it is called."""
+    mapping = _base_entry()
+    mapping["note"] = "Test Market"
+
+    entry, problems = entry_problems(mapping)
+
+    assert entry is None
+    assert any("is no longer than the name" in problem for problem in problems)
+
+
+def test_entry_problems_names_every_problem_rather_than_the_first() -> None:
+    """Four faults produce four sentences — the whole point of porting the loader's habit.
+
+    A person who mistyped a slug should not have to resubmit three times to find out that the
+    source is unknown and the note is too short as well. The count is four rather than three
+    because ``_as_symbols`` reports the unknown source *and* the usual "no usable symbol" that
+    leaves behind — the loader has always said both, and this function adds no message of its own.
+    """
+    mapping = _base_entry("Bad Slug")
+    mapping["symbols"] = {"nosuchsource": "XYZ"}
+    mapping["note"] = "Bad Slug"
+
+    entry, problems = entry_problems(mapping)
+
+    assert entry is None
+    assert len(problems) == 4, problems
+    assert any("not lowercase snake_case" in problem for problem in problems)
+    assert any("is not a known source" in problem for problem in problems)
+    assert any("has no usable source symbol" in problem for problem in problems)
+    assert any("is no longer than the name" in problem for problem in problems)
+
+
+def test_entry_problems_refuses_a_duplicate_against_the_known_ids() -> None:
+    """A resubmitted slug is the loader's duplicate rule, and it names where the id came from."""
+    mapping = _base_entry("sp500")
+
+    entry, problems = entry_problems(mapping, known={"sp500": "the curated registry"})
+
+    assert entry is None
+    assert len(problems) == 1
+    assert "duplicate id 'sp500'" in problems[0]
+    assert "the curated registry" in problems[0]
+
+
+def test_entry_problems_without_known_ids_accepts_the_same_entry() -> None:
+    """The duplicate rule is opt-in, exactly as ``load_registry``'s ``known`` is.
+
+    Otherwise a caller checking one entry in isolation — a test, a CLI — would have to invent an
+    empty mapping to say "nothing is taken yet", which is a trap rather than an API.
+    """
+    entry, problems = entry_problems(_base_entry("sp500"))
+
+    assert problems == ()
+    assert entry is not None
+
+
+def test_entry_problems_refuses_an_unknown_key() -> None:
+    """A misspelled key fails loudly: a silently ignored one is a rule nobody is enforcing."""
+    mapping = _base_entry()
+    mapping["min_year"] = 15
+
+    entry, problems = entry_problems(mapping)
+
+    assert entry is None
+    assert any("unknown key(s) ['min_year']" in problem for problem in problems)
+
+
+def test_entry_problems_reports_a_missing_required_key_against_the_entry() -> None:
+    """A missing key has no field to name, so the sentence names the entry — the ``loc`` case."""
+    mapping = _base_entry()
+    del mapping["note"]
+
+    entry, problems = entry_problems(mapping)
+
+    assert entry is None
+    assert any("missing required key(s) ['note']" in problem for problem in problems)
+    # The sentence's prefix stops at the entry: there is no ``.field:`` for the route to quote,
+    # which is the branch `_field_of` answers with `"body"`.
+    missing = [problem for problem in problems if "missing required key(s)" in problem]
+    assert missing[0].startswith("series (test_market): ")
+
+
+def test_entry_problems_is_the_same_rule_the_file_faces(tmp_path: Path) -> None:
+    """One mapping, judged twice: through the loader and through the public function.
+
+    This is the assertion that keeps the promotion honest — a copy of the rules that drifted would
+    agree with itself and disagree with the file only here. The two spellings differ in exactly one
+    place, and it is the ``where`` prefix: the loader says ``series[1]`` because it numbers a list,
+    a single submission says ``series``. Everything after that prefix must be identical.
+    """
+    mapping = _base_entry("Bad Slug")
+
+    _, direct = entry_problems(mapping)
+    from_file = _load_errors(_write(tmp_path, {"version": 1, "series": [mapping]}))
+
+    assert direct
+    assert direct == tuple(problem.replace("series[1]", "series", 1) for problem in from_file)
 
 
 def test_a_broken_file_on_a_pre_v4_database_names_the_file_alone(

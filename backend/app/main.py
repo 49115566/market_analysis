@@ -110,8 +110,9 @@ from app.api.rules import router as rules_router
 from app.api.series import router as series_router
 from app.api.settings import router as settings_router
 from app.config import FRONTEND_DIST, settings
+from app.db import connect
 from app.ingest.refresh import DEFAULT_MAX_SECONDS, utc_now
-from app.ingest.registry import Registry, load_registry
+from app.ingest.registry import Registry, RegistryError, load_registry
 from app.redaction import HTTPX_LOGGER, redact
 from app.redaction import install as install_redaction
 from app.sources.base import Source
@@ -156,6 +157,11 @@ def create_app(
     """
     application = FastAPI(title="Market Analysis", version="0.1.0", lifespan=_lifespan)
     application.state.registry = load_registry() if registry is None else registry
+    # Whether that registry was the caller's choice or the curated file's. The lifespan hook merges
+    # the stored user markets into the curated set only when nothing was passed: an app built around
+    # an explicit registry (every test that builds one) must keep exactly the registry it was given,
+    # or a test's fixture registry would silently grow the rows of whatever database it was handed.
+    application.state.registry_explicit = registry is not None
     application.state.db_path = settings.db_path if db_path is None else db_path
     application.state.offline = settings.offline
     application.state.sources = sources
@@ -197,9 +203,9 @@ def create_app(
 
 @asynccontextmanager
 async def _lifespan(application: FastAPI) -> AsyncIterator[None]:
-    """Run the startup staleness check, then serve.
+    """Merge the stored markets into the registry, check staleness, then serve.
 
-    The hook is this short on purpose: everything it decides lives in
+    The hook is this short on purpose: everything it decides lives in :func:`_startup_registry` and
     :func:`_startup_staleness`, and the ``yield`` is here so the app has a lifespan at all rather
     than to hold anything open. There is no shutdown work — the refresh thread is a daemon that
     owns its own connection — so a run still in flight when the process exits is cut off rather
@@ -207,10 +213,62 @@ async def _lifespan(application: FastAPI) -> AsyncIterator[None]:
 
     Plan §2.6: a plain ``TestClient`` never enters this function, so nothing here can run inside a
     test that did not ask for it. A test that means to exercise the hook has to use the
-    context-manager form.
+    context-manager form. That is also what keeps :func:`create_app`'s "building the app opens
+    nothing" true: `app = create_app()` runs at import and must not read the default database, so
+    the one thing that does read it happens here, once, at the moment the process starts serving.
     """
+    _startup_registry(application)
     _startup_staleness(application)
     yield
+
+
+def _startup_registry(application: FastAPI) -> None:
+    """Replace the curated registry with the merged one, so a stored market survives a restart.
+
+    Phase 8's whole add-market promise is that a market a person added is still there next time, and
+    the merge that makes that true is
+    :func:`~app.ingest.registry.load_registry`'s ``conn=`` argument. Nothing called it at boot
+    before this milestone, so a persisted market vanished from the rail on the next start — the
+    schema earning nothing.
+
+    **Written here rather than in** :func:`create_app` **for three reasons**, and each one is a fact
+    about this app rather than a preference:
+
+    * ``create_app`` documents that building an app opens nothing, and ``app = create_app()`` runs
+      at import time. Reading the default database there would make importing this module touch a
+      file the repository does not ship.
+    * ``tests/test_api_contracts.py`` builds an app against ``settings.db_path`` with no database
+      passed; on an ingested checkout that is a real file, so a merge at construction would make
+      this module's answer depend on the developer's ``data/`` directory.
+    * The hook is where the app already opens the database once (``_startup_staleness`` does, and
+      it now sees the merged list, since it runs after this).
+
+    ``registry_explicit`` is the guard: an app built around a registry the caller passed keeps
+    exactly that registry. Without it, every test that builds an app around a fixture registry over
+    a temp database would find the fixture silently extended by whatever that database stores.
+
+    A database that is absent, unreadable, or holds a row the validators refuse leaves the curated
+    registry in place rather than stopping the boot — the same stance :func:`_startup_staleness`
+    takes with ``sqlite3.Error``, and plan R2's "a failed reload must not empty the app's market
+    list" applied to the boot path. ``/api/health`` remains the surface that reports a database the
+    app cannot read.
+    """
+    if application.state.registry_explicit:
+        return
+    db_path: Path = application.state.db_path
+    if not db_path.exists():
+        return
+    connection: sqlite3.Connection | None = None
+    try:
+        connection = connect(db_path)
+        application.state.registry = load_registry(conn=connection)
+    except (RegistryError, sqlite3.Error):
+        # The curated registry stays; a stored row someone hand-edited badly is reported by the
+        # write path and by `make ingest`, not by refusing to start the app.
+        return
+    finally:
+        if connection is not None:
+            connection.close()
 
 
 def _startup_staleness(application: FastAPI) -> None:
