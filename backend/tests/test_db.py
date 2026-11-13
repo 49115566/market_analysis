@@ -1,4 +1,4 @@
-"""Schema, pragmas, the version guard and the v1 -> v2 -> v3 migrations in app.db."""
+"""Schema, pragmas, the version guard and the v1 -> v2 -> v3 -> v4 migrations in app.db."""
 
 from __future__ import annotations
 
@@ -11,6 +11,7 @@ from app.db import (
     SCHEMA_V1,
     SCHEMA_V2,
     SCHEMA_V3,
+    SCHEMA_V4,
     SCHEMA_VERSION,
     SchemaVersionError,
     connect,
@@ -19,6 +20,7 @@ from app.db import (
 )
 
 EXPECTED_TABLES = {
+    "app_setting",
     "observations",
     "provider_key",
     "refresh_runs",
@@ -26,12 +28,14 @@ EXPECTED_TABLES = {
     "series",
     "series_flag",
     "series_health",
+    "user_series",
 }
 
 # The versions the previous builds wrote. Spelled out rather than derived, so this file keeps
-# describing the real v1 and v2 files after a future bump instead of quietly testing nothing.
+# describing the real v1, v2 and v3 files after a future bump instead of quietly testing nothing.
 V1 = 1
 V2 = 2
+V3 = 3
 
 
 def _tables(conn: sqlite3.Connection) -> set[str]:
@@ -211,6 +215,13 @@ def _v2_database(db_path: Path) -> sqlite3.Connection:
     return connection
 
 
+def _v3_database(db_path: Path) -> sqlite3.Connection:
+    """Return a connection to a database exactly as the phase-7 build left it (version 3)."""
+    connection = connect(db_path)
+    _apply_schema(connection, SCHEMA_V1 + SCHEMA_V2 + SCHEMA_V3, version=V3)
+    return connection
+
+
 def test_a_v1_database_migrates_to_the_current_version(db_path: Path) -> None:
     """Every later step runs on an existing file and keeps the data already in it."""
     connection = _v1_database(db_path)
@@ -284,7 +295,7 @@ def test_a_v2_database_migrates_to_v3_with_every_earlier_row_intact(db_path: Pat
 
 
 def test_migrating_a_v2_database_twice_changes_nothing(db_path: Path) -> None:
-    """``init_db`` is idempotent at version 3: a second call touches nothing at all."""
+    """``init_db`` is idempotent: a second call touches nothing at all."""
     connection = _v2_database(db_path)
     try:
         init_db(connection)
@@ -307,6 +318,197 @@ def test_the_v3_block_holds_exactly_the_provider_key_table() -> None:
     assert "provider TEXT PRIMARY KEY" in block
     assert "key TEXT NOT NULL" in block
     assert "added_at TEXT NOT NULL" in block
+
+
+# --- version 4: the user-added market and the app setting ----------------------------------
+
+
+def test_a_v3_database_migrates_to_v4_with_every_earlier_row_intact(db_path: Path) -> None:
+    """The v4 step is additive: two new tables, and nothing already stored moves.
+
+    The interesting question is not whether the tables appear — it is whether a phase-7 database's
+    rows survive it, so a ``series`` row, a bar, a threshold and a provider key are all written
+    first and all read back unchanged.
+    """
+    connection = _v3_database(db_path)
+    try:
+        connection.execute(
+            "INSERT INTO series (id, name, asset_class, measure, currency, created_at)"
+            " VALUES ('sp500', 'S&P 500', 'equity', 'price', 'USD', '2024-01-02T00:00:00')"
+        )
+        connection.execute(
+            "INSERT INTO observations (series_id, date, close, adj_close)"
+            " VALUES ('sp500', '2024-01-02', 100.0, 101.5)"
+        )
+        connection.execute(
+            "INSERT INTO rule_threshold (series_id, name, value, updated_at)"
+            " VALUES (NULL, 'pace_drawdown', 0.2, '2024-01-02T00:00:00')"
+        )
+        connection.execute(
+            "INSERT INTO provider_key (provider, key, added_at)"
+            " VALUES ('fred', 'first-key-value', '2024-01-02T00:00:00+00:00')"
+        )
+        assert "user_series" not in _tables(connection)
+        assert "app_setting" not in _tables(connection)
+        assert _user_version(connection) == V3
+
+        init_db(connection)
+
+        assert _user_version(connection) == SCHEMA_VERSION
+        assert _tables(connection) >= EXPECTED_TABLES
+        bar = connection.execute("SELECT close, adj_close FROM observations").fetchone()
+        assert bar is not None
+        assert (float(bar["close"]), float(bar["adj_close"])) == (100.0, 101.5)
+        threshold = connection.execute(
+            "SELECT name, value FROM rule_threshold WHERE series_id IS NULL"
+        ).fetchone()
+        assert threshold is not None
+        assert (str(threshold["name"]), float(threshold["value"])) == ("pace_drawdown", 0.2)
+        key = connection.execute("SELECT provider, key FROM provider_key").fetchone()
+        assert key is not None
+        assert (str(key["provider"]), str(key["key"])) == ("fred", "first-key-value")
+        # Nothing was stored in either new table by the migration itself.
+        stored = connection.execute(
+            "SELECT (SELECT count(*) FROM user_series) AS series,"
+            "       (SELECT count(*) FROM app_setting) AS settings"
+        ).fetchone()
+        assert stored is not None
+        assert (int(stored["series"]), int(stored["settings"])) == (0, 0)
+    finally:
+        connection.close()
+
+
+def test_the_v4_block_holds_exactly_the_user_series_and_app_setting_tables() -> None:
+    """Plan D2: the bump adds two tables and nothing else, and their shape is the contract.
+
+    The statement order is load-bearing too: ``user_series`` comes first, which is what lets the
+    failed-step test below occupy ``app_setting`` and make the *second* statement fail after the
+    first has succeeded.
+    """
+    assert len(SCHEMA_V4) == 2
+    series_block = " ".join(SCHEMA_V4[0].split())
+    setting_block = " ".join(SCHEMA_V4[1].split())
+    assert "CREATE TABLE user_series" in series_block
+    assert "STRICT" in series_block
+    assert "id TEXT PRIMARY KEY" in series_block
+    assert "symbols TEXT NOT NULL" in series_block
+    assert "priority TEXT NOT NULL" in series_block
+    assert "note TEXT NOT NULL" in series_block
+    # The measure is the one closed set the schema enforces, matching the ``series`` table's.
+    assert "CHECK (measure IN ('price', 'yield'))" in series_block
+    # ``asset_class`` is the registry's vocabulary, so the schema deliberately has no opinion.
+    assert "asset_class TEXT NOT NULL," in series_block
+    assert "CREATE TABLE app_setting" in setting_block
+    assert "STRICT" in setting_block
+    assert "key TEXT PRIMARY KEY" in setting_block
+    assert "value TEXT NOT NULL" in setting_block
+    assert "updated_at TEXT NOT NULL" in setting_block
+
+
+def test_migrating_a_v3_database_twice_changes_nothing(db_path: Path) -> None:
+    """``init_db`` is idempotent: a second call at version 4 touches nothing at all."""
+    connection = _v3_database(db_path)
+    try:
+        init_db(connection)
+        before = _tables(connection)
+
+        init_db(connection)
+
+        assert _tables(connection) == before
+        assert _user_version(connection) == SCHEMA_VERSION
+    finally:
+        connection.close()
+
+
+def test_a_failed_v4_step_leaves_the_v3_database_intact(db_path: Path) -> None:
+    """A v4 statement that raises rolls back the new table *and* the version bump.
+
+    The failure is forced by occupying the ``app_setting`` name first, so the *second* v4 statement
+    fails after the first has succeeded — the case a half-applied schema would otherwise leave
+    behind. The pre-existing table must survive, and ``user_series`` must not.
+    """
+    connection = _v3_database(db_path)
+    try:
+        connection.execute("CREATE TABLE app_setting (squatter TEXT)")
+
+        with pytest.raises(sqlite3.OperationalError, match="already exists"):
+            init_db(connection)
+
+        assert _user_version(connection) == V3
+        assert "user_series" not in _tables(connection)
+        # The table that forced the failure is untouched, so nothing was half-applied over it.
+        squatter = connection.execute("SELECT count(*) AS n FROM app_setting").fetchone()
+        assert squatter is not None
+        assert int(squatter["n"]) == 0
+    finally:
+        connection.close()
+
+
+def test_a_user_series_row_needs_no_series_row_to_point_at(conn: sqlite3.Connection) -> None:
+    """No foreign key to ``series``: a market whose bars never landed is still a stored market.
+
+    The "flagged, never silently dropped" outcome a never-landed market has. A ``rule_threshold``
+    override is a *dependent* and cascades; a user market is the parent fact, so the schema must
+    let the row exist before anything references it.
+    """
+    conn.execute(
+        "INSERT INTO user_series (id, name, asset_class, measure, currency, symbols, priority,"
+        " note, created_at)"
+        " VALUES ('new_market', 'New Market', 'equity', 'price', 'USD', '{\"yahoo\": \"^NEW\"}',"
+        " '[\"yahoo\"]', 'a market whose first fetch has not landed yet',"
+        " '2024-01-02T00:00:00+00:00')"
+    )
+
+    stored = conn.execute("SELECT count(*) AS n FROM user_series").fetchone()
+    assert stored is not None
+    assert int(stored["n"]) == 1
+
+
+def test_a_second_user_series_row_for_one_slug_is_refused(conn: sqlite3.Connection) -> None:
+    """``id`` is the primary key, which is what makes a re-add a single upsert."""
+    conn.execute(
+        "INSERT INTO user_series (id, name, asset_class, measure, currency, symbols, priority,"
+        " note, created_at)"
+        " VALUES ('new_market', 'New Market', 'equity', 'price', 'USD', '{}', '[]', 'a note',"
+        " '2024-01-02T00:00:00+00:00')"
+    )
+
+    with pytest.raises(sqlite3.IntegrityError, match="UNIQUE constraint failed"):
+        conn.execute(
+            "INSERT INTO user_series (id, name, asset_class, measure, currency, symbols, priority,"
+            " note, created_at)"
+            " VALUES ('new_market', 'Other', 'equity', 'price', 'USD', '{}', '[]', 'other',"
+            " '2024-01-03T00:00:00+00:00')"
+        )
+
+
+def test_user_series_refuses_an_unknown_measure(conn: sqlite3.Connection) -> None:
+    """The ``measure`` CHECK is the schema keeping the analysis layer's closed set closed."""
+    with pytest.raises(sqlite3.IntegrityError, match="CHECK constraint failed"):
+        conn.execute(
+            "INSERT INTO user_series (id, name, asset_class, measure, currency, symbols, priority,"
+            " note, created_at)"
+            " VALUES ('new_market', 'New Market', 'equity', 'total_return', 'USD', '{}', '[]',"
+            " 'a note', '2024-01-02T00:00:00+00:00')"
+        )
+
+
+def test_app_setting_holds_one_row_per_key(conn: sqlite3.Connection) -> None:
+    """``key`` is the primary key, which is what makes a setting write a single upsert."""
+    conn.execute(
+        "INSERT INTO app_setting (key, value, updated_at)"
+        " VALUES ('backtest', 'first', '2024-01-02T00:00:00+00:00')"
+    )
+    conn.execute(
+        "INSERT INTO app_setting (key, value, updated_at)"
+        " VALUES ('backtest', 'second', '2024-01-03T00:00:00+00:00')"
+        " ON CONFLICT (key) DO UPDATE SET"
+        " value = excluded.value, updated_at = excluded.updated_at"
+    )
+
+    rows = conn.execute("SELECT key, value FROM app_setting").fetchall()
+    assert [(str(row["key"]), str(row["value"])) for row in rows] == [("backtest", "second")]
+
 
 
 def test_provider_key_holds_one_row_per_provider(conn: sqlite3.Connection) -> None:

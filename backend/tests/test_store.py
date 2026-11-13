@@ -14,10 +14,13 @@ from app.ingest.store import (
     Observation,
     RuleThreshold,
     SeriesHealth,
+    UserSeriesRow,
     count_observations,
     delete_rule_threshold,
     finish_run,
+    has_app_setting_table,
     has_rule_threshold_table,
+    has_user_series_table,
     last_observation_date,
     open_runs,
     read_flags,
@@ -26,6 +29,9 @@ from app.ingest.store import (
     read_rule_threshold_rows,
     read_rule_thresholds,
     read_run,
+    read_setting,
+    read_settings,
+    read_user_series,
     replace_flags,
     reset_rule_thresholds,
     start_run,
@@ -33,6 +39,8 @@ from app.ingest.store import (
     upsert_observations,
     upsert_rule_threshold,
     upsert_series,
+    upsert_setting,
+    upsert_user_series,
 )
 
 D1 = dt.date(2024, 1, 2)
@@ -498,3 +506,254 @@ def test_after_a_v2_migration_the_same_database_holds_thresholds(
         assert read_rule_thresholds(connection, None)["global"] == {"pace_drawdown": 0.1}
     finally:
         connection.close()
+
+
+# --- user-added markets, version 4 ----------------------------------------------------------
+
+ADDED = dt.datetime(2024, 1, 2, 9, 0, tzinfo=dt.UTC)
+ADDED_LATER = dt.datetime(2024, 1, 3, 9, 0, tzinfo=dt.UTC)
+
+SYMBOLS = {"yahoo": "^NEW", "stooq": "new.us"}
+PRIORITY = ("yahoo", "bundled")
+
+
+def _add_market(
+    connection: sqlite3.Connection,
+    *,
+    series_id: str = "new_market",
+    name: str = "New Market",
+    created_at: dt.datetime = ADDED,
+    min_years: int | None = 15,
+) -> None:
+    """Store one valid user market, the shape the add flow writes."""
+    upsert_user_series(
+        connection,
+        series_id=series_id,
+        name=name,
+        asset_class="equity",
+        measure="price",
+        currency="USD",
+        basis_hint="price",
+        symbols=SYMBOLS,
+        priority=PRIORITY,
+        min_years=min_years,
+        note="a market added from the form rather than written into the curated file",
+        created_at=created_at,
+    )
+
+
+def test_a_user_series_round_trips_through_the_store(conn: sqlite3.Connection) -> None:
+    """Every field comes back with its real type: a mapping, a tuple and a datetime."""
+    _add_market(conn)
+
+    (stored,) = read_user_series(conn)
+    assert stored == UserSeriesRow(
+        series_id="new_market",
+        name="New Market",
+        asset_class="equity",
+        measure="price",
+        currency="USD",
+        basis_hint="price",
+        symbols=SYMBOLS,
+        priority=PRIORITY,
+        min_years=15,
+        note="a market added from the form rather than written into the curated file",
+        created_at=ADDED,
+    )
+    assert isinstance(stored.symbols, dict)
+    assert isinstance(stored.priority, tuple)
+
+
+def test_a_crypto_user_series_keeps_its_absent_min_years(conn: sqlite3.Connection) -> None:
+    """``None`` survives the round trip, which is the crypto shape the registry accepts."""
+    upsert_user_series(
+        conn,
+        series_id="new_coin",
+        name="New Coin",
+        asset_class="crypto",
+        measure="price",
+        currency="USD",
+        symbols={"yahoo": "NEW-USD"},
+        priority=("yahoo",),
+        note="a coin added from the form, which needs no years-of-history floor",
+        min_years=None,
+        created_at=ADDED,
+    )
+
+    (stored,) = read_user_series(conn)
+    assert stored.min_years is None
+    assert stored.basis_hint is None
+
+
+def test_re_adding_a_market_updates_it_without_adding_a_row(conn: sqlite3.Connection) -> None:
+    """The slug is the key: a second write updates in place and keeps ``created_at``.
+
+    ``created_at`` is what answers "when was this market added", so a metadata edit must not
+    rewrite it — and that is also what keeps the stored order stable across an edit.
+    """
+    _add_market(conn)
+
+    _add_market(conn, name="Renamed Market", created_at=ADDED_LATER)
+
+    (stored,) = read_user_series(conn)
+    assert stored.name == "Renamed Market"
+    assert stored.created_at == ADDED
+    count = conn.execute("SELECT count(*) AS n FROM user_series").fetchone()
+    assert count is not None
+    assert int(count["n"]) == 1
+
+
+def test_stored_markets_come_back_in_the_order_they_were_added(conn: sqlite3.Connection) -> None:
+    """Oldest first, with the slug breaking a tie so the order never depends on rowid."""
+    _add_market(conn, series_id="third", created_at=ADDED_LATER)
+    _add_market(conn, series_id="second", created_at=ADDED)
+    _add_market(conn, series_id="first", created_at=ADDED)
+
+    assert [row.series_id for row in read_user_series(conn)] == ["first", "second", "third"]
+
+
+def test_a_raw_duplicate_insert_is_refused_by_the_constraint(conn: sqlite3.Connection) -> None:
+    """The refusal is the primary key's, not a read-then-write in the caller."""
+    _add_market(conn)
+
+    with pytest.raises(sqlite3.IntegrityError, match="UNIQUE constraint failed"):
+        conn.execute(
+            "INSERT INTO user_series (id, name, asset_class, measure, currency, symbols, priority,"
+            " note, created_at)"
+            " VALUES ('new_market', 'Other', 'equity', 'price', 'USD', '{}', '[]', 'other',"
+            " '2024-01-04T00:00:00+00:00')"
+        )
+
+
+def test_an_unknown_measure_is_refused_before_it_reaches_the_schema(
+    conn: sqlite3.Connection,
+) -> None:
+    """The store's sentence matches ``upsert_series``'s rather than a constraint error."""
+    with pytest.raises(ValueError, match="measure must be 'price' or 'yield'"):
+        upsert_user_series(
+            conn,
+            series_id="new_market",
+            name="New Market",
+            asset_class="equity",
+            measure="total_return",
+            currency="USD",
+            symbols=SYMBOLS,
+            priority=PRIORITY,
+            note="a note that would otherwise be acceptable to the validator",
+        )
+
+
+def test_a_naive_created_at_is_refused(conn: sqlite3.Connection) -> None:
+    """A naive stamp would sort against UTC stamps by local wall clock."""
+    with pytest.raises(ValueError, match="created_at must be timezone-aware"):
+        _add_market(conn, created_at=dt.datetime(2024, 1, 2, 9, 0))
+
+
+def test_a_malformed_stored_symbols_value_raises_rather_than_guessing(
+    conn: sqlite3.Connection,
+) -> None:
+    """A hand-written row that is not JSON surfaces as a ``ValueError`` naming the row."""
+    conn.execute(
+        "INSERT INTO user_series (id, name, asset_class, measure, currency, symbols, priority,"
+        " note, created_at)"
+        " VALUES ('broken', 'Broken', 'equity', 'price', 'USD', 'not json', '[]', 'a note',"
+        " '2024-01-02T00:00:00+00:00')"
+    )
+
+    with pytest.raises(ValueError, match="stored symbols for 'broken' is not valid JSON"):
+        read_user_series(conn)
+
+
+def test_a_stored_symbols_array_rather_than_an_object_raises(conn: sqlite3.Connection) -> None:
+    """Valid JSON of the wrong shape is refused too, not quietly turned into a mapping."""
+    conn.execute(
+        "INSERT INTO user_series (id, name, asset_class, measure, currency, symbols, priority,"
+        " note, created_at)"
+        " VALUES ('broken', 'Broken', 'equity', 'price', 'USD', '[\"yahoo\"]', '[]', 'a note',"
+        " '2024-01-02T00:00:00+00:00')"
+    )
+
+    with pytest.raises(ValueError, match="is not a source-to-symbol object"):
+        read_user_series(conn)
+
+
+# --- app settings, version 4 ----------------------------------------------------------------
+
+
+def test_a_setting_round_trips_and_an_absent_one_is_none(conn: sqlite3.Connection) -> None:
+    """Reading an unset key is ``None``, never a raise, and the whole set omits it."""
+    upsert_setting(conn, key="backtest", value='{"years": 10}', updated_at=ADDED)
+
+    assert read_setting(conn, "backtest") == '{"years": 10}'
+    assert read_setting(conn, "no_such_setting") is None
+    assert read_settings(conn) == {"backtest": '{"years": 10}'}
+
+
+def test_rewriting_a_setting_replaces_the_value_and_its_stamp(conn: sqlite3.Connection) -> None:
+    """The key is the primary key: a second write updates in place and refreshes ``updated_at``."""
+    upsert_setting(conn, key="backtest", value="first", updated_at=ADDED)
+
+    upsert_setting(conn, key="backtest", value="second", updated_at=ADDED_LATER)
+
+    assert read_settings(conn) == {"backtest": "second"}
+    row = conn.execute("SELECT updated_at FROM app_setting WHERE key = 'backtest'").fetchone()
+    assert row is not None
+    assert str(row["updated_at"]) == ADDED_LATER.isoformat()
+
+
+def test_settings_are_stored_as_opaque_strings(conn: sqlite3.Connection) -> None:
+    """The store has no opinion about a value's format; the caller owns what it means."""
+    upsert_setting(conn, key="a", value="10")
+    upsert_setting(conn, key="b", value='{"years": 10}')
+
+    assert read_settings(conn) == {"a": "10", "b": '{"years": 10}'}
+
+
+def test_a_naive_updated_at_is_refused(conn: sqlite3.Connection) -> None:
+    """Same refusal as ``upsert_user_series``, for the same ordering reason."""
+    with pytest.raises(ValueError, match="updated_at must be timezone-aware"):
+        upsert_setting(
+            conn, key="backtest", value="x", updated_at=dt.datetime(2024, 1, 2, 9, 0)
+        )
+
+
+# --- the version-4 tables on a pre-v4 file --------------------------------------------------
+
+
+def test_a_v1_database_reads_as_nothing_stored(db_path: Path) -> None:
+    """A file that predates both tables answers "nothing stored" instead of raising.
+
+    ``analyze`` opens a database read-only and never calls ``init_db``, so this is what keeps that
+    path answering defaults rather than failing on a missing table.
+    """
+    connection = _v1_connection(db_path)
+    try:
+        assert has_user_series_table(connection) is False
+        assert has_app_setting_table(connection) is False
+
+        assert read_user_series(connection) == []
+        assert read_settings(connection) == {}
+        assert read_setting(connection, "backtest") is None
+    finally:
+        connection.close()
+
+
+def test_after_a_v4_migration_the_same_database_holds_markets_and_settings(
+    db_path: Path,
+) -> None:
+    """The fallback is about the table, not the file: migrate it and both write."""
+    connection = _v1_connection(db_path)
+    try:
+        assert has_user_series_table(connection) is False
+
+        init_db(connection)
+
+        assert has_user_series_table(connection) is True
+        assert has_app_setting_table(connection) is True
+        _add_market(connection)
+        upsert_setting(connection, key="backtest", value="stored", updated_at=ADDED)
+        assert [row.series_id for row in read_user_series(connection)] == ["new_market"]
+        assert read_settings(connection) == {"backtest": "stored"}
+    finally:
+        connection.close()
+

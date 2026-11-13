@@ -14,8 +14,9 @@ from pathlib import Path
 # Bump this and add a matching block in _migrate() when the schema changes. Phase 2 needed
 # one version; later phases key their changes off this integer instead of rewriting db.py.
 # Version 2 adds the rule_threshold table, so a v1 database still opens and migrates. Version 3
-# adds the provider_key table, so a v2 database still opens and migrates.
-SCHEMA_VERSION = 3
+# adds the provider_key table, so a v2 database still opens and migrates. Version 4 adds the
+# user_series and app_setting tables, so a v3 database still opens and migrates.
+SCHEMA_VERSION = 4
 
 # Five seconds is long enough for a concurrent reader to finish and short enough that a
 # genuinely stuck writer fails with "database is locked" rather than hanging a refresh.
@@ -138,6 +139,54 @@ SCHEMA_V3: tuple[str, ...] = (
 
 # A pragma cannot take a bound parameter, so the version is interpolated from a module
 # constant that is an int and is never user input.
+# Version 4: the two tables phase 8's writable state needs. ``user_series`` is a market a person
+# added rather than one the curated file lists, and ``app_setting`` is the key/value home for the
+# backtest defaults. Four things about the shape:
+#
+# * ``id`` is the primary key and is the same slug the registry enforces, so "one row per market"
+#   is a constraint and a re-add is an ``ON CONFLICT (id) DO UPDATE``. The slug *pattern* stays in
+#   Python (:data:`app.ingest.registry.ID_PATTERN`) because SQLite has no regex: a ``CHECK`` here
+#   would be a second, weaker spelling of one rule, and the two would drift.
+# * ``measure`` carries the same closed-set ``CHECK`` as ``series`` (:data:`SCHEMA_V1`), because
+#   ``price`` and ``yield`` are two values the analysis layer branches on. ``asset_class``
+#   deliberately does not: that vocabulary belongs to the registry and has already grown once, and
+#   copying it into a schema would turn "add an asset class" into a migration.
+# * ``symbols`` and ``priority`` are JSON TEXT — one is a source-to-symbol mapping, the other an
+#   ordered list, and a STRICT table has no column type for either. ``json.dumps`` with sorted keys
+#   on write keeps the stored text stable for the same content.
+# * No foreign key to ``series``. ``rule_threshold``'s cascade is for a *dependent*; a user market
+#   is the parent fact, and a row whose ``series`` row has not been written yet is the "flagged,
+#   never silently dropped" state a never-landed market is in, not an orphan to refuse.
+#
+# ``app_setting`` is string in, string out on purpose: what a stored value *means* is the caller's
+# business, so this table cannot become the schema-visible shape of a backtest term set.
+SCHEMA_V4: tuple[str, ...] = (
+    """
+    CREATE TABLE user_series (
+        id          TEXT PRIMARY KEY,
+        name        TEXT NOT NULL,
+        asset_class TEXT NOT NULL,
+        measure     TEXT NOT NULL CHECK (measure IN ('price', 'yield')),
+        currency    TEXT NOT NULL,
+        basis_hint  TEXT,
+        symbols     TEXT NOT NULL,
+        priority    TEXT NOT NULL,
+        min_years   INTEGER,
+        note        TEXT NOT NULL,
+        created_at  TEXT NOT NULL
+    ) STRICT
+    """,
+    """
+    CREATE TABLE app_setting (
+        key        TEXT PRIMARY KEY,
+        value      TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+    ) STRICT
+    """,
+)
+
+# A pragma cannot take a bound parameter, so the version is interpolated from a module
+# constant that is an int and is never user input.
 SET_USER_VERSION = f"PRAGMA user_version = {SCHEMA_VERSION:d}"
 
 
@@ -188,8 +237,8 @@ def _migrate(conn: sqlite3.Connection, from_version: int) -> None:
 
     The steps are independent and each is guarded by its own integer, so a brand new
     database (``from_version == 0``) runs all of them in order and a v1 database runs only
-    the v2 and v3 steps. A failing step rolls back the tables *and* the version bump, because
-    the caller holds the whole thing in one transaction.
+    the v2, v3 and v4 steps. A failing step rolls back the tables *and* the version bump,
+    because the caller holds the whole thing in one transaction.
     """
     if from_version < 1:
         for statement in SCHEMA_V1:
@@ -199,6 +248,9 @@ def _migrate(conn: sqlite3.Connection, from_version: int) -> None:
             conn.execute(statement)
     if from_version < 3:
         for statement in SCHEMA_V3:
+            conn.execute(statement)
+    if from_version < 4:
+        for statement in SCHEMA_V4:
             conn.execute(statement)
 
 

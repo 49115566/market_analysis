@@ -1,4 +1,4 @@
-"""Typed, idempotent persistence: observations, health, flags, runs and rule thresholds.
+"""Typed, idempotent persistence: observations, health, flags, runs, thresholds, markets, settings.
 
 Every raw ``sqlite3`` statement about market data lives here so ``app.db`` stays mechanism
 and callers get dataclasses with real types instead of ``sqlite3.Row``.
@@ -7,14 +7,23 @@ The threshold functions store a name and a float and know nothing about what eit
 which names exist, what range a value may take and what a threshold decides are the analysis
 layer's questions, and this module must not import them. In particular a value is *not*
 validated here beyond being a finite real, so a caller has to validate before persisting.
+
+The same division governs the two version-4 tables. A :class:`UserSeriesRow` is the entry a person
+submitted as primitives — ``symbols`` as a mapping, ``priority`` as a tuple — and never a
+:class:`app.ingest.registry.RegistryEntry`, because that dependency runs the other way: the registry
+imports this module, so the slug pattern, the asset-class vocabulary and the note rule are checked
+there, on read-back, and a row that fails them is reported as the registry's problem rather than
+hidden here. :func:`upsert_setting` is string in, string out for the same reason: what a stored
+value means is the caller's business.
 """
 
 from __future__ import annotations
 
 import datetime as dt
+import json
 import math
 import sqlite3
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from decimal import Decimal
 from typing import Literal
@@ -525,6 +534,283 @@ def reset_rule_thresholds(conn: sqlite3.Connection, *, series_id: str | None = N
         else:
             cursor = conn.execute("DELETE FROM rule_threshold WHERE series_id = ?", (series_id,))
         return cursor.rowcount
+
+
+# --- the version-4 tables: user-added markets and app settings ------------------------------
+
+
+@dataclass(frozen=True)
+class UserSeriesRow:
+    """One market a person added, as stored in ``user_series``.
+
+    ``series_id`` rather than ``id`` so it cannot be mistaken for a
+    :class:`~app.ingest.registry.RegistryEntry` field, and no such entry here at all: this module
+    may not import the registry (module docstring), so a stored market is typed as primitives and
+    the registry rebuilds its own type when it validates the row.
+
+    ``symbols`` is already a mapping and ``priority`` already a tuple, because the two JSON columns
+    are parsed at this boundary and nowhere else — no caller can see the raw TEXT.
+    """
+
+    series_id: str
+    name: str
+    asset_class: str
+    measure: str
+    currency: str
+    basis_hint: str | None
+    symbols: dict[str, str]
+    priority: tuple[str, ...]
+    min_years: int | None
+    note: str
+    created_at: dt.datetime
+
+
+# ``created_at`` is deliberately absent from the DO UPDATE list: it answers "when was this market
+# added", so a later metadata edit must not rewrite it. That is also what keeps
+# ``read_user_series``'s ordering stable across an edit.
+_UPSERT_USER_SERIES = """
+INSERT INTO user_series (
+    id, name, asset_class, measure, currency, basis_hint, symbols, priority, min_years, note,
+    created_at
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+ON CONFLICT (id) DO UPDATE SET
+    name = excluded.name,
+    asset_class = excluded.asset_class,
+    measure = excluded.measure,
+    currency = excluded.currency,
+    basis_hint = excluded.basis_hint,
+    symbols = excluded.symbols,
+    priority = excluded.priority,
+    min_years = excluded.min_years,
+    note = excluded.note
+"""
+
+
+def upsert_user_series(
+    conn: sqlite3.Connection,
+    *,
+    series_id: str,
+    name: str,
+    asset_class: str,
+    measure: str,
+    currency: str,
+    symbols: Mapping[str, str],
+    priority: Sequence[str],
+    note: str,
+    basis_hint: str | None = None,
+    min_years: int | None = None,
+    created_at: dt.datetime | None = None,
+) -> None:
+    """Insert or update one user-added market, keyed by ``series_id``.
+
+    ``upsert_series``'s counterpart for a market the curated file does not list. Nothing about the
+    slug, the asset class or the note is checked here: those are the registry's rules and it
+    re-validates every stored row on read-back, which is what makes a hand-edited row a reported
+    problem rather than a market that quietly differs from a curated one.
+
+    ``measure`` is the exception, and only because the schema carries a ``CHECK`` for it: refusing
+    it here gives the same sentence ``upsert_series`` gives instead of a constraint error. The value
+    is not otherwise validated — a caller has to validate before persisting, as with a threshold.
+    """
+    if measure not in ("price", "yield"):
+        raise ValueError(f"measure must be 'price' or 'yield', got {measure!r}")
+    stamp = dt.datetime.now(dt.UTC) if created_at is None else created_at
+    _require_aware(stamp, field="created_at")
+    with transaction(conn):
+        conn.execute(
+            _UPSERT_USER_SERIES,
+            (
+                series_id,
+                name,
+                asset_class,
+                measure,
+                currency,
+                basis_hint,
+                _dump_json(symbols),
+                _dump_json(list(priority)),
+                min_years,
+                note,
+                _to_iso_dt(stamp),
+            ),
+        )
+
+
+def read_user_series(conn: sqlite3.Connection) -> list[UserSeriesRow]:
+    """Return every stored user-added market, oldest first, with ``id`` breaking a tie.
+
+    That order is the order the registry appends them in, so a restart lists a person's markets in
+    the order they added them. Two rows sharing a stamp — possible when a caller passes an explicit
+    ``created_at`` — are ordered by slug, so the answer never depends on rowid.
+
+    A database without the table answers an empty list rather than raising, which is what makes the
+    merge harmless on a pre-v4 file. A malformed stored ``symbols``/``priority`` raises
+    ``ValueError`` instead of guessing: the registry turns that into a collected problem naming the
+    row, so a corrupt entry is surfaced rather than skipped.
+    """
+    if not has_user_series_table(conn):
+        return []
+    rows = conn.execute(
+        """
+        SELECT id, name, asset_class, measure, currency, basis_hint, symbols, priority,
+               min_years, note, created_at
+          FROM user_series
+         ORDER BY created_at, id
+        """
+    ).fetchall()
+    stored: list[UserSeriesRow] = []
+    for row in rows:
+        series_id = str(row["id"])
+        stored.append(
+            UserSeriesRow(
+                series_id=series_id,
+                name=str(row["name"]),
+                asset_class=str(row["asset_class"]),
+                measure=str(row["measure"]),
+                currency=str(row["currency"]),
+                basis_hint=_to_str_optional(row["basis_hint"]),
+                symbols=_load_symbols(series_id, str(row["symbols"])),
+                priority=_load_priority(series_id, str(row["priority"])),
+                min_years=_to_int_optional(row["min_years"]),
+                note=str(row["note"]),
+                created_at=_from_iso_dt(str(row["created_at"])),
+            )
+        )
+    return stored
+
+
+def upsert_setting(
+    conn: sqlite3.Connection,
+    *,
+    key: str,
+    value: str,
+    updated_at: dt.datetime | None = None,
+) -> None:
+    """Store one application setting, replacing any existing value, and return nothing.
+
+    Deliberately string in, string out and format-agnostic: what a value *means* — one JSON object
+    holding the backtest terms, or one term per key — is the caller's decision, and pre-empting it
+    here would put a schema-visible shape on something this module has no opinion about. A caller
+    therefore validates before persisting, exactly as it does for a threshold.
+
+    ``updated_at`` is always rewritten, so the stamp says when the value in force was set.
+    """
+    stamp = dt.datetime.now(dt.UTC) if updated_at is None else updated_at
+    _require_aware(stamp, field="updated_at")
+    with transaction(conn):
+        conn.execute(
+            """
+            INSERT INTO app_setting (key, value, updated_at)
+            VALUES (?, ?, ?)
+            ON CONFLICT (key) DO UPDATE SET
+                value = excluded.value,
+                updated_at = excluded.updated_at
+            """,
+            (key, value, _to_iso_dt(stamp)),
+        )
+
+
+def read_setting(conn: sqlite3.Connection, key: str) -> str | None:
+    """Return one stored setting's value, or ``None`` when it is not stored.
+
+    ``None`` is "nothing stored", which is the answer a caller turns into its own default; it is
+    never an error. A database without the table answers ``None`` too, so a pre-v4 file reads as
+    "every setting is at its default" rather than raising.
+    """
+    if not has_app_setting_table(conn):
+        return None
+    row = conn.execute("SELECT value FROM app_setting WHERE key = ?", (key,)).fetchone()
+    return None if row is None else str(row["value"])
+
+
+def read_settings(conn: sqlite3.Connection) -> dict[str, str]:
+    """Return every stored setting as a key-to-value mapping.
+
+    Exists so a caller wanting the whole set — the backtest defaults are read together — needs one
+    query rather than one per key, and so a later milestone does not have to add a reader. An empty
+    mapping means nothing is stored, never an error, and neither mapping is ever ``None``.
+    """
+    if not has_app_setting_table(conn):
+        return {}
+    return {
+        str(row["key"]): str(row["value"])
+        for row in conn.execute("SELECT key, value FROM app_setting ORDER BY key")
+    }
+
+
+def has_user_series_table(conn: sqlite3.Connection) -> bool:
+    """Return whether this database has the ``user_series`` table, which a pre-v4 file does not."""
+    return _has_table(conn, "user_series")
+
+
+def has_app_setting_table(conn: sqlite3.Connection) -> bool:
+    """Return whether this database has the ``app_setting`` table, which a pre-v4 file does not."""
+    return _has_table(conn, "app_setting")
+
+
+def _has_table(conn: sqlite3.Connection, name: str) -> bool:
+    """Return whether this database has a table called ``name``.
+
+    One catalog probe shared by every "is this table here yet" question, so each answers the
+    pre-migration case the same way: a missing table is not a failed statement, it is a database
+    that predates the table.
+    """
+    row = conn.execute(
+        "SELECT count(*) AS n FROM sqlite_master WHERE type = 'table' AND name = ?", (name,)
+    ).fetchone()
+    return row is not None and int(row["n"]) == 1
+
+
+def _dump_json(value: object) -> str:
+    """Render a JSON column's content with sorted keys, so equal content stores equal text."""
+    return json.dumps(value, sort_keys=True)
+
+
+def _load_symbols(series_id: str, raw: str) -> dict[str, str]:
+    """Parse a stored ``symbols`` object, refusing anything that is not source-to-symbol text."""
+    parsed: object = _load_json(series_id, raw, column="symbols")
+    pairs = parsed.items() if isinstance(parsed, dict) else ()
+    if not isinstance(parsed, dict) or not all(
+        isinstance(source, str) and isinstance(symbol, str) for source, symbol in pairs
+    ):
+        raise ValueError(
+            f"stored symbols for {series_id!r} is not a source-to-symbol object: {raw!r}"
+        )
+    return {str(source): str(symbol) for source, symbol in pairs}
+
+
+def _load_priority(series_id: str, raw: str) -> tuple[str, ...]:
+    """Parse a stored ``priority`` array, refusing anything that is not a list of source names."""
+    parsed: object = _load_json(series_id, raw, column="priority")
+    if not isinstance(parsed, list) or not all(isinstance(source, str) for source in parsed):
+        raise ValueError(
+            f"stored priority for {series_id!r} is not a list of source names: {raw!r}"
+        )
+    return tuple(str(source) for source in parsed)
+
+
+def _load_json(series_id: str, raw: str, *, column: str) -> object:
+    """Decode one stored JSON column, turning a malformed value into a ``ValueError``.
+
+    A row this module cannot parse means something wrote the table without going through it, and a
+    guessed reading would put a wrong market on the rail. The error names the row and the column so
+    the registry can report it as that row's problem.
+    """
+    try:
+        return json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise ValueError(
+            f"stored {column} for {series_id!r} is not valid JSON: {exc.msg}"
+        ) from None
+
+
+def _require_aware(stamp: dt.datetime, *, field: str) -> None:
+    """Refuse a naive datetime, which would sort against UTC stamps by local wall clock.
+
+    The same refusal :func:`app.keystore.add_or_replace` makes for ``added_at``, and for the same
+    reason: every stored ordering (here, the user-series order) assumes an explicit offset.
+    """
+    if stamp.tzinfo is None:
+        raise ValueError(f"{field} must be timezone-aware, got {stamp.isoformat()}")
 
 
 def _to_real(value: Real, *, field: str) -> float:
