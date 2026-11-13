@@ -890,7 +890,40 @@ def test_the_parser_accepts_the_contract_refresh_command_line() -> None:
 # --------------------------------------------------------------------------------------
 
 
-def _refreshed_db(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *ids: str) -> Path:
+def _pin_reference_date(monkeypatch: pytest.MonkeyPatch, today: dt.date) -> None:
+    """Make the CLI's refresh measure staleness against ``today`` instead of the wall clock.
+
+    ``_refresh_command`` deliberately does not pass ``run_refresh``'s ``today``: the real command
+    must use the real clock, so it resolves to ``utc_now().date()``. That leaves the one seam a
+    test needs, and it is *not* ``refresh.utc_now`` — that name is already bound as
+    ``run_refresh``'s keyword default at import time, so patching the module attribute would have
+    no effect on an existing call. The seam that does work is ``cli``'s imported name, wrapped so
+    every argument the command passes (``stale_business_days`` from settings, ``emit``, the rest)
+    still reaches the real function.
+
+    Without this, the fixture is a time bomb rather than a fixture: :data:`END` is a fixed
+    2026-11-10, so from the third business day after it every refresh against the real clock
+    stamps ``stale`` onto a series whose bars are exactly as old as the test intends them to be —
+    and the flag assertions below would fail for a reason that has nothing to do with ``health``.
+    """
+
+    def pinned(*args: Any, **kwargs: Any) -> RefreshSummary:
+        kwargs.setdefault("today", today)
+        return run_refresh(*args, **kwargs)
+
+    # A string target, for the reason ``test_offline_mode._offline_settings`` records: ``cli``
+    # imports the name rather than defining it, and its module-level ``__all__`` does not list it,
+    # so mypy's strict mode refuses the attribute expression ``cli.run_refresh``. The wrapper
+    # calls the same function imported above, so the behaviour under test is unchanged.
+    monkeypatch.setattr("app.ingest.cli.run_refresh", pinned)
+
+
+def _refreshed_db(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *ids: str,
+    today: dt.date = TODAY,
+) -> Path:
     """Run one CLI refresh over a temp registry and return the database path it wrote."""
     registry_path = _registry_file(tmp_path, *ids)
     db_path = tmp_path / "market.db"
@@ -898,6 +931,7 @@ def _refreshed_db(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *ids: str) ->
         "app.ingest.cli.build_sources",
         lambda http, **_: {"yahoo": ScriptedSource("yahoo", _history())},
     )
+    _pin_reference_date(monkeypatch, today)
     code = cli.main(
         ["refresh", "--registry", str(registry_path), "--db", str(db_path), "--only", ids[0]]
     )
