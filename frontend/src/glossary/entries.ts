@@ -26,9 +26,11 @@
 // builder.
 
 import { STATISTICS } from '../format/statistics'
+import { BACKTEST_SUMMARY } from '../format/backtest'
 import {
   FRAMING,
   buildGlossary,
+  type BacktestExplanations,
   type ControlExplanations,
   type Explanation,
   type ExplanationId,
@@ -566,11 +568,137 @@ export const CONTROL_EXPLANATIONS: ControlExplanations = {
   },
 }
 
+// --- The backtest summary's thirteen fields ------------------------------------------------------
+//
+// Titles are `BACKTEST_SUMMARY[key].label`, derived rather than restated, which is the opposite of
+// the statistics block above and for one reason: those fifteen titles are the accessible names of
+// controls pinned by a test, while these are the comparison table's row names, and a row whose label
+// and popover disagreed would be a worse failure than a test losing its second copy of a string.
+//
+// The family's hard part is not the rule plan — it is saying, thirteen times, **which of two
+// portfolios a row is about**. Five rows carry a `baseline_` twin and two are the split of the final
+// value at the last observation, and the five twins are the trap: "Baseline final value" is not
+// "Final value" with a word swapped. Each twin below says what the *other plan* is (always invested,
+// or one purchase with no rule) and why it can differ, and `model.test.ts` fails a duplicate prose
+// triple precisely so a paraphrase passes and a copy-paste does not.
+//
+// Every caveat carries `FRAMING.IN_SAMPLE` (plan D9): these numbers are the result of running a rule
+// over the same history the rule's thresholds were tuned on. Three of them — the two money answers
+// and the trade count — additionally carry `FRAMING.NOT_ADVICE`, because "your rule would have ended
+// at $57,935" is the sentence on this screen most likely to be read as a forecast.
+
+export const BACKTEST_EXPLANATIONS: BacktestExplanations = {
+  final_value: {
+    title: BACKTEST_SUMMARY.final_value.label,
+    what: 'What the plan is worth at the last observation of the series: the cash it holds plus the market value of the units it holds, in the series own currency. It is a balance, not a gain — the money put in is `total_contributed`, and the difference between the two is the part that was earned.',
+    highLow:
+      'A high balance for a given amount contributed means the plan compounded well; a balance below `total_contributed` means it is holding a loss at the last observation. Both readings are about one date, so a plan that peaked and fell reads exactly the same as one that never rose.',
+    caveat: `The last observation is the end of the recording, not today, and every assumption in force — fees, slippage, cash return, no tax — is baked into this one number. It is also the balance the rule produced on this history, which is the history its thresholds were read from. ${FRAMING.IN_SAMPLE} ${FRAMING.NOT_ADVICE}`,
+    seeAlso: ['backtest:cash_value', 'backtest:total_contributed'],
+  },
+  baseline_final_value: {
+    title: BACKTEST_SUMMARY.baseline_final_value.label,
+    what: 'The comparison plan’s balance at the same last observation. The baseline never reads the rule: the contributions plan invests every month’s whole budget immediately, and the lump-sum plan buys once and holds, so its value is what the same deposits would have become with no timing at all.',
+    highLow:
+      'Read against `final_value`, it says whether the rule beat doing nothing clever. The rule plan above it means the timing added something over the comparison; below it means the trades cost more than they earned, which is a common and honest answer rather than a broken run.',
+    caveat: `The baseline pays the same fees and slippage but makes almost no trades, so it is not a fee-free ideal — it is the same ledger with a fixed pace. Bought-and-held is one strategy among many and not a neutral truth, and this comparison is made once on one history rather than across many. ${FRAMING.IN_SAMPLE}`,
+    seeAlso: ['backtest:final_value', 'backtest:rule_moves'],
+  },
+  total_contributed: {
+    title: BACKTEST_SUMMARY.total_contributed.label,
+    what: 'Every deposit the plan made, summed: the monthly budgets the contribution calendar called for, or the single lump sum, in the series own currency. It is a property of the calendar and the amount rather than of any price, so it is the one summary number that cannot be improved by timing.',
+    highLow:
+      'It has no good or bad direction on its own; it is the yardstick the final value is read against. A plan whose `final_value` is far above it did well, and one below it is holding less than was put in.',
+    caveat: `It counts deposits and not the value of anything, so it says nothing about returns — comparing it directly across two plans with different schedules is comparing two questions. A month whose budget could not be fully deployed still counts here, because it was contributed and is sitting in \`cash_value\`. ${FRAMING.IN_SAMPLE}`,
+    seeAlso: ['backtest:baseline_total_contributed', 'backtest:cash_value'],
+  },
+  baseline_total_contributed: {
+    title: BACKTEST_SUMMARY.baseline_total_contributed.label,
+    what: 'The comparison plan’s deposits, summed the same way. Both plans are funded by the same calendar at the same amounts by construction, so this normally equals `total_contributed` — it is printed anyway so the two plans can be compared without the reader having to assume that.',
+    highLow:
+      'When the two totals agree, the comparison between the final values is a comparison of the investing and nothing else. A disagreement would mean the two plans were funded differently, which is the fact a reader would need before reading any other row.',
+    caveat: `Equality here is a statement about funding, never about outcome: two plans that put in the same money can end anywhere. It says nothing about when each deposit went in, which is exactly what the money-weighted return is for. ${FRAMING.IN_SAMPLE}`,
+    seeAlso: ['backtest:total_contributed', 'backtest:baseline_money_weighted_return'],
+  },
+  money_weighted_return: {
+    title: BACKTEST_SUMMARY.money_weighted_return.label,
+    what: 'The one constant annual rate at which every dated deposit would have to compound to reach the plan’s final value — the internal rate of return of the plan’s own flows, printed as a percentage. Unlike a CAGR it knows when the money arrived, so a deposit made in a good year counts differently from one made in a bad one.',
+    highLow:
+      'A higher rate means the money that was actually present earned more per year; a negative one means the plan ended below what it put in. It is the right comparison when deposits are uneven, and it will disagree with a simple return exactly when they are.',
+    caveat: `It is a single rate fitted to a set of flows and a final balance, so it discards the path between them. It is not measurable when the flows have no sign change — a plan that only ever received money has no such root — and it prints as a dash then rather than as zero. ${FRAMING.IN_SAMPLE} ${FRAMING.NOT_ADVICE}`,
+    seeAlso: ['backtest:baseline_money_weighted_return', 'stat:cagr'],
+  },
+  baseline_money_weighted_return: {
+    title: BACKTEST_SUMMARY.baseline_money_weighted_return.label,
+    what: 'The same internal rate of return, solved on the comparison plan’s flows. Both plans receive the same deposits on the same dates, so the difference between the two rates is what the rule’s timing did to the return on the same calendar of money.',
+    highLow:
+      'Above the rule’s rate means the fixed pace earned more on identical deposits; below it means the rule’s timing earned more. Two rates that agree says the timing changed nothing that mattered, which is a real and unremarkable result.',
+    caveat: `It is a rate on the baseline’s flows and not a benchmark anyone published, so it inherits the baseline’s own assumptions — same fees, same slippage, almost no trades. Like the rule’s, it is undefined when the flows never change sign, and the two rates are fitted to the same single history. ${FRAMING.IN_SAMPLE}`,
+    seeAlso: ['backtest:money_weighted_return', 'backtest:baseline_final_value'],
+  },
+  max_drawdown: {
+    title: BACKTEST_SUMMARY.max_drawdown.label,
+    what: 'The deepest fall of the plan’s total value, as a negative percentage from a running peak, measured over the observations from the plan’s first decision to the last. Cash in the ledger cushions it: a plan holding half its money in cash falls about half as far as one fully invested.',
+    highLow:
+      'A number close to zero says the plan’s value rarely fell far from its high; a large negative one says it lost a lot at some point. Both are about the depth and say nothing about how long the fall lasted, which no summary row here reports.',
+    caveat: `The leading observations before the first deposit are excluded on purpose — a run of zeros divided by a cumulative maximum of zero is not a drawdown. It measures the plan’s value and not the index, so a rule that sold early can report a shallower fall simply because it held less. ${FRAMING.IN_SAMPLE}`,
+    seeAlso: ['stat:deepest_drawdown', 'backtest:baseline_max_drawdown'],
+  },
+  baseline_max_drawdown: {
+    title: BACKTEST_SUMMARY.baseline_max_drawdown.label,
+    what: 'The deepest fall of the comparison plan’s value, measured from the same first decision on the same window. The fully-invested baseline holds no cash, so this is close to the series own drawdown over the portfolio’s life and is the reference the rule’s drawdown is read against.',
+    highLow:
+      'A rule drawdown shallower than this one says the rule avoided part of the fall, usually by holding cash; deeper says the timing made the worst point worse. The comparison is only meaningful when both numbers cover the same window, which is why both start at the first decision.',
+    caveat: `The baseline is fully invested throughout, so its drawdown describes the market more than it describes a choice — a plan can always beat it by holding cash and missing a recovery. Neither number says how long underwater time lasted. ${FRAMING.IN_SAMPLE}`,
+    seeAlso: ['backtest:max_drawdown', 'stat:share_underwater'],
+  },
+  time_in_market: {
+    title: BACKTEST_SUMMARY.time_in_market.label,
+    what: 'The mean share of the plan’s value that was invested rather than held as cash, over the observations from the first decision to the last — a value-weighted exposure, printed as a percentage. A plan that sells and stays in cash drifts toward zero until the next deposit.',
+    highLow:
+      'Near 100% says the plan was almost always fully exposed; a low figure says it sat in cash a lot, which usually explains both a shallower drawdown and a lower return in the same run. It is the row that makes the other rows legible.',
+    caveat: `It is an average over the portfolio’s life, so a plan that was fully invested for half the span and empty for the other half reports the same value as one that wobbled every month. It measures value and not days, and it says nothing about which stretches were which. ${FRAMING.IN_SAMPLE}`,
+    seeAlso: ['backtest:rule_moves', 'backtest:baseline_time_in_market'],
+  },
+  baseline_time_in_market: {
+    title: BACKTEST_SUMMARY.baseline_time_in_market.label,
+    what: 'The comparison plan’s exposure, on the same measure. The contributions baseline invests its budget the month it arrives and never sells, and the lump-sum baseline buys once and holds, so this reads 100% from the first decision onward by construction.',
+    highLow:
+      'Being 100% by construction, it is not a result to compare against the rule’s figure — it is the ceiling the rule’s exposure is read against, and a rule figure well below it is the stated reason its other rows differ.',
+    caveat: `It is an identity rather than a measurement, so a change here would be a bug in the baseline rather than a finding. A rule that also reported 100% was invested throughout, which does not mean it made the same trades or earned the same return. ${FRAMING.IN_SAMPLE}`,
+    seeAlso: ['backtest:time_in_market', 'backtest:baseline_final_value'],
+  },
+  rule_moves: {
+    title: BACKTEST_SUMMARY.rule_moves.label,
+    what: 'How many decisions moved money differently from the fixed-pace baseline — a multiplier other than one, or any sale at all. It counts trades and not decision points, so a plan whose every month read the neutral band reports zero even though the rule was consulted every month.',
+    highLow:
+      'Zero says the rule never disagreed with dollar-cost averaging on this history, which is a legitimate outcome; a high number says it traded often, which is where fees and slippage bite. It is the row that explains a gap between the two final values that the returns alone do not.',
+    caveat: `It counts moves, not their size: twelve tiny trades and twelve large ones both read twelve. A count above zero also does not mean the moves helped — and because the rule is one-way, a sale it made is never undone. ${FRAMING.IN_SAMPLE} ${FRAMING.NOT_ADVICE}`,
+    seeAlso: ['backtest:time_in_market', 'backtest:final_value'],
+  },
+  cash_value: {
+    title: BACKTEST_SUMMARY.cash_value.label,
+    what: 'The cash the plan held at the last observation, in the series own currency. In a contributions run this is usually a month’s budget not yet deployed, or money the rule raised by selling and has not re-invested — which makes a non-zero balance the budget-matching rule working rather than a leak.',
+    highLow:
+      'A large balance says the plan was holding back at the end, which lowers its exposure and cushions its drawdown. Near zero says everything was invested at the last observation, which is the same state the baseline is in throughout.',
+    caveat: `It is one date’s balance, so a plan that had just sold reads as cautious and one that had just bought reads as fully invested — the two can be the same plan a month apart. It earns only the configured cash return, and it is not the same thing as the contributions not yet made. ${FRAMING.IN_SAMPLE}`,
+    seeAlso: ['backtest:invested_value', 'backtest:final_value'],
+  },
+  invested_value: {
+    title: BACKTEST_SUMMARY.invested_value.label,
+    what: 'The market value at the last observation of the units the plan holds — units times the last price, in the series own currency. It is the other half of `final_value`, so the two add up to the plan’s balance exactly.',
+    highLow:
+      'High against `cash_value` means the plan is mostly exposed at the end and will follow the market from here; low means it is mostly out. Together the pair is the state of the ledger, not a verdict on it.',
+    caveat: `It is a value at a price rather than a quantity, so it moves every day the market does although the holding has not changed. It excludes the cash, and it says nothing about the price the units were bought at — that history lives in \`rule_moves\` and the final value. ${FRAMING.IN_SAMPLE}`,
+    seeAlso: ['backtest:cash_value', 'backtest:final_value'],
+  },
+}
+
 /**
  * Every explanation, addressed by its namespaced id — the one map a call site reads.
  *
- * Built by `buildGlossary` over the six total records above, so a member missing from a record is a
- * compile error before this line is reached and a member missing from the flat map is impossible.
+ * Built by `buildGlossary` over the seven total records above, so a member missing from a record is
+ * a compile error before this line is reached and a member missing from the flat map is impossible.
  */
 export const GLOSSARY: Readonly<Record<ExplanationId, Explanation>> = buildGlossary({
   statistics: STATISTIC_EXPLANATIONS,
@@ -579,6 +707,7 @@ export const GLOSSARY: Readonly<Record<ExplanationId, Explanation>> = buildGloss
   urgencyBands: URGENCY_BAND_EXPLANATIONS,
   ruleInputs: RULE_INPUT_EXPLANATIONS,
   controls: CONTROL_EXPLANATIONS,
+  backtest: BACKTEST_EXPLANATIONS,
 })
 
 /** Every id the glossary knows, for a completeness check or a glossary index. */

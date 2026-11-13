@@ -8,15 +8,16 @@
 //
 // Four kinds of assertion, in increasing order of strength:
 //
-// 1. **Counts and structure** — 18/13/5/4/6/11 and 57 ids in the flat map, with no id written twice.
+// 1. **Counts and structure** — 18/13/5/4/6/11/13 and 70 ids in the flat map, with no id written
+//    twice.
 // 2. **Set equality against the wire** — each record's key set equals its vocabulary tuple from
 //    `api/types.ts`, and the statistics' equal the committed `stats_sp500.json`'s keys, so the
 //    frontend cannot fall behind a `Key` added server-side.
 // 3. **Content** — every entry has three non-trivial sections, no two entries are the same text, and
 //    the 18 titles are the 18 `STATISTICS` labels.
 // 4. **Framing** — the not-advice and in-sample sentences are in the entries that read as verdicts
-//    (the nine bands, the six rule inputs) and in nothing else, so they stay a claim and not
-//    boilerplate.
+//    (the nine bands, the six rule inputs, the thirteen backtest fields) and in nothing else, so they
+//    stay a claim and not boilerplate.
 
 import { describe, expect, it } from 'vitest'
 
@@ -29,8 +30,10 @@ import {
   URGENCY_INPUT_NAMES,
   type RuleInputName,
 } from '../api/types'
+import { BACKTEST_SUMMARY, BACKTEST_SUMMARY_KEYS } from '../format/backtest'
 import { STATISTICS } from '../format/statistics'
 import {
+  BACKTEST_EXPLANATIONS,
   CONTROL_EXPLANATIONS,
   FLAG_EXPLANATIONS,
   GLOSSARY,
@@ -78,20 +81,45 @@ function prose(entry: Explanation): [string, string, string] {
 /** Every entry in the flat map, as `[id, entry]` pairs, so a failure names the offending id. */
 const GLOSSARY_ENTRIES = GLOSSARY_IDS.map((id) => [id, GLOSSARY[id]] as const)
 
-/** The nine bands and six inputs: the entries that read as verdicts and carry the framing. */
-const ADVISORY_IDS: readonly string[] = [
-  ...PACE_BANDS.map((band) => `pace:${band}`),
-  ...URGENCY_BANDS.map((band) => `urgency:${band}`),
-  ...RULE_INPUT_NAMES.map((name) => `input:${name}`),
-]
-
-/** The nine bands, which additionally carry the in-sample sentence. */
+/** The nine bands, which carry both framing sentences: their cuts were tuned on the same history. */
 const BAND_IDS: readonly string[] = [
   ...PACE_BANDS.map((band) => `pace:${band}`),
   ...URGENCY_BANDS.map((band) => `urgency:${band}`),
 ]
 
-describe('the six records', () => {
+/** The thirteen backtest summary fields, in the unit table's reading order. */
+const BACKTEST_IDS: readonly string[] = BACKTEST_SUMMARY_KEYS.map((key) => `backtest:${key}`)
+
+/**
+ * The nine bands, the six inputs and the three backtest rows that read as an answer about money:
+ * the entries that carry the not-advice sentence.
+ *
+ * The backtest's other ten explain a *measurement* (a drawdown, a share of time, a split of the
+ * balance) and a disclaimer under those would be the boilerplate this split exists to prevent. The
+ * three that do — the two money answers and the trade count — are the sentences a reader is most
+ * likely to hear as "this is what you should do", which is exactly where plan §9's rule applies.
+ */
+const ADVISORY_IDS: readonly string[] = [
+  ...PACE_BANDS.map((band) => `pace:${band}`),
+  ...URGENCY_BANDS.map((band) => `urgency:${band}`),
+  ...RULE_INPUT_NAMES.map((name) => `input:${name}`),
+  'backtest:final_value',
+  'backtest:money_weighted_return',
+  'backtest:rule_moves',
+]
+
+/**
+ * The nine bands and all thirteen backtest fields: the entries that carry the in-sample sentence.
+ *
+ * The two groups are in-sample for the same reason stated in two ways — the bands' cuts were tuned
+ * on the history they then score, and the backtest's thirteen numbers are that rule run over that
+ * same history. A seventh family added without joining this list would land the framing sentence on
+ * thirteen entries while this assertion still called them absent, which is why the edit belongs with
+ * the entries rather than after them.
+ */
+const IN_SAMPLE_IDS: readonly string[] = [...BAND_IDS, ...BACKTEST_IDS]
+
+describe('the seven records', () => {
   it('covers all 18 statistics in KEYS order', () => {
     expect(Object.keys(STATISTIC_EXPLANATIONS)).toStrictEqual([...KEYS])
     expect(Object.keys(STATISTIC_EXPLANATIONS)).toHaveLength(18)
@@ -135,6 +163,23 @@ describe('the six records', () => {
     ])
   })
 
+  it('covers all 13 backtest summary fields, in the unit table’s reading order', () => {
+    // Total over `BACKTEST_SUMMARY_KEYS` and in its order, so the comparison table's rows and their
+    // popovers read the same way down the screen. A field added to the wire and to the unit table but
+    // forgotten here fails this line rather than printing a blank "?".
+    expect(Object.keys(BACKTEST_EXPLANATIONS)).toStrictEqual([...BACKTEST_SUMMARY_KEYS])
+    expect(BACKTEST_IDS).toHaveLength(13)
+  })
+
+  it('takes each backtest title from the unit table, so a row and its popover cannot disagree', () => {
+    // Derived rather than written twice — the opposite of the statistics' block, whose titles are
+    // the accessible names of controls. Here the label is the table's row name, and one source for
+    // it is the only way the table and the popover can be guaranteed to say the same thing.
+    for (const key of BACKTEST_SUMMARY_KEYS) {
+      expect(BACKTEST_EXPLANATIONS[key].title).toBe(BACKTEST_SUMMARY[key].label)
+    }
+  })
+
   it('leaves `smooth` out, because §4.2 ships no smoothing control', () => {
     // A `ViewState` field with no control is not an explanation's job. If a smoothing control ever
     // ships, this assertion is the one that should be edited along with `ControlId`.
@@ -143,9 +188,18 @@ describe('the six records', () => {
 })
 
 describe('the flat glossary', () => {
-  it('holds 57 entries: 18 + 13 + 5 + 4 + 6 + 11', () => {
-    expect(GLOSSARY_IDS).toHaveLength(57)
-    expect(GLOSSARY_IDS).toHaveLength(18 + 13 + 5 + 4 + 6 + 11)
+  it('holds 70 entries: 18 + 13 + 5 + 4 + 6 + 11 + 13', () => {
+    expect(GLOSSARY_IDS).toHaveLength(70)
+    expect(GLOSSARY_IDS).toHaveLength(18 + 13 + 5 + 4 + 6 + 11 + 13)
+    // One assertion per namespace's count, so a dropped entry fails by name rather than only as a
+    // count that moved by one.
+    expect(idsIn('stat')).toHaveLength(18)
+    expect(idsIn('flag')).toHaveLength(13)
+    expect(idsIn('pace')).toHaveLength(5)
+    expect(idsIn('urgency')).toHaveLength(4)
+    expect(idsIn('input')).toHaveLength(6)
+    expect(idsIn('control')).toHaveLength(11)
+    expect(idsIn('backtest')).toHaveLength(13)
   })
 
   it('namespaces every id, and each namespace holds exactly its vocabulary', () => {
@@ -158,10 +212,11 @@ describe('the flat glossary', () => {
       (RULE_INPUT_NAMES as readonly RuleInputName[]).map((name) => `input:${name}`),
     )
     expectSameMembers(idsIn('control'), CONTROL_IDS.map((control) => `control:${control}`))
-    // The six namespaces partition the map: no id belongs to none and none to two.
+    expectSameMembers(idsIn('backtest'), BACKTEST_SUMMARY_KEYS.map((key) => `backtest:${key}`))
+    // The seven namespaces partition the map: no id belongs to none and none to two.
     expect(
-      ['stat', 'flag', 'pace', 'urgency', 'input', 'control'].flatMap(idsIn),
-    ).toHaveLength(57)
+      ['stat', 'flag', 'pace', 'urgency', 'input', 'control', 'backtest'].flatMap(idsIn),
+    ).toHaveLength(70)
   })
 
   it('keeps the two `crash` entries apart, which is why ids are namespaced', () => {
@@ -250,19 +305,21 @@ describe('the statistics titles', () => {
 })
 
 describe('the framing sentences', () => {
-  it('are in the caveat of all nine bands and all six rule inputs', () => {
-    // The fifteen entries that read as verdicts. `caveat` rather than `what`, because a disclaimer
-    // at the top of an entry is read as a heading and skipped.
-    expect(ADVISORY_IDS).toHaveLength(15)
+  it('are in the caveat of all nine bands, all six rule inputs and three backtest rows', () => {
+    // The eighteen entries that read as a verdict or as an answer about money. `caveat` rather than
+    // `what`, because a disclaimer at the top of an entry is read as a heading and skipped.
+    expect(ADVISORY_IDS).toHaveLength(18)
     for (const id of ADVISORY_IDS) {
       const entry = explanationFor(id as keyof typeof GLOSSARY)
       expect(entry.caveat, id).toContain(FRAMING.NOT_ADVICE)
     }
   })
 
-  it('includes the in-sample sentence on all nine bands, whose cuts were tuned on the same history', () => {
-    expect(BAND_IDS).toHaveLength(9)
-    for (const id of BAND_IDS) {
+  it('includes the in-sample sentence on the nine bands and all thirteen backtest fields', () => {
+    // Plan D9: the backtest's numbers are the rule run over the history its thresholds were read
+    // from, so every one of the thirteen carries the same sentence the bands do.
+    expect(IN_SAMPLE_IDS).toHaveLength(22)
+    for (const id of IN_SAMPLE_IDS) {
       const entry = explanationFor(id as keyof typeof GLOSSARY)
       expect(entry.caveat, id).toContain(FRAMING.IN_SAMPLE)
     }
@@ -270,9 +327,13 @@ describe('the framing sentences', () => {
 
   it('is absent from every statistic, every flag and every control', () => {
     // Deliberately not applied uniformly: a drawdown's explanation is not a recommendation by
-    // implication, and a sentence appended to 57 entries would stop being read at all.
-    const nonAdvisory = GLOSSARY_IDS.filter((id) => !ADVISORY_IDS.includes(id))
-    expect(nonAdvisory).toHaveLength(57 - 15)
+    // implication, and a sentence appended to 70 entries would stop being read at all. The two
+    // groups overlap (the nine bands carry both sentences, the six rule inputs only the not-advice
+    // one), so the remainder is what is in neither.
+    const framed = new Set<string>([...ADVISORY_IDS, ...IN_SAMPLE_IDS])
+    const nonAdvisory = GLOSSARY_IDS.filter((id) => !framed.has(id))
+    expect(framed.size).toBe(28)
+    expect(nonAdvisory).toHaveLength(70 - 28)
     for (const id of nonAdvisory) {
       expect(GLOSSARY[id].caveat, id).not.toContain(FRAMING.NOT_ADVICE)
       expect(GLOSSARY[id].caveat, id).not.toContain(FRAMING.IN_SAMPLE)
