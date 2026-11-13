@@ -10,10 +10,17 @@ Two design notes:
   defining a rival type.** Adapters take ``entry.spec`` unchanged, so a new adapter field never
   means a second mapping layer. The loader adds only what a fetch does not need: the source
   priority, ``min_years`` and the reliability note.
-* **Only six fields reach SQLite.** ``series`` has columns for id, name, asset_class, measure,
-  currency and basis_hint; ``symbols``, ``priority``, ``min_years`` and ``note`` stay in YAML
-  until a schema migration adds them. No statement is written here: seeding is a thin loop
-  over :func:`app.ingest.store.upsert_series`, which is already idempotent.
+* **Only six fields of a curated entry reach SQLite.** ``series`` has columns for id, name,
+  asset_class, measure, currency and basis_hint; a curated entry's ``symbols``, ``priority``,
+  ``min_years`` and ``note`` stay in YAML, because the ``series`` table is the parent row
+  observations and health reference and nothing more. A *user-added* market is the exception and
+  keeps all four in ``user_series`` (schema version 4), because a row there is the only copy of
+  what the person submitted. No statement is written here: seeding is a thin loop over
+  :func:`app.ingest.store.upsert_series`, which is already idempotent.
+* **The merged registry is opt-in.** :func:`load_registry` appends stored user markets only when
+  it is handed a connection. Every existing caller passes a path and no database, so the curated
+  file keeps meaning exactly what it meant; a caller holding a database — the app at boot, and any
+  later reload — passes ``conn=`` and gets the curated entries followed by the stored ones.
 """
 
 from __future__ import annotations
@@ -27,7 +34,12 @@ from pathlib import Path
 
 import yaml
 
-from app.ingest.store import upsert_series
+from app.ingest.store import (
+    UserSeriesRow,
+    has_user_series_table,
+    read_user_series,
+    upsert_series,
+)
 from app.sources import SOURCE_NAMES
 from app.sources.base import Basis, Measure, SeriesSpec
 
@@ -169,11 +181,29 @@ class Registry:
         return {entry.id: entry for entry in self.entries}
 
 
-def load_registry(path: Path | None = None) -> Registry:
+def load_registry(
+    path: Path | None = None, *, conn: sqlite3.Connection | None = None
+) -> Registry:
     """Load and validate the registry file, raising :class:`RegistryError` if it is unusable.
 
     ``yaml.safe_load`` is used deliberately: the registry is hand-edited data, and the
     arbitrary-object constructors behind ``yaml.load`` have no business reading it.
+
+    ``conn`` is what makes the curated file and the stored user markets one registry: given a
+    connection, every row of ``user_series`` is validated by the same rules as the file and appended
+    after the curated entries, so a market a person added survives a restart. With ``conn is None``
+    this is exactly the file loader it has always been — which is why a caller that only wants the
+    curated set (a CLI run against a path, a test asserting the committed file) passes nothing and
+    touches no database.
+
+    A stored row that fails validation is **reported, not skipped**: a silently dropped market is a
+    market that vanished from the rail, and the row is still on disk for someone to fix or remove.
+    The consequence to accept knowingly is that such a row stops ``load_registry(conn=...)`` from
+    returning, so a caller reloading a running app has to keep the previous registry when this
+    raises.
+
+    A database that predates the ``user_series`` table yields the curated registry alone, because
+    "nothing is stored yet" is the truthful answer and the write path is what owns migration.
     """
     location = DEFAULT_REGISTRY_PATH if path is None else path
     try:
@@ -211,9 +241,72 @@ def load_registry(path: Path | None = None) -> Registry:
         problems.append("'series' is empty; the registry must list at least one market")
 
     entries = _validate_series(raw_series, problems=problems)
+    stored = _validate_stored_entries(conn, curated=entries, problems=problems)
     if problems:
-        raise RegistryError(str(location), problems)
-    return Registry(entries=tuple(entries), updated=updated)
+        raise RegistryError(_merged_source(location, conn), problems)
+    return Registry(entries=tuple(entries) + tuple(stored), updated=updated)
+
+
+def _validate_stored_entries(
+    conn: sqlite3.Connection | None,
+    *,
+    curated: list[RegistryEntry],
+    problems: list[str],
+) -> list[RegistryEntry]:
+    """Validate the user-added markets in ``conn``'s ``user_series`` table, in stored order.
+
+    Each row becomes the mapping a YAML entry would have been, so the *one* entry validator decides
+    whether it is usable: the same slug pattern, the same known-source check, the same note rule and
+    the same ``min_years`` requirement a hand-edited file faces. A curated id is seeded as known, so
+    a stored row that collides with one is a duplicate reported through that single dedupe path
+    rather than a second loop nobody tests.
+    """
+    if conn is None or not has_user_series_table(conn):
+        return []
+    known = {entry.id: "the curated registry" for entry in curated}
+    try:
+        stored = read_user_series(conn)
+    except ValueError as exc:
+        # A row the store cannot parse means something wrote the table without going through it.
+        # Reported as one problem naming the row and the column, which is what turns a corrupt
+        # stored market into a message someone can act on rather than a market that vanished.
+        problems.append(f"user_series: {exc}")
+        return []
+
+    return _validate_series(
+        [_stored_mapping(row) for row in stored],
+        problems=problems,
+        where_prefix="user_series",
+        known=known,
+    )
+
+
+def _stored_mapping(row: UserSeriesRow) -> dict[str, object]:
+    """Present a stored row as the mapping a YAML registry entry would have been."""
+    mapping: dict[str, object] = {
+        "id": row.series_id,
+        "name": row.name,
+        "asset_class": row.asset_class,
+        "measure": row.measure,
+        "currency": row.currency,
+        "symbols": dict(row.symbols),
+        "priority": list(row.priority),
+        "note": row.note,
+    }
+    # An absent optional key and a key holding None are the same statement to the validators, so
+    # they are only spelled out when the row has a value for them.
+    if row.basis_hint is not None:
+        mapping["basis_hint"] = row.basis_hint
+    if row.min_years is not None:
+        mapping["min_years"] = row.min_years
+    return mapping
+
+
+def _merged_source(location: Path, conn: sqlite3.Connection | None) -> str:
+    """Name where a merged registry's problems came from: the file, and the table when merged."""
+    if conn is None or not has_user_series_table(conn):
+        return str(location)
+    return f"{location} and the user_series table"
 
 
 def seed_series(conn: sqlite3.Connection, registry: Registry) -> int:
@@ -238,24 +331,37 @@ def seed_series(conn: sqlite3.Connection, registry: Registry) -> int:
     return len(registry.entries)
 
 
-def _validate_series(raw_series: list[object], *, problems: list[str]) -> list[RegistryEntry]:
-    """Validate every entry, appending problems rather than raising on the first one."""
+def _validate_series(
+    raw_series: list[object],
+    *,
+    problems: list[str],
+    where_prefix: str = "series",
+    known: Mapping[str, str] | None = None,
+) -> list[RegistryEntry]:
+    """Validate every entry, appending problems rather than raising on the first one.
+
+    ``where_prefix`` names where the entries came from — the file's ``series`` list or the
+    ``user_series`` table — so one validator reports both in the words whoever wrote the entry
+    needs. ``known`` maps ids already taken by an earlier source to where each came from, which is
+    what makes "a stored id collides with a curated one" the same duplicate check as two colliding
+    file entries rather than a second loop with its own message.
+    """
     entries: list[RegistryEntry] = []
-    seen_ids: dict[str, int] = {}
+    seen: dict[str, str] = dict(known) if known is not None else {}
     for index, raw_entry in enumerate(raw_series, start=1):
-        where = f"series[{index}]"
+        where = f"{where_prefix}[{index}]"
         mapping = _require_mapping(raw_entry, where=where, problems=problems)
         if mapping is None:
             continue
         entry = _validate_entry(mapping, where=where, problems=problems)
         if entry is None:
             continue
-        if entry.id in seen_ids:
+        if entry.id in seen:
             problems.append(
-                f"{where}: duplicate id {entry.id!r} (already used by series[{seen_ids[entry.id]}])"
+                f"{where}: duplicate id {entry.id!r} (already used by {seen[entry.id]})"
             )
             continue
-        seen_ids[entry.id] = index
+        seen[entry.id] = where
         entries.append(entry)
     return entries
 

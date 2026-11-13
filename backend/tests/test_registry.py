@@ -20,6 +20,7 @@ from typing import Any
 import pytest
 import yaml
 
+from app.db import SCHEMA_V1, connect, transaction
 from app.ingest.cli import (
     EXIT_OK,
     EXIT_RUN_FAILED,
@@ -46,6 +47,7 @@ from app.ingest.registry import (
     load_registry,
     seed_series,
 )
+from app.ingest.store import upsert_user_series
 from app.sources import SOURCE_NAMES, build_sources
 from app.sources.base import (
     Point,
@@ -1037,3 +1039,261 @@ def test_the_committed_registry_path_is_the_one_the_loader_defaults_to() -> None
     assert DEFAULT_REGISTRY_PATH.name == "registry.yaml"
     assert DEFAULT_REGISTRY_PATH.parent.name == "data"
     assert DEFAULT_REGISTRY_PATH.exists()
+
+
+# --------------------------------------------------------------------------------------
+# the merge: curated entries, then the stored user markets
+# --------------------------------------------------------------------------------------
+
+
+def _store_user_market(
+    connection: sqlite3.Connection,
+    *,
+    series_id: str = "new_market",
+    name: str = "New Market",
+    symbols: dict[str, str] | None = None,
+    priority: tuple[str, ...] = ("yahoo", "bundled"),
+    min_years: int | None = 15,
+    note: str = "a market added from the form, longer than its name so the note rule passes",
+    created_at: dt.datetime = dt.datetime(2024, 1, 2, 9, 0, tzinfo=dt.UTC),
+) -> None:
+    """Store one user market through the store, as the add flow will."""
+    upsert_user_series(
+        connection,
+        series_id=series_id,
+        name=name,
+        asset_class="equity",
+        measure="price",
+        currency="USD",
+        basis_hint="price",
+        symbols={"yahoo": "^NEW"} if symbols is None else symbols,
+        priority=priority,
+        min_years=min_years,
+        note=note,
+        created_at=created_at,
+    )
+
+
+def _v1_connection(db_path: Path) -> sqlite3.Connection:
+    """Open a database that predates the ``user_series`` table, as a v1 file is."""
+    connection = connect(db_path)
+    with transaction(connection):
+        for statement in SCHEMA_V1:
+            connection.execute(statement)
+        connection.execute("PRAGMA user_version = 1")
+    return connection
+
+
+def test_the_merge_is_opt_in_so_the_curated_file_means_what_it_meant() -> None:
+    """With no connection, the loader is the file loader and nothing else.
+
+    This is the fact that keeps every path-based caller — the CLIs, the scripts and this file's own
+    21-entry assertion — from opening a database it never asked about.
+    """
+    registry = load_registry()
+
+    assert len(registry) == 21
+    assert registry.ids[0] == "sp500"
+
+
+def test_a_stored_market_is_appended_after_every_curated_entry(
+    tmp_path: Path, conn: sqlite3.Connection
+) -> None:
+    """One tuple comparison: curated ids in file order, then stored ids in add order."""
+    document = _base_document()
+    document["series"].append(_base_entry("second_curated"))
+    path = _write(tmp_path, document)
+    _store_user_market(conn, series_id="added_first", created_at=NOW)
+    _store_user_market(
+        conn,
+        series_id="added_second",
+        note="the second market added, whose note also has to say more than its name",
+        created_at=NOW + dt.timedelta(hours=1),
+    )
+
+    registry = load_registry(path, conn=conn)
+
+    assert registry.ids == ("test_market", "second_curated", "added_first", "added_second")
+
+
+def test_a_stored_market_carries_every_field_onto_the_entry(
+    tmp_path: Path, conn: sqlite3.Connection
+) -> None:
+    """The stored entry is the same object shape the routes already consume."""
+    _store_user_market(
+        conn,
+        symbols={"yahoo": "^NEW", "stooq": "new.us"},
+        priority=("yahoo", "bundled"),
+        min_years=20,
+    )
+
+    registry = load_registry(_write(tmp_path, _base_document()), conn=conn)
+    entry = registry.get("new_market")
+
+    assert entry is not None
+    assert entry.name == "New Market"
+    assert entry.asset_class == "equity"
+    assert entry.currency == "USD"
+    assert entry.basis_hint == "price"
+    assert entry.spec.symbols == {"yahoo": "^NEW", "stooq": "new.us"}
+    assert entry.priority == ("yahoo", "bundled")
+    assert entry.min_years == 20
+    assert entry.note == (
+        "a market added from the form, longer than its name so the note rule passes"
+    )
+    assert entry.is_context is False
+
+
+def test_a_stored_crypto_market_keeps_its_absent_min_years(
+    tmp_path: Path, conn: sqlite3.Connection
+) -> None:
+    """A crypto row with no ``min_years`` is not refused for the key being absent."""
+    upsert_user_series(
+        conn,
+        series_id="new_coin",
+        name="New Coin",
+        asset_class="crypto",
+        measure="price",
+        currency="USD",
+        symbols={"yahoo": "NEW-USD"},
+        priority=("yahoo",),
+        note="a coin added from the form, which needs no years-of-history floor",
+        min_years=None,
+    )
+
+    registry = load_registry(_write(tmp_path, _base_document()), conn=conn)
+
+    entry = registry.get("new_coin")
+    assert entry is not None
+    assert entry.min_years is None
+
+
+def test_a_stored_slug_that_is_not_snake_case_is_rejected(
+    tmp_path: Path, conn: sqlite3.Connection
+) -> None:
+    """The same rule the file faces, and the stored row is named in the sentence."""
+    _store_user_market(conn, series_id="Not-Snake-Case")
+
+    with pytest.raises(RegistryError) as excinfo:
+        load_registry(_write(tmp_path, _base_document()), conn=conn)
+
+    assert any("not lowercase snake_case" in problem for problem in excinfo.value.problems)
+    assert "user_series[1]" in excinfo.value.problems[0]
+
+
+def test_a_stored_unknown_source_is_rejected(tmp_path: Path, conn: sqlite3.Connection) -> None:
+    """A symbol from a source the app has no adapter for is refused on read-back too."""
+    _store_user_market(conn, symbols={"nosuchsource": "XYZ"})
+
+    with pytest.raises(RegistryError) as excinfo:
+        load_registry(_write(tmp_path, _base_document()), conn=conn)
+
+    assert any("is not a known source" in problem for problem in excinfo.value.problems)
+
+
+def test_a_stored_note_that_repeats_the_name_is_rejected(
+    tmp_path: Path, conn: sqlite3.Connection
+) -> None:
+    """The note rule is the file's rule: a note must say why, not repeat what."""
+    _store_user_market(conn, name="New Market", note="New Marke")
+
+    with pytest.raises(RegistryError) as excinfo:
+        load_registry(_write(tmp_path, _base_document()), conn=conn)
+
+    assert any("is no longer than the name" in problem for problem in excinfo.value.problems)
+
+
+def test_a_stored_slug_colliding_with_a_curated_one_is_reported(
+    tmp_path: Path, conn: sqlite3.Connection
+) -> None:
+    """A collision names both sides rather than silently dropping the stored market."""
+    _store_user_market(conn, series_id="test_market")
+
+    with pytest.raises(RegistryError) as excinfo:
+        load_registry(_write(tmp_path, _base_document()), conn=conn)
+
+    problems = excinfo.value.problems
+    assert any(
+        "duplicate id 'test_market'" in problem and "the curated registry" in problem
+        for problem in problems
+    ), problems
+
+
+def test_a_malformed_stored_row_is_reported_as_a_problem(
+    tmp_path: Path, conn: sqlite3.Connection
+) -> None:
+    """A row the store cannot parse is surfaced, not skipped: a skipped market is a lost one."""
+    conn.execute(
+        "INSERT INTO user_series (id, name, asset_class, measure, currency, symbols, priority,"
+        " note, created_at)"
+        " VALUES ('broken', 'Broken', 'equity', 'price', 'USD', 'not json', '[]', 'a note',"
+        " '2024-01-02T00:00:00+00:00')"
+    )
+
+    with pytest.raises(RegistryError) as excinfo:
+        load_registry(_write(tmp_path, _base_document()), conn=conn)
+
+    assert any(
+        "user_series" in problem and "not valid JSON" in problem
+        for problem in excinfo.value.problems
+    )
+
+
+def test_the_merged_registry_has_unique_ids(tmp_path: Path, conn: sqlite3.Connection) -> None:
+    """``markets.py`` zips ids against rows, so the merged set has to be unique by construction."""
+    _store_user_market(conn, series_id="added_one", created_at=NOW)
+    _store_user_market(
+        conn,
+        series_id="added_two",
+        note="another market added from the form, with a note longer than its name",
+        created_at=NOW + dt.timedelta(hours=1),
+    )
+
+    registry = load_registry(_write(tmp_path, _base_document()), conn=conn)
+
+    assert len(set(registry.ids)) == len(registry.ids)
+    assert len(registry) == 3
+
+
+def test_a_database_without_the_table_yields_the_curated_registry_alone(
+    tmp_path: Path, db_path: Path
+) -> None:
+    """A pre-v4 file is not an error: nothing is stored, so the file is the whole registry."""
+    connection = _v1_connection(db_path)
+    try:
+        registry = load_registry(_write(tmp_path, _base_document()), conn=connection)
+
+        assert registry.ids == ("test_market",)
+    finally:
+        connection.close()
+
+
+def test_a_broken_file_names_both_sources_when_a_table_was_merged(
+    tmp_path: Path, conn: sqlite3.Connection
+) -> None:
+    """A merged load names the file *and* the table, so the source says what was read."""
+    document = _base_document()
+    document["series"].append(_base_entry("Bad Slug"))
+
+    with pytest.raises(RegistryError) as excinfo:
+        load_registry(_write(tmp_path, document), conn=conn)
+
+    assert excinfo.value.source.endswith("and the user_series table")
+
+
+def test_a_broken_file_on_a_pre_v4_database_names_the_file_alone(
+    tmp_path: Path, db_path: Path
+) -> None:
+    """With no table there was no merge, so the source is the file and nothing else."""
+    connection = _v1_connection(db_path)
+    try:
+        document = _base_document()
+        document["series"].append(_base_entry("Bad Slug"))
+
+        with pytest.raises(RegistryError) as excinfo:
+            load_registry(_write(tmp_path, document), conn=connection)
+
+        assert "user_series" not in excinfo.value.source
+    finally:
+        connection.close()
+
