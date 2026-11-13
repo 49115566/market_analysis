@@ -44,6 +44,7 @@ import {
   type UrgencyBand,
   type ViewState,
 } from '../api/types'
+import { BACKTEST_SUMMARY_KEYS, type BacktestSummaryKey } from '../format/backtest'
 
 /**
  * One explanation: a title and three required prose sections.
@@ -119,6 +120,7 @@ export type ExplanationId =
   | `urgency:${UrgencyBand}`
   | `input:${RuleInputName}`
   | `control:${ControlId}`
+  | `backtest:${BacktestSummaryKey}`
 
 /** The 18 statistics, one explanation each. Total by construction — dropping one fails the build. */
 export type StatisticExplanations = Readonly<Record<Key, Explanation>>
@@ -145,7 +147,17 @@ export type RuleInputExplanations = Readonly<Record<RuleInputName, Explanation>>
 export type ControlExplanations = Readonly<Record<ControlId, Explanation>>
 
 /**
- * The six total records, as one object, so the flat map can be built from a single argument.
+ * The backtest summary's 13 fields — `format/backtest.ts`'s unit table, in its reading order.
+ *
+ * A seventh family rather than thirteen ids under `stat:`, because these are not statistics of a
+ * price series: they are the numbers of one *plan* (a contribution calendar, a fee rate, a rule)
+ * measured beside a baseline's. Five carry a `baseline_` twin and two are the split of the final
+ * value, so most of the family's job is saying which of two portfolios a row is about.
+ */
+export type BacktestExplanations = Readonly<Record<BacktestSummaryKey, Explanation>>
+
+/**
+ * The seven total records, as one object, so the flat map can be built from a single argument.
  *
  * `entries.ts` supplies this; keeping the shape here means the builder below is the only code that
  * knows how an id is spelled, and `entries.ts` is only content.
@@ -157,10 +169,11 @@ export interface GlossaryParts {
   readonly urgencyBands: UrgencyBandExplanations
   readonly ruleInputs: RuleInputExplanations
   readonly controls: ControlExplanations
+  readonly backtest: BacktestExplanations
 }
 
 /**
- * The two sentences that must not be paraphrased 57 times.
+ * The two sentences that must not be paraphrased 70 times.
  *
  * They exist because "not advice" and "in-sample" are the *same claim* on every entry that carries
  * one, and a claim retyped per entry drifts: the first reworded copy is unfalsifiable and the tenth
@@ -195,14 +208,14 @@ export const RULE_INPUT_NAMES: readonly RuleInputName[] = [
 ]
 
 /**
- * Assemble the flat map from the six total records.
+ * Assemble the flat map from the seven total records.
  *
  * The loops walk the *vocabularies* (`KEYS`, `FLAGS`, …) and read the records by the same names, so
  * a record missing a member cannot produce a partial map — that is a compile error at the record,
  * before this function is called. The `as` at the end is the one place the compiler needs telling
  * that covering every member of every tuple covers the union; the alternative is a hand-written
- * union of 57 keys, which is the second copy this module exists to avoid. `model.test.ts` proves the
- * claim at runtime instead: 57 ids, no duplicates, and each family's ids equal its vocabulary.
+ * union of 70 keys, which is the second copy this module exists to avoid. `model.test.ts` proves the
+ * claim at runtime instead: 70 ids, no duplicates, and each family's ids equal its vocabulary.
  */
 export function buildGlossary(
   parts: GlossaryParts,
@@ -216,5 +229,9 @@ export function buildGlossary(
   // which is harmless and is what keeps the union's order identical to the vocabularies'.
   for (const name of RULE_INPUT_NAMES) entries[`input:${name}`] = parts.ruleInputs[name]
   for (const control of CONTROL_IDS) entries[`control:${control}`] = parts.controls[control]
+  // The summary's thirteen, in the unit table's reading order, so the table and the popovers read
+  // the same way down the screen. `BACKTEST_SUMMARY_KEYS` is the tuple, because the wire type is an
+  // interface and its declaration order is not available at runtime (`format/backtest.ts` explains).
+  for (const key of BACKTEST_SUMMARY_KEYS) entries[`backtest:${key}`] = parts.backtest[key]
   return entries as Readonly<Record<ExplanationId, Explanation>>
 }
