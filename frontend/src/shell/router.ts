@@ -42,7 +42,7 @@ export type TabId = (typeof TABS)[number]
  * The tab labels, spelled once.
  *
  * A `Record` rather than an array parallel to `TABS`: the compiler then refuses a sixth tab added
- * without a label, and `TabStrip`/`PlaceholderTab` cannot disagree about what a tab is called.
+ * without a label, and the strip and the shell cannot disagree about what a tab is called.
  */
 export const TAB_LABELS: Record<TabId, string> = {
   overview: 'Overview',

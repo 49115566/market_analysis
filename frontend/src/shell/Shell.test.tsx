@@ -2,10 +2,15 @@
 // interesting alone: the rail needs the payload, the row needs the route and the strip needs both.
 //
 // Since milestone 8 the Overview tab also fetches: one series, one stats read, one episodes read
-// (with `both=true`) and one settings read for the market it is showing. This file's stub therefore
-// answers six routes rather than two — the same fixtures the rest of the suite uses — and the
-// assertions that used to say "Overview asks for nothing" now say the opposite, which is the whole
-// point of the milestone.
+// (with `both=true`) and one settings read for the market it is showing, and since milestone 9 the
+// Peaks tab adds a peaks read of its own. This file's stub therefore answers seven routes rather
+// than two — the same fixtures the rest of the suite uses — and the assertions that used to say
+// "Overview asks for nothing" now say the opposite, which is the whole point of that milestone.
+//
+// Milestone 9 deleted `PlaceholderTab`, so the four "names %s and says what it will hold" cases are
+// gone with it. Their replacements cannot be a rename: every live tab heads its `h2` with the
+// **market's** name rather than the tab's label, so each case names the panel only that tab draws,
+// and a fifth case walks all 21 fixture markets across all five tabs.
 //
 // Everything here is offline. `fetch` is replaced by a router-shaped stub serving the committed
 // fixtures and a tiny hand-written series body, because:
@@ -32,6 +37,7 @@ import { FLAGS } from '../api/types'
 import episodesFixture from '../api/__fixtures__/episodes_sp500.json'
 import marketsFixture from '../api/__fixtures__/markets.json'
 import paceFixture from '../api/__fixtures__/pace_sp500.json'
+import peaksFixture from '../api/__fixtures__/peaks_sp500.json'
 import seriesFixture from '../api/__fixtures__/series_sp500.json'
 import settingsFixture from '../api/__fixtures__/settings.json'
 import statsFixture from '../api/__fixtures__/stats_sp500.json'
@@ -47,9 +53,11 @@ import {
   sparklineWindow,
   yearBefore,
 } from './LeftRail'
+import { FLAGS_LABEL, NO_FLAGS_NOTE, RECORD_LABEL } from '../screens/DataQualityTab'
+import { NOT_STORED, YIELD_NOT_CHARTED } from '../screens/OverviewTab'
 import { NOT_ADVICE, notFoundMessage } from './Shell'
 import { Sparkline, sparklinePoints } from './Sparkline'
-import { TAB_LABELS, TABS } from './router'
+import { TAB_LABELS, TABS, type TabId } from './router'
 
 afterEach(() => {
   cleanup()
@@ -105,6 +113,7 @@ interface StubOptions {
 const STATS_BODY = statsFixture
 const EPISODES_BODY = episodesFixture
 const PACE_BODY = paceFixture
+const PEAKS_BODY = peaksFixture
 const SETTINGS_BODY = settingsFixture
 
 /** Whether a `/series` URL is a rail sparkline: they are the ones that carry a window. */
@@ -152,6 +161,11 @@ function stubApi(options: StubOptions = {}): ApiStub {
     }
     if (/^\/api\/markets\/[^/?]+\/pace/.test(url)) {
       return Promise.resolve(jsonResponse(PACE_BODY))
+    }
+    // The Peaks tab asks for this on mount. Without it the tab renders a refusal and no table,
+    // which would look like a broken tab rather than like a missing stub.
+    if (/^\/api\/markets\/[^/?]+\/peaks/.test(url)) {
+      return Promise.resolve(jsonResponse(PEAKS_BODY))
     }
     if (url.startsWith('/api/settings')) return Promise.resolve(jsonResponse(SETTINGS_BODY))
 
@@ -559,35 +573,133 @@ describe('the tab strip', () => {
     )
   })
 
-  it('switches the main pane when a tab is clicked, without a reload', async () => {
+  it('switches the main pane to the live tab when a tab is clicked, without a reload', async () => {
     stubApi()
     await renderShell()
     const strip = within(screen.getByRole('navigation', { name: 'Market tabs' }))
 
     fireEvent.click(strip.getByRole('link', { name: 'Backtest' }))
 
-    expect(await screen.findByRole('heading', { level: 2, name: 'Backtest' })).toBeInTheDocument()
+    // The live Backtest tab heads its `h2` with the *market's* name, not the tab's label — the
+    // assertion is therefore the tab's own panel, not a heading called "Backtest" (which was the
+    // placeholder's shape).
+    expect(await within(mainPane()).findByRole('button', { name: 'Run backtest' })).toBeVisible()
+    expect(within(mainPane()).getByRole('group', { name: 'Plan' })).toBeInTheDocument()
     expect(window.location.pathname).toBe('/markets/sp500/backtest')
   })
 })
 
-describe('the four placeholder tabs', () => {
-  it.each(['peaks', 'statistics', 'backtest', 'data-quality'] as const)(
-    'names %s and says what it will hold',
-    async (tab) => {
+/**
+ * Whether a market is one the four analysis tabs short-circuit.
+ *
+ * `tnx` is a yield, which every analysis route refuses, and a never-ingested row has no data to
+ * answer with — so both render one honest sentence instead of a panel (plan D12/R6).
+ */
+function hasNothing(market: MarketRow): boolean {
+  return market.measure === 'yield' || market.health === null
+}
+
+/**
+ * Assert the panel a live tab renders, for a market that has data.
+ *
+ * Each case names something only that tab draws: the chart, the crash-episode table, the
+ * eighteen-statistic table, the run button and its Plan fieldset, and the stored-record panel. A
+ * `TabBody` that routed two tabs to the same component would fail here, which is the property the
+ * four deleted "Phase 7 builds it." assertions cannot express.
+ */
+async function expectTabPanel(tab: TabId, market: MarketRow): Promise<void> {
+  const pane = mainPane()
+  switch (tab) {
+    case 'overview':
+      expect(await within(pane).findByRole('img', { name: `${market.name} chart` })).toBeVisible()
+      return
+    case 'peaks':
+      expect(
+        await within(pane).findByRole('heading', { level: 3, name: 'Crash episodes' }),
+      ).toBeVisible()
+      return
+    case 'statistics':
+      expect(
+        await within(pane).findByRole('table', { name: 'The eighteen statistics' }),
+      ).toBeVisible()
+      return
+    case 'backtest':
+      expect(await within(pane).findByRole('button', { name: 'Run backtest' })).toBeVisible()
+      expect(within(pane).getByRole('group', { name: 'Plan' })).toBeInTheDocument()
+      return
+    case 'data-quality':
+      // The one tab that needs nothing beyond the `/api/markets` payload the shell already has.
+      expect(await within(pane).findByLabelText(RECORD_LABEL)).toBeVisible()
+      // Seven fixture markets carry no flag at all, and an empty table is not the honest answer for
+      // them — the tab says so in a sentence, which is asserted here rather than skipped.
+      if (market.flags.length === 0) {
+        expect(within(pane).getByText(NO_FLAGS_NOTE)).toBeInTheDocument()
+      } else {
+        expect(within(pane).getByRole('table', { name: FLAGS_LABEL })).toBeInTheDocument()
+      }
+      return
+  }
+}
+
+describe('the five live tabs', () => {
+  it.each(TABS)('renders %s as its own panel rather than a placeholder', async (tab) => {
+    stubApi()
+    window.history.replaceState(null, '', `/markets/gold/${tab}`)
+    await renderShell()
+
+    // Every live tab heads its section with the market's name; the panel below is the tab's own.
+    expect(within(mainPane()).getByRole('heading', { level: 2 })).toHaveTextContent('Gold')
+    await expectTabPanel(tab, ROWS.find((row) => row.id === 'gold') as MarketRow)
+
+    // The placeholder's own sentence, which no live tab may still say.
+    expect(document.body.textContent).not.toContain('Phase 7 builds it.')
+  })
+})
+
+describe('every fixture market on every tab', () => {
+  // One shell mount per market, with the five tabs reached by clicking the strip — 21 mounts rather
+  // than 105, and the click is the routing transition itself rather than a fresh deep link. The
+  // timeout is raised because each mount draws a rail of twenty sparklines and up to three ECharts
+  // panels in jsdom; the plan's R6 predicted this cost and this is its mitigation.
+  it.each(ROWS.map((market) => market.id))(
+    'renders all five tabs for %s',
+    async (marketId) => {
+      const market = ROWS.find((row) => row.id === marketId) as MarketRow
       stubApi()
-      window.history.replaceState(null, '', `/markets/gold/${tab}`)
+      window.history.replaceState(null, '', `/markets/${marketId}/overview`)
       await renderShell()
 
-      expect(
-        await screen.findByRole('heading', { level: 2, name: TAB_LABELS[tab] }),
-      ).toBeInTheDocument()
-      const note = screen.getByRole('status')
-      expect(note.textContent).toContain('Phase 7 builds it.')
-      // No fake numbers and no empty chart frame.
-      expect(document.querySelector('svg[role="presentation"]')).not.toBeNull()
-      expect(screen.queryByRole('table')).not.toBeInTheDocument()
+      for (const tab of TABS) {
+        const strip = within(screen.getByRole('navigation', { name: 'Market tabs' }))
+        fireEvent.click(strip.getByRole('link', { name: TAB_LABELS[tab] }))
+        expect(window.location.pathname).toBe(`/markets/${marketId}/${tab}`)
+
+        // Every live tab heads its section with the market's name, so a not-found panel or a
+        // placeholder is distinguishable from the real panel before anything is awaited.
+        expect(within(mainPane()).getByRole('heading', { level: 2 })).toHaveTextContent(
+          market.name,
+        )
+
+        // Data & quality is the exception to the short-circuit, and deliberately so: it makes no
+        // request, so there is nothing to refuse, and a yield's `yield_series` flag or a
+        // never-landed row's `unverified` flag is exactly what that screen exists to state.
+        if (tab === 'data-quality') {
+          await expectTabPanel('data-quality', market)
+        } else if (hasNothing(market)) {
+          // The honest short-circuit, on the four analysis tabs: one sentence, no chart, no table
+          // of em-dashes, and no alert dressed up as a failure (plan D12/R6).
+          expect(await within(mainPane()).findByRole('status')).toHaveTextContent(
+            market.measure === 'yield' ? YIELD_NOT_CHARTED : NOT_STORED,
+          )
+        } else {
+          await expectTabPanel(tab, market)
+        }
+        // A tab that threw would have taken the shell down; a refusal left in place would still let
+        // the panel assertion pass, so the absence of an alert is stated on every tab.
+        expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+      }
     },
+    30_000,
   )
 })
 

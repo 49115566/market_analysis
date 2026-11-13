@@ -194,6 +194,38 @@ export function humanDate(value: IsoDate | null): string {
 }
 
 /**
+ * A recording timestamp as a person reads it, in UTC, with its time of day:
+ * `instant('2026-11-12T17:13:12.836843Z')` → `12 Nov 2026, 17:13`.
+ *
+ * **Not `humanDate`.** That function appends `T00:00:00Z` to its argument, so a full timestamp is
+ * unparseable and it returns the em-dash — silently, and a test asserting the dash would pass. A
+ * day and an instant are different facts, so they are different formatters.
+ *
+ * The time of day is load-bearing when it exists: `last_refresh_at` is when the ingest last wrote
+ * the row, and truncating to the day would make two refreshes on one day look like one. `hourCycle:
+ * 'h23'` is what makes midnight `00:00` rather than `24:00`, and `timeZone: 'UTC'` is the same
+ * load-bearing option `humanDate` carries (measured: without it `17:13Z` prints as `12:13` in New
+ * York, and a `00:30Z` recording as the *previous* day).
+ *
+ * A date-only string is the em-dash on purpose: it has no instant in it, and printing `00:00` would
+ * invent an hour the wire never carried. `humanDate` is that case's formatter.
+ */
+export function instant(value: string | null): string {
+  if (value === null || !value.includes('T')) return EM_DASH
+  const parsed = new Date(value)
+  if (Number.isNaN(parsed.getTime())) return EM_DASH
+  return new Intl.DateTimeFormat(LOCALE, {
+    day: 'numeric',
+    month: 'short',
+    year: 'numeric',
+    hour: '2-digit',
+    minute: '2-digit',
+    hourCycle: 'h23',
+    timeZone: 'UTC',
+  }).format(parsed)
+}
+
+/**
  * A change, signed: `delta(0.0259, (v) => percent(v, 2))` → `+2.59%`, `delta(-0.0381, …)` → `-3.81%`.
  *
  * The formatter is a parameter so a caller signs whatever unit it is displaying without this module

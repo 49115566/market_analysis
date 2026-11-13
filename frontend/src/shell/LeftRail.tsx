@@ -141,8 +141,15 @@ export function humaniseAssetClass(assetClass: string): string {
   return ASSET_CLASS_LABELS[assetClass] ?? humanise(assetClass)
 }
 
-/** `long_gap` → `long gap`. Used for flags, which are the other free-text-ish names on the wire. */
-function humanise(name: string): string {
+/**
+ * `long_gap` → `long gap`. Used for flags, which are the other free-text-ish names on the wire.
+ *
+ * Exported because the Data & quality tab shows flags this build has no glossary entry for — a flag
+ * added to the backend before the frontend knows it — and it must spell such a name the way the
+ * rail's health label already does. A second three-line copy there would be the drift this module
+ * exists to prevent; two spellings of one flag name would let two screens disagree about it.
+ */
+export function humanise(name: string): string {
   return name.replaceAll('_', ' ')
 }
 
