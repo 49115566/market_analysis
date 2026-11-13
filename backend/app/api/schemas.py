@@ -47,7 +47,7 @@ import math
 from collections.abc import Sequence
 from typing import TYPE_CHECKING, Annotated, Literal, Self
 
-from pydantic import AfterValidator, BaseModel, ConfigDict, Field, model_validator
+from pydantic import AfterValidator, BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from app.analysis.backtest import (
     BacktestAssumptions,
@@ -56,6 +56,7 @@ from app.analysis.backtest import (
     BacktestSummary,
 )
 from app.analysis.cli import AnalysisPayload, BacktestRequest
+from app.analysis.correlation import CrashTimeline, TimelineEntry
 from app.analysis.episodes import (
     DEFAULT_CRASH_THRESHOLDS,
     DEFAULT_VOLATILITY_K,
@@ -100,7 +101,11 @@ __all__ = [
     "BacktestAssumptionsOut",
     "BacktestResponse",
     "BacktestSummaryOut",
+    "CompareResponse",
+    "CompareViewQuery",
+    "CorrelationMatrixOut",
     "CrashDefaultsOut",
+    "CrashTimelineOut",
     "EpisodeOut",
     "EpisodesUnderDefinition",
     "FiniteFloat",
@@ -113,6 +118,7 @@ __all__ = [
     "MarketsResponse",
     "MaskedKeyOut",
     "MetaOut",
+    "OverlayCurveOut",
     "PaceBadge",
     "PaceResponse",
     "PeakTroughRowOut",
@@ -128,6 +134,7 @@ __all__ = [
     "ThresholdsOut",
     "ThresholdsResetOut",
     "ThresholdsWrittenOut",
+    "TimelineEntryOut",
     "envelope",
 ]
 
@@ -753,6 +760,225 @@ class PeaksResponse(AnalysisEnvelope):
             all_time_high=AllTimeHighOut.from_high(high),
             peak_trough=[PeakTroughRowOut.from_row(row) for row in peak_trough],
         )
+
+
+class CompareViewQuery(SeriesViewQuery):
+    """The compare route's query bundle: every view setting, plus *which* series to compare.
+
+    ``markets`` selects **which series**, not **how a series is looked at**, so it must not reach
+    :class:`~app.analysis.settings.SeriesView` or a cache key: adding a thirteenth view field would
+    break ``view_contract.json`` for something that is not a way of looking at a series (plan D5,
+    §2.1). It is therefore a field on this route's query model and not on
+    :class:`SeriesViewQuery`, which M1's drift test pins to ``SeriesView`` field for field and which
+    is the *view* echo every analysis response carries.
+
+    It cannot be a sibling ``Query()`` parameter beside an unmodified ``SeriesViewQuery`` either,
+    for the reason :class:`~app.api.rules.EpisodesViewQuery`'s docstring records: FastAPI feeds
+    every
+    query key the route's other parameters did not consume into the param model, and
+    ``extra="forbid"`` turns that into a 422 on *every* call. Extending the model is what makes one
+    spelling of the view service both routes.
+
+    **Both spellings of the list are one request.** The milestone says "repeatable"
+    (``?markets=a&markets=b``) and plan D5 and the Compare screen spell it
+    ``?markets=a,b,c``; the validator below splits each element on commas and strips whitespace, so
+    a client may use either without this route knowing which. There is no default, so a request
+    that names no market at all is FastAPI's own 422 naming the parameter.
+    """
+
+    markets: list[str]
+
+    @field_validator("markets", mode="before")
+    @classmethod
+    def _split_each_element(cls, value: object) -> object:
+        """Split comma-separated elements and drop the empties a stray separator leaves behind.
+
+        An empty element is a client artefact rather than a market id — ``?markets=sp500,`` names
+        one market, and answering "unknown series ''" for the trailing comma would be a 404 about
+        something nobody asked for. Dropping them here also means the route's minimum-count check
+        sees the list the caller meant.
+        """
+        if isinstance(value, str):
+            elements: list[object] = [value]
+        elif isinstance(value, (list, tuple)):
+            elements = list(value)
+        else:
+            return value
+        if not all(isinstance(element, str) for element in elements):
+            return value
+        split = [
+            part.strip() for element in elements for part in str(element).split(",") if part.strip()
+        ]
+        return split
+
+
+class OverlayCurveOut(_Model):
+    """One market's curve for the overlay: a date axis and a parallel value axis.
+
+    Each market keeps **its own dates** (plan D6): the overlay is a picture, and an inner join of
+    three markets' calendars would draw a line through bars no single market holds. The correlation
+    matrix is the paired statistic and pays for the inner join — which is why
+    :class:`CorrelationMatrixOut` carries ``paired_count`` and this model carries none.
+
+    The two arrays are enforced parallel and strictly ascending here rather than trusted, exactly as
+    :meth:`SeriesResponse._check_curve` does and for the same reason: a chart handed a misaligned
+    pair draws a lie. ``values`` is :data:`FiniteFloat`, so a curve is incapable of carrying a
+    ``NaN`` into ``json.dumps(..., allow_nan=False)``.
+    """
+
+    series_id: str
+    dates: list[dt.date]
+    values: list[FiniteFloat]
+
+    @model_validator(mode="after")
+    def _check_curve(self) -> Self:
+        """Refuse a curve whose two axes disagree in length or whose dates do not ascend."""
+        if len(self.dates) != len(self.values):
+            raise ValueError(
+                f"{self.series_id}: dates and values must be the same length, "
+                f"got {len(self.dates)} and {len(self.values)}"
+            )
+        for earlier, later in itertools.pairwise(self.dates):
+            if earlier >= later:
+                raise ValueError(
+                    f"{self.series_id}: dates must be strictly ascending, "
+                    f"got {earlier} then {later}"
+                )
+        return self
+
+
+class CorrelationMatrixOut(_Model):
+    """The pairwise Pearson matrix, its paired count and the two warning tuples (plan §4.1, D6).
+
+    **Over levels, not returns.** The number is Pearson's r on the **aligned levels**, which is what
+    plan §8.1 pins with ``[0, 1, 0, 1]`` against ``[0, 0, 1, 1]`` giving exactly ``0.0``; two series
+    that merely trend upwards over one window correlate strongly without moving together, so a cell
+    describes two paths and is never evidence of a common driver. The Compare screen must repeat
+    that caveat (plan R6), and it is stated here because it cannot be read off a single number.
+
+    ``series`` is the request's ids in request order, and ``cells[i][j]`` pairs ``series[i]`` with
+    ``series[j]``. ``_check_matrix`` refuses anything but a square, exactly symmetric frame —
+    ``matrix.equals(matrix.T)`` on the analysis layer's side, identity here — because a matrix whose
+    two readings of one pair disagreed would be two answers to one question. **An unmeasurable pair
+    is ``null``, never ``0.0``**: :data:`FiniteFloat` maps the analysis layer's ``NaN`` to ``None``,
+    and ``0.0`` would read as "uncorrelated", which is a different and confident claim.
+
+    ``paired_count`` is :attr:`~app.analysis.correlation.AlignedSeries.paired_count` — the number of
+    observations **every** series shares, measured on the full overlap **before** the view's window
+    narrows which rows the statistic sees. It is the headline honesty number of decision 1, and the
+    window's own row count is visible as the matrix's size only to a caller who has the axis; the
+    two warning tuples say which series paid for the join (``overlap_warnings``) and whether rows
+    were dropped for a non-finite value (``incomplete_warnings``).
+    """
+
+    series: list[str]
+    cells: list[list[FiniteFloat]]
+    paired_count: int
+    overlap_warnings: list[str]
+    incomplete_warnings: list[str]
+    window_start: dt.date | None = None
+    window_end: dt.date | None = None
+
+    @model_validator(mode="after")
+    def _check_matrix(self) -> Self:
+        """Refuse a frame that is not square, or one whose two readings of a pair disagree."""
+        size = len(self.series)
+        for row_index, row in enumerate(self.cells):
+            if len(row) != size:
+                raise ValueError(
+                    f"correlation row {row_index} holds {len(row)} cell(s) for {size} series"
+                )
+        if len(self.cells) != size:
+            raise ValueError(
+                f"the correlation matrix holds {len(self.cells)} row(s) for {size} series"
+            )
+        for row_index in range(size):
+            for column_index in range(row_index, size):
+                left = self.cells[row_index][column_index]
+                right = self.cells[column_index][row_index]
+                if left != right:
+                    raise ValueError(
+                        "the correlation matrix must be symmetric, got "
+                        f"{left!r} at ({row_index}, {column_index}) and {right!r} at "
+                        f"({column_index}, {row_index})"
+                    )
+        return self
+
+
+class TimelineEntryOut(_Model):
+    """One crash episode on the shared timeline: which market, and the episode itself.
+
+    The episode is :class:`EpisodeOut` unchanged rather than a second flattening of the eight fields
+    — one mapping from :class:`~app.analysis.episodes.Episode` onto the wire, so ``depth`` keeps
+    whichever alias ``EpisodeOut`` gives it and the finite-float guard is never restated. The dates
+    are **that market's own observation dates** (plan D6, correlation decision 5): a timeline
+    deliberately does not inner-join, so a peak on a date no other market traded is still reported
+    on that date.
+    """
+
+    series_id: str
+    episode: EpisodeOut
+
+    @classmethod
+    def from_entry(cls, entry: TimelineEntry) -> Self:
+        """Map one analysis-layer timeline entry onto its wire shape."""
+        return cls(series_id=entry.series_id, episode=EpisodeOut.from_episode(entry.episode))
+
+
+class CrashTimelineOut(_Model):
+    """Every market's crash episodes on one axis, with the axis stated (plan §4.1, D6).
+
+    ``start`` and ``end`` are the **union** of the markets' own spans, clipped to the view's window
+    — not the intersection, so the S&P's 1929 is visible beside bitcoin's 2014. Both are ``None``
+    exactly when no observation of any series falls inside the window, an empty axis with empty
+    ``entries``, so a reader can tell "nothing here" from "a one-day axis".
+
+    ``warnings`` names every series whose own span does not cover the axis, which is what stops a
+    timeline mixing 1929 and 2014 from implying the short series was quietly complete. ``entries``
+    ascends by ``peak_date``; episodes sharing a peak date keep the request's market order, the only
+    stable tie-break available without inventing one.
+    """
+
+    start: dt.date | None
+    end: dt.date | None
+    entries: list[TimelineEntryOut]
+    warnings: list[str]
+
+    @classmethod
+    def from_timeline(cls, timeline: CrashTimeline) -> Self:
+        """Map the analysis layer's timeline onto its wire shape, order preserved."""
+        return cls(
+            start=timeline.start,
+            end=timeline.end,
+            entries=[TimelineEntryOut.from_entry(entry) for entry in timeline.entries],
+            warnings=list(timeline.warnings),
+        )
+
+
+class CompareResponse(_Model):
+    """Three markets' worth of answer in one payload: overlay, matrix and timeline (plan §4.1, D1).
+
+    **Not** an :class:`AnalysisEnvelope` subclass, and deliberately: ``meta``, ``view`` and
+    ``thresholds`` are facts about *one* series, and there are N here. ``markets`` is the resolved
+    request order instead, so the three payloads can be read against one list, and ``view`` is the
+    view echo every other analysis response carries — no ``thresholds``, because this route reads no
+    rule thresholds and inventing an all-default set would report a resolved table nothing used.
+
+    Two facts the docstrings above establish and this one restates because a reader may start here:
+
+    * **This payload is uncached** (plan §2.1, R3). :func:`~app.api.cache.cached_analyze`'s key
+      carries one series id and :meth:`~app.api.cache.AnalysisCache.invalidate` is per series, so a
+      multi-series answer has no key in that shape and inventing a second key type is a cache
+      redesign no milestone here owns. Every compare request re-reads each market's observations.
+    * **The matrix is over levels, not returns** (correlation decision 2, plan R6), and its
+      ``paired_count``/warnings describe an inner join the overlay does not use.
+    """
+
+    view: SeriesViewQuery
+    markets: list[str]
+    overlay: list[OverlayCurveOut]
+    correlation: CorrelationMatrixOut
+    timeline: CrashTimelineOut
 
 
 class PaceResponse(AnalysisEnvelope):

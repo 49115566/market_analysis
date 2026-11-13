@@ -98,6 +98,7 @@ from fastapi.staticfiles import StaticFiles
 from app.analysis.reference import ReferenceDataError
 from app.analysis.series import NotAnalysable
 from app.api.cache import AnalysisCache
+from app.api.compare import router as compare_router
 from app.api.deps import UnknownSeries
 from app.api.health import router as health_router
 from app.api.keys import router as keys_router
@@ -180,6 +181,9 @@ def create_app(
     application.include_router(series_router)
     application.include_router(rules_router)
     application.include_router(peaks_router)
+    # The compare route reads no rule thresholds and its payload is uncached (see
+    # ``app.api.compare``), so it sits with the analysis family rather than beside the caches.
+    application.include_router(compare_router)
     application.include_router(settings_router)
     application.include_router(keys_router)
     application.include_router(health_router)

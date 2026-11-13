@@ -315,6 +315,11 @@ def _sweep(client: TestClient) -> list[_Hit]:
     hit("GET", "/api/markets/{market_id}/episodes", f"/api/markets/{CHEAP_SERIES}/episodes")
     hit("GET", "/api/markets/{market_id}/pace", f"/api/markets/{CHEAP_SERIES}/pace")
     hit("GET", "/api/markets/{market_id}/peaks", f"/api/markets/{CHEAP_SERIES}/peaks")
+    # ``sp500`` with ``gold``: a real two-market compare, so the route is genuinely exercised rather
+    # than answered with an empty list. Deliberately not ``bitcoin`` as the second market — the
+    # sweep already times one crypto series' backtest, and this route is uncached (plan R3), so the
+    # pair keeps the walk cheap while still crossing two different calendars and asset classes.
+    hit("GET", "/api/compare", f"/api/compare?markets={CHEAP_SERIES},gold")
     # ``bitcoin`` with ``contributions``: plan §2.5 measures it at 0.37 s, against 4.8 s for the
     # same mode on ``sp500`` and 35.4 s for a lump-sum run. The sweep wants the route exercised, not
     # the arithmetic re-proved — ``test_api_rules.py`` owns the numbers.

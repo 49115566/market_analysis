@@ -7,9 +7,9 @@ the point — the failure lands in the same commit as the route rather than in a
 Three facts about this FastAPI version shape how the enumeration has to be written, and all three
 were probed against this checkout rather than assumed:
 
-1. **``app.routes`` does not see the routes.** ``create_app`` includes eight routers, and this
+1. **``app.routes`` does not see the routes.** ``create_app`` includes nine routers, and this
    version keeps each inclusion as one ``_IncludedRouter`` node whose ``path`` and ``methods`` are
-   both ``None``; walking ``app.routes`` alone yields those eight nodes plus ``/openapi.json``,
+   both ``None``; walking ``app.routes`` alone yields those nine nodes plus ``/openapi.json``,
    ``/docs``, ``/docs/oauth2-redirect`` and ``/redoc``. ``test_api_settings.py`` records the same
    thing for its three-path assertion.
 2. **``app.openapi()["paths"]`` does flatten them**, so that is the document the equality is stated
@@ -53,9 +53,11 @@ from fastapi import FastAPI
 
 from app.main import create_app
 
-# Plan §4.1's nineteen routes plus phase 7's one addition — twenty in all, in the plan's order,
-# spelled the way the app spells them. The twentieth is ``GET …/peaks``, which plan §2.1 adds as
-# phase 7's own route and which phase 5's table therefore does not list.
+# Plan §4.1's nineteen routes plus phase 7's one addition and phase 8's compare — twenty-one in all,
+# in the plan's order, spelled the way the app spells them. The twentieth is ``GET …/peaks``, which
+# plan §2.1 adds as phase 7's own route and which phase 5's table therefore does not list; the
+# twenty-first is ``GET /api/compare``, phase 8's milestone 1, which plan §4.1 counts at 23 once
+# ``POST /api/markets`` and ``PUT /api/settings/backtest`` land in later milestones of that phase.
 #
 # The plan's table says ``{id}``; every market route in ``app/api/`` spells the parameter
 # ``{market_id}``, and refresh spells ``{run_id}`` and keys spell ``{provider}``. The table has to
@@ -77,6 +79,8 @@ DECLARED_ROUTES: tuple[tuple[str, str], ...] = (
     ("POST", "/api/markets/{market_id}/backtest"),
     # peaks, the one route phase 7 adds
     ("GET", "/api/markets/{market_id}/peaks"),
+    # compare: the overlay, the correlation matrix and the crash timeline (phase 8 M1)
+    ("GET", "/api/compare"),
     # settings
     ("GET", "/api/settings"),
     ("PUT", "/api/settings/thresholds"),
@@ -95,7 +99,7 @@ DECLARED_ROUTES: tuple[tuple[str, str], ...] = (
 
 # Plan §4.1's own count, stated once so an edit that removes a row from both the table and the app
 # is a visible test change rather than a quietly smaller contract.
-DECLARED_ROUTE_COUNT = 20
+DECLARED_ROUTE_COUNT = 21
 
 # The prefix the API owns. Everything under it is a route this phase owes; everything outside it is
 # FastAPI's own document routes or the SPA catch-all, neither of which is part of §4.1.
@@ -187,11 +191,11 @@ def _schema_properties(schema: dict[str, Any], components: dict[str, Any]) -> di
     return dict(schema.get("properties", {}))
 
 
-def test_the_declared_table_is_twenty_distinct_routes() -> None:
+def test_the_declared_table_is_twenty_one_distinct_routes() -> None:
     """The table's count, asserted against itself before it is compared to anything.
 
     The set equality below cannot see this: a table that lost one row and gained another would still
-    be a set. This is the assertion that makes "twenty" a number rather than an adjective.
+    be a set. This is the assertion that makes "twenty-one" a number rather than an adjective.
     """
     assert len(DECLARED_ROUTES) == DECLARED_ROUTE_COUNT
     assert len(set(DECLARED_ROUTES)) == DECLARED_ROUTE_COUNT
