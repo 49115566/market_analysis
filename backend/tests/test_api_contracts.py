@@ -53,11 +53,12 @@ from fastapi import FastAPI
 
 from app.main import create_app
 
-# Plan §4.1's nineteen routes plus phase 7's one addition and phase 8's compare — twenty-one in all,
+# Plan §4.1's nineteen routes plus phase 7's one addition and phase 8's two — twenty-two in all,
 # in the plan's order, spelled the way the app spells them. The twentieth is ``GET …/peaks``, which
 # plan §2.1 adds as phase 7's own route and which phase 5's table therefore does not list; the
-# twenty-first is ``GET /api/compare``, phase 8's milestone 1, which plan §4.1 counts at 23 once
-# ``POST /api/markets`` and ``PUT /api/settings/backtest`` land in later milestones of that phase.
+# twenty-first is ``GET /api/compare`` and the twenty-second ``POST /api/markets``, phase 8's
+# milestones 1 and 3. Plan §4.1 counts 23 for the whole phase: ``PUT /api/settings/backtest`` is
+# milestone 4's and lands with its own row here.
 #
 # The plan's table says ``{id}``; every market route in ``app/api/`` spells the parameter
 # ``{market_id}``, and refresh spells ``{run_id}`` and keys spell ``{provider}``. The table has to
@@ -69,6 +70,7 @@ DECLARED_ROUTES: tuple[tuple[str, str], ...] = (
     ("GET", "/api/health"),
     # markets
     ("GET", "/api/markets"),
+    ("POST", "/api/markets"),
     ("GET", "/api/markets/{market_id}"),
     # series and statistics
     ("GET", "/api/markets/{market_id}/series"),
@@ -99,7 +101,7 @@ DECLARED_ROUTES: tuple[tuple[str, str], ...] = (
 
 # Plan §4.1's own count, stated once so an edit that removes a row from both the table and the app
 # is a visible test change rather than a quietly smaller contract.
-DECLARED_ROUTE_COUNT = 21
+DECLARED_ROUTE_COUNT = 22
 
 # The prefix the API owns. Everything under it is a route this phase owes; everything outside it is
 # FastAPI's own document routes or the SPA catch-all, neither of which is part of §4.1.
@@ -191,11 +193,11 @@ def _schema_properties(schema: dict[str, Any], components: dict[str, Any]) -> di
     return dict(schema.get("properties", {}))
 
 
-def test_the_declared_table_is_twenty_one_distinct_routes() -> None:
+def test_the_declared_table_is_twenty_two_distinct_routes() -> None:
     """The table's count, asserted against itself before it is compared to anything.
 
     The set equality below cannot see this: a table that lost one row and gained another would still
-    be a set. This is the assertion that makes "twenty-one" a number rather than an adjective.
+    be a set. This is the assertion that makes "twenty-two" a number rather than an adjective.
     """
     assert len(DECLARED_ROUTES) == DECLARED_ROUTE_COUNT
     assert len(set(DECLARED_ROUTES)) == DECLARED_ROUTE_COUNT

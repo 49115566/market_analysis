@@ -331,6 +331,49 @@ def seed_series(conn: sqlite3.Connection, registry: Registry) -> int:
     return len(registry.entries)
 
 
+def entry_problems(
+    mapping: Mapping[str, object],
+    *,
+    where: str = "series",
+    known: Mapping[str, str] | None = None,
+) -> tuple[RegistryEntry | None, tuple[str, ...]]:
+    """Validate one entry, returning it when it is usable and otherwise every problem found.
+
+    This is :func:`_validate_entry` made public, and it exists so a *submitted* entry is judged by
+    the same rules a hand-edited file is: the slug pattern, the closed source vocabulary, the
+    ``min_years`` requirement every class but crypto faces, the note that must not repeat the name,
+    the yield-with-a-basis contradiction, and the priority list whose sources need a symbol. There
+    is deliberately no second validator for the add route — a market a person typed and a market
+    someone edited into ``registry.yaml`` must not be able to disagree about what is valid.
+
+    ``where`` names the thing the entry came from, exactly as ``_validate_series`` uses it, so a
+    problem reads ``series (new_market).id: …`` for a submission and ``user_series[1] (…).id: …``
+    for a stored row. ``known`` maps ids already taken to where each came from, which is what makes
+    a resubmitted slug a duplicate reported through the same rule the merged loader uses.
+
+    **``entry`` is ``None`` exactly when ``problems`` is non-empty**, so a caller has one decision
+    rather than two: a submission with any defect is refused whole. That is stricter than
+    :func:`_validate_entry`, which returns an entry alongside its problems so that
+    ``_validate_series`` can keep collecting on the rest of the list; one entry has nothing left to
+    collect on, and handing back an entry a caller must remember not to use would be a trap.
+
+    The overlap between this function's duplicate check and ``_validate_series``' own is one ``if``,
+    and it is intentional: the loader has a loop to report duplicates inside, the route needs the
+    same rule for a single entry, and neither can borrow the other's control flow without a
+    refactor no test asks for.
+    """
+    problems: list[str] = []
+    entry = _validate_entry(mapping, where=where, problems=problems)
+    if entry is not None and known is not None and entry.id in known:
+        problems.append(
+            f"{where} ({entry.id}).id: duplicate id {entry.id!r} "
+            f"(already used by {known[entry.id]})"
+        )
+    if entry is None or problems:
+        return None, tuple(problems)
+    return entry, ()
+
+
 def _validate_series(
     raw_series: list[object],
     *,

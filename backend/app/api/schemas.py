@@ -113,7 +113,9 @@ __all__ = [
     "HealthResponse",
     "KeyTestOut",
     "KeysResponse",
+    "MarketAddedOut",
     "MarketDetailResponse",
+    "MarketIn",
     "MarketRow",
     "MarketsResponse",
     "MaskedKeyOut",
@@ -1330,6 +1332,70 @@ class MarketDetailResponse(MarketRow):
     """
 
     source_span: tuple[dt.date, dt.date] | None
+
+
+class MarketIn(BaseModel):
+    """One market a person submitted, as the wire carries it — deliberately not validated here.
+
+    **Every value rule is the registry's, and that is the whole point.** :func:`entry_problems` in
+    :mod:`app.ingest.registry` decides whether an entry is usable, so a market typed into the add
+    form and a market hand-edited into ``registry.yaml`` cannot disagree about what is legal. This
+    model therefore uses the *widest* JSON type for every field — ``str`` rather than a closed
+    literal, ``dict``/``list`` rather than a narrowed shape — so that one submission reports
+    **every** defect at once instead of stopping at the first field pydantic dislikes. A second,
+    narrower vocabulary here would be a second place to keep in step, which is exactly what the
+    plan's D4 refuses.
+
+    ``extra="forbid"`` is the stance every request model in this codebase takes: a field the server
+    does not know is a typo, and dropping it silently would accept a submission that means
+    something other than what it says.
+
+    Two defaults, from plan D12, and both are the curated file's own: ``min_years: 15`` (the
+    description's long-horizon floor for a curated market, and a *flag* rather than a refusal — a
+    short series lands with ``short_history``) and ``priority: [yahoo, bundled]`` (what all 21
+    curated entries carry, so an added market is fetched by the same route as a curated one).
+    ``min_years`` defaults to 15 rather than being required, so the refusal for a non-crypto entry
+    without it is reachable only by submitting an explicit ``null``; ``crypto`` is the class that
+    may leave it null, exactly as the registry file allows.
+
+    ``note`` is **required**: it is a ``REQUIRED_KEYS`` member of a registry entry, and "the note
+    must not repeat the name" needs one to exist. A server-composed default sentence would invent
+    prose on the person's behalf and could still trip the length rule on a long name.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    id: str
+    name: str
+    asset_class: str
+    measure: str = "price"
+    currency: str
+    symbols: dict[str, str]
+    note: str
+    basis_hint: str | None = None
+    min_years: int | None = 15
+    priority: list[str] = Field(default_factory=lambda: ["yahoo", "bundled"])
+
+
+class MarketAddedOut(_Model):
+    """What a successful add answers: the new row, and the refresh run it handed the fetch to.
+
+    ``market`` is a whole :class:`MarketRow` — **not** the fields flattened in — so it is
+    byte-identical to one element of ``GET /api/markets`` and a client can drop it straight into
+    the rail it already has. Nesting is what makes that true; a flattened copy would be a second
+    row shape that could drift from the list's.
+
+    ``health`` on that row is ``null`` by construction: nothing has been fetched when the 201 is
+    written, and the run that will fetch is on its own thread. ``run_id``/``status`` are
+    :class:`~app.api.refresh.RefreshStartedOut`'s two fields, so the caller polls
+    ``GET /api/refresh/{run_id}`` with a value it was handed rather than one it guessed — and only
+    after that run closes does ``flags`` deterministically read ``unverified`` +
+    ``all_sources_failed`` for a ticker no source could answer for.
+    """
+
+    market: MarketRow
+    run_id: int
+    status: str
 
 
 class RefreshPolicyOut(_Model):

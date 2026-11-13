@@ -54,6 +54,7 @@ sweep and therefore cannot share it.
 from __future__ import annotations
 
 import datetime as dt
+import itertools
 import json
 import logging
 import time
@@ -105,6 +106,11 @@ REWEIGHTING = {"pace_weight_drawdown": 3.0, "pace_weight_slope": 1.0}
 # The four characters :func:`app.keystore.mask_key` keeps, named once so the mask assertions read as
 # the rule rather than as magic.
 MASKED_TAIL = SENTINEL[-4:]
+
+# The add route's sweep case needs a slug no earlier call used, because ``_sweep`` runs twice
+# against one module-scoped database: a fixed slug would make the second sweep a duplicate (409)
+# rather than the 201 whose body this sweep exists to scan.
+_SWEEP_MARKET_NUMBERS = itertools.count(1)
 
 
 # --- fixtures -------------------------------------------------------------------------------
@@ -353,7 +359,31 @@ def _sweep(client: TestClient) -> list[_Hit]:
     hit("GET", "/api/refresh/{run_id}", f"/api/refresh/{run_id}")
     hit("GET", "/api/refresh/{run_id}/events", f"/api/refresh/{run_id}/events")
 
-    # 5. The delete, last (constraint 4).
+    # 5. The add route, which claims the same one-run lock as ``POST /api/refresh`` — so it runs
+    #    after the family above has released it, or it would answer the 409 rather than the row.
+    #    The slug is fresh per sweep because this function runs twice against one module-scoped
+    #    database, and a fixed one would make the second sweep a duplicate rather than a 201.
+    #    Nothing is fetched for it (the injected sources hold ``fred`` alone, and the default
+    #    priority names ``yahoo``/``bundled``), so the run fails immediately and leaves the market
+    #    flagged — which is the answer this sweep scans, not a state it asserts.
+    slug = f"sweep_market_{next(_SWEEP_MARKET_NUMBERS)}"
+    added = hit(
+        "POST",
+        "/api/markets",
+        "/api/markets",
+        json_body={
+            "id": slug,
+            "name": "Sweep Market",
+            "asset_class": "equity",
+            "currency": "USD",
+            "symbols": {"yahoo": "^SWEEP"},
+            "note": "a market this sweep adds, so the add route's own answer is scanned too",
+        },
+    )
+    assert added.status_code == 201, added.text
+    _wait_for_runner(client)
+
+    # 6. The delete, last (constraint 4).
     removed = hit("DELETE", "/api/settings/keys/{provider}", f"/api/settings/keys/{FRED}")
     assert removed.status_code == 204, removed.text
 

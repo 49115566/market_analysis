@@ -24,10 +24,12 @@ payload is shared as a module fixture.
 
 from __future__ import annotations
 
+import dataclasses
 import datetime as dt
 import json
-import sqlite3
-from collections.abc import Callable, Iterator
+import time
+from collections.abc import Callable, Iterator, Mapping
+from decimal import Decimal
 from pathlib import Path
 from typing import Any, cast
 
@@ -39,12 +41,26 @@ from fastapi.testclient import TestClient
 from app.analysis.reference import ReferenceDataError
 from app.analysis.series import NotAnalysable
 from app.api.deps import UnknownSeries
-from app.api.schemas import MarketDetailResponse, MarketRow, MarketsResponse
+from app.api.refresh import RefreshRunner
+from app.api.schemas import (
+    MarketAddedOut,
+    MarketDetailResponse,
+    MarketRow,
+    MarketsResponse,
+)
+from app.config import settings
 from app.db import connect, init_db
-from app.ingest.health import FLAGS
+from app.ingest import store
+from app.ingest.health import FLAG_ALL_SOURCES_FAILED, FLAG_UNVERIFIED, FLAGS
 from app.ingest.refresh import run_refresh
 from app.ingest.registry import Registry, load_registry
 from app.main import _register_handlers, create_app
+from app.sources.base import (
+    Point,
+    SeriesSpec,
+    SourceSeries,
+    SourceUnavailable,
+)
 from app.sources.bundled import DEFAULT_REFERENCE_ROOT, BundledSource
 
 MANIFEST_PATH = DEFAULT_REFERENCE_ROOT / "manifest.json"
@@ -448,18 +464,586 @@ def test_a_handler_called_directly_answers_its_own_detail() -> None:
     assert json.loads(bytes(response.body)) == {"detail": str(raised)}
 
 
-# --- the connection dependency --------------------------------------------------------------
+# --- the add-market write (phase 8 M3) ------------------------------------------------------
+
+# How long a poll waits for an add's background run before failing the test rather than hanging.
+POLL_TIMEOUT_S = 30.0
+POLL_INTERVAL_S = 0.01
+
+# A slug no curated entry uses and no bundle carries, so "added" cannot collide with "ingested".
+NEW_SLUG = "new_market"
+
+# The longest a note may be written and still say something the name does not, in one line.
+NEW_NOTE = "a market added from the add form, whose note says more than its name"
 
 
-def test_the_in_memory_fallback_reads_as_an_empty_but_schema_d_database() -> None:
-    """The fallback connection answers the join ``collect_health`` runs, with no rows stored."""
-    from app.api.deps import _empty_database
+def _entry(**overrides: object) -> dict[str, Any]:
+    """Return a valid submission body, mutated by the refusal cases below."""
+    body: dict[str, Any] = {
+        "id": NEW_SLUG,
+        "name": "New Market",
+        "asset_class": "equity",
+        "measure": "price",
+        "currency": "USD",
+        "symbols": {"yahoo": "^NEW"},
+        "note": NEW_NOTE,
+    }
+    body.update(overrides)
+    return body
 
-    connection: sqlite3.Connection = _empty_database()
+
+def _add_client(
+    registry: Registry,
+    db_path: Path,
+    *,
+    sources: Mapping[str, Any] | None = None,
+    now: Callable[[], dt.datetime] | None = lambda: NOW,
+) -> TestClient:
+    """Build a client over ``db_path`` with the add route's dependencies wired."""
+    application: FastAPI = create_app(
+        registry=registry,
+        db_path=db_path,
+        sources=sources,
+        now=now,
+    )
+    return TestClient(application)
+
+
+class _AnsweringSource:
+    """A fake that answers every series with one bar, so an add can land without a socket."""
+
+    name = "bundled"
+
+    def __init__(self) -> None:
+        """Record nothing; the assertion is about the stored rows, not the calls."""
+        self.calls: list[str] = []
+
+    def supports(self, spec: SeriesSpec) -> bool:
+        """Claim every series: the walk only reaches here for a listed priority entry."""
+        return True
+
+    def fetch(
+        self,
+        spec: SeriesSpec,
+        *,
+        start: dt.date | None = None,
+        end: dt.date | None = None,
+    ) -> SourceSeries:
+        """Record the request and answer one bar dated the session before :data:`NOW`."""
+        self.calls.append(spec.id)
+        return SourceSeries(
+            points=[
+                Point(
+                    date=NOW.date() - dt.timedelta(days=1),
+                    close=Decimal("100.0"),
+                    adj_close=Decimal("100.0"),
+                )
+            ],
+            source=self.name,
+            currency=spec.currency,
+            basis="price",
+            measure=spec.measure,
+            truncated=False,
+            fetched_at=NOW,
+        )
+
+
+class _FailingSource:
+    """A fake no source can get an answer out of, so the added market must land flagged."""
+
+    name = "bundled"
+
+    def supports(self, spec: SeriesSpec) -> bool:
+        """Claim every series, so the failure is a fetch that cannot answer."""
+        return True
+
+    def fetch(
+        self,
+        spec: SeriesSpec,
+        *,
+        start: dt.date | None = None,
+        end: dt.date | None = None,
+    ) -> SourceSeries:
+        """Refuse, as a throttled or wrong ticker does."""
+        raise SourceUnavailable(f"nothing answers for {spec.id}")
+
+
+def _wait_for(
+    predicate: Callable[[], bool],
+    *,
+    description: str,
+    timeout: float = POLL_TIMEOUT_S,
+) -> None:
+    """Poll ``predicate`` until it holds, or fail the test naming what never happened.
+
+    A bounded poll rather than a ``join``: the run is on a thread, and keeping the wait and the
+    assertion separate is what makes a slow machine a slow test rather than a flaky one. The same
+    helper shape ``test_api_refresh.py`` uses, and for the same reason.
+    """
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if predicate():
+            return
+        time.sleep(POLL_INTERVAL_S)
+    raise AssertionError(f"timed out after {timeout:g}s waiting for {description}")
+
+
+def _wait_for_run(client: TestClient, run_id: int, *, status: str = "") -> dict[str, Any]:
+    """Return the snapshot for ``run_id`` once it is no longer ``running``.
+
+    A typed helper rather than three inline closures, for two reasons: the status read out of
+    ``response.json()`` is ``Any``, and a closure that compares it answers ``Any`` from a function
+    declared ``-> bool`` (which mypy refuses, correctly); and the wait belongs in one place so a
+    slow machine is a slow test rather than a flaky one, exactly as ``test_api_refresh.py`` does it.
+
+    ``status``, when given, is asserted rather than waited for: a run that ends ``failed`` and one
+    that ends ``ok`` are both *finished*, and conflating the two would turn an assertion failure
+    into a timeout.
+    """
+    given_status = status
+
+    def finished() -> bool:
+        snapshot = client.get(f"/api/refresh/{run_id}")
+        if snapshot.status_code != 200:
+            return False
+        current: str = snapshot.json()["status"]
+        return current != "running"
+
+    _wait_for(finished, description=f"run {run_id} to stop running")
+    body = client.get(f"/api/refresh/{run_id}")
+    assert body.status_code == 200
+    snapshot: dict[str, Any] = body.json()
+    if given_status:
+        assert snapshot["status"] == given_status
+    return snapshot
+
+
+def _wait_for_runner(client: TestClient) -> None:
+    """Wait until the runner holds no live run, so no thread outlives the test's ``tmp_path``."""
+    runner: RefreshRunner = client.app.state.refresh_runner  # type: ignore[attr-defined]
+
+    def released() -> bool:
+        latest = runner.latest()
+        return latest is None or latest.is_finished()
+
+    _wait_for(released, description="the add's refresh run to finish")
+
+
+def _stored_market_ids(db_path: Path) -> list[str]:
+    """Return the ids in ``user_series``, read on a connection of the test's own."""
+    connection = connect(db_path)
     try:
-        row = connection.execute("SELECT count(*) AS n FROM series_health").fetchone()
+        rows = connection.execute("SELECT id FROM user_series ORDER BY id").fetchall()
+    finally:
+        connection.close()
+    return [str(row["id"]) for row in rows]
+
+
+def test_a_valid_add_answers_201_with_the_row_and_a_run_id(
+    empty_db: Path, registry: Registry
+) -> None:
+    """The 201 carries the new row and the id of the run that will fetch it, and the rail lists it.
+
+    ``health`` is ``null`` and ``badge`` is ``null`` by construction: nothing has been fetched when
+    the answer is written, and the row must not claim otherwise. ``flags`` is empty at that instant
+    for the same reason — the failure flags are written by the run, not by this request.
+    """
+    client = _add_client(registry, empty_db, sources={"bundled": _AnsweringSource()})
+    try:
+        response = client.post("/api/markets", json=_entry())
+
+        assert response.status_code == 201
+        payload = response.json()
+        assert isinstance(MarketAddedOut.model_validate(payload), MarketAddedOut)
+
+        added = payload["market"]
+        assert added["id"] == NEW_SLUG
+        assert added["name"] == "New Market"
+        assert added["asset_class"] == "equity"
+        assert added["currency"] == "USD"
+        assert added["note"] == NEW_NOTE
+        assert added["min_years"] == 15
+        assert added["priority"] == ["yahoo", "bundled"]
+        assert added["is_context"] is False
+        assert added["health"] is None
+        assert added["badge"] is None
+        assert added["flags"] == []
+
+        assert payload["run_id"] > 0
+        assert payload["status"] in {"running", "ok"}
+
+        listed = client.get("/api/markets")
+        assert listed.status_code == 200
+        assert NEW_SLUG in [row["id"] for row in _rows(listed.json())]
+        assert len(_rows(listed.json())) == REGISTRY_ENTRY_COUNT + 1
+    finally:
+        _wait_for_runner(client)
+        client.close()
+
+
+def test_an_added_market_leaves_a_series_row_its_observations_can_hang_from(
+    empty_db: Path, registry: Registry
+) -> None:
+    """The foreign key an observation write must satisfy is satisfied by the add itself.
+
+    This is the milestone's "seed" claim as a constraint rather than as a claim: writing bars for a
+    market with no ``series`` parent raises, so a later fetch would fail on its first insert.
+    """
+    client = _add_client(registry, empty_db, sources={"bundled": _AnsweringSource()})
+    try:
+        assert client.post("/api/markets", json=_entry()).status_code == 201
+        _wait_for_runner(client)
+    finally:
+        client.close()
+
+    connection = connect(empty_db)
+    try:
+        row = connection.execute("SELECT id, name, measure FROM series WHERE id = ?", (NEW_SLUG,))
+        stored = row.fetchone()
+        assert stored is not None
+        assert stored["name"] == "New Market"
+        assert stored["measure"] == "price"
+
+        # The real assertion: this does not raise ``FOREIGN KEY constraint failed``.
+        written = store.upsert_observations(
+            connection, NEW_SLUG, [(dt.date(2024, 1, 2), 100.0, 100.0)]
+        )
+        assert written == 1
     finally:
         connection.close()
 
-    assert row is not None
-    assert int(row["n"]) == 0
+
+def test_the_added_market_is_stored_with_every_field_the_form_carried(
+    empty_db: Path, registry: Registry
+) -> None:
+    """``user_series`` is the only copy of what the person submitted, so it keeps all of it."""
+    client = _add_client(registry, empty_db, sources={"bundled": _AnsweringSource()})
+    try:
+        response = client.post(
+            "/api/markets",
+            json=_entry(basis_hint="total_return", min_years=20, priority=["yahoo", "bundled"]),
+        )
+        assert response.status_code == 201
+        _wait_for_runner(client)
+    finally:
+        client.close()
+
+    connection = connect(empty_db)
+    try:
+        stored = store.read_user_series(connection)
+    finally:
+        connection.close()
+
+    (market,) = stored
+    assert market.series_id == NEW_SLUG
+    assert market.symbols == {"yahoo": "^NEW"}
+    assert market.priority == ("yahoo", "bundled")
+    assert market.basis_hint == "total_return"
+    assert market.min_years == 20
+    assert market.note == NEW_NOTE
+
+
+def test_a_duplicate_slug_is_a_409_naming_it(empty_db: Path, registry: Registry) -> None:
+    """A second add of the same slug is refused before anything is written."""
+    client = _add_client(registry, empty_db, sources={"bundled": _AnsweringSource()})
+    try:
+        assert client.post("/api/markets", json=_entry()).status_code == 201
+        _wait_for_runner(client)
+
+        again = client.post("/api/markets", json=_entry())
+
+        assert again.status_code == 409
+        assert NEW_SLUG in again.json()["detail"]
+        assert _stored_market_ids(empty_db) == [NEW_SLUG]
+    finally:
+        _wait_for_runner(client)
+        client.close()
+
+
+def test_a_curated_slug_cannot_be_re_added(empty_db: Path, registry: Registry) -> None:
+    """The duplicate rule reads the merged registry, so a curated id is taken too."""
+    client = _add_client(registry, empty_db, sources={"bundled": _AnsweringSource()})
+    try:
+        response = client.post("/api/markets", json=_entry(id="sp500", name="S&P 500"))
+
+        assert response.status_code == 409
+        assert "sp500" in response.json()["detail"]
+        assert _stored_market_ids(empty_db) == []
+    finally:
+        client.close()
+
+
+def test_a_body_the_validators_refuse_is_a_422_naming_every_problem(
+    empty_db: Path, registry: Registry
+) -> None:
+    """Three faults answer three problems, each beside its own field — not one at a time.
+
+    A person who mistyped a slug should not have to resubmit to discover that the source is unknown
+    and the note repeats the name as well. This is the description's "validation" as a behaviour.
+    """
+    client = _add_client(registry, empty_db)
+    try:
+        response = client.post(
+            "/api/markets",
+            json=_entry(
+                id="Bad Slug",
+                name="Bad Slug",
+                note="Bad Slug",
+                symbols={"yahoo": "^NEW", "nosuchsource": "XYZ"},
+            ),
+        )
+
+        assert response.status_code == 422
+        problems = response.json()["detail"]
+        assert len(problems) == 3, problems
+        assert all(problem["type"] == "value_error.entry" for problem in problems)
+        # The locators name each fault's own field, in the order the validators emit them: the
+        # slug, then the source vocabulary, then the note rule.
+        assert [problem["loc"] for problem in problems] == [
+            ["body", "id"],
+            ["body", "symbols"],
+            ["body", "note"],
+        ]
+        assert any("not lowercase snake_case" in problem["msg"] for problem in problems)
+        assert any("is no longer than the name" in problem["msg"] for problem in problems)
+        assert any("is not a known source" in problem["msg"] for problem in problems)
+        assert _stored_market_ids(empty_db) == []
+    finally:
+        client.close()
+
+
+def test_a_non_crypto_entry_with_an_explicit_null_min_years_is_a_422(
+    empty_db: Path, registry: Registry
+) -> None:
+    """``min_years: null`` on an equity is the registry's refusal, not a defaulted 15.
+
+    The key is sent as ``null`` rather than omitted on purpose: ``MarketIn`` defaults it to 15, so
+    an omitted key would prove nothing about the rule the file enforces.
+    """
+    client = _add_client(registry, empty_db)
+    try:
+        response = client.post("/api/markets", json=_entry(min_years=None))
+
+        assert response.status_code == 422
+        (problem,) = response.json()["detail"]
+        assert problem["loc"] == ["body", "min_years"]
+        assert "required for asset_class 'equity'" in problem["msg"]
+    finally:
+        client.close()
+
+
+def test_a_crypto_entry_may_omit_min_years(empty_db: Path, registry: Registry) -> None:
+    """The one exception the file makes is the one the route makes, because it is the same rule."""
+    client = _add_client(registry, empty_db, sources={"bundled": _AnsweringSource()})
+    try:
+        response = client.post("/api/markets", json=_entry(asset_class="crypto", min_years=None))
+
+        assert response.status_code == 201
+        assert response.json()["market"]["min_years"] is None
+        _wait_for_runner(client)
+    finally:
+        client.close()
+
+
+def test_an_add_while_a_refresh_is_running_is_a_409_and_writes_nothing(
+    empty_db: Path, registry: Registry
+) -> None:
+    """The one-run lock is ``POST /api/refresh``'s, so the refusal is its sentence (plan R9).
+
+    The claim is taken directly on the runner — the same lock the refresh route takes — which is
+    what makes this deterministic instead of a race against a real run.
+    """
+    from app.api.refresh import RefreshSettings
+    from app.ingest.refresh import DEFAULT_MAX_SECONDS
+
+    client = _add_client(registry, empty_db, sources={"bundled": _AnsweringSource()})
+    runner: RefreshRunner = client.app.state.refresh_runner  # type: ignore[attr-defined]
+    run = runner.try_claim(
+        RefreshSettings(
+            full=False,
+            force=False,
+            only=None,
+            offline=False,
+            max_seconds=DEFAULT_MAX_SECONDS,
+        ),
+        now=lambda: NOW,
+    )
+    assert run is not None
+    run.publish_id(7)
+    try:
+        response = client.post("/api/markets", json=_entry())
+
+        assert response.status_code == 409
+        assert response.json()["detail"] == "a refresh is already running as run 7"
+        assert _stored_market_ids(empty_db) == []
+
+        # The same sentence `POST /api/refresh` gives while that run holds the lock.
+        refresh = client.post("/api/refresh", json={})
+        assert refresh.status_code == 409
+        assert refresh.json()["detail"] == response.json()["detail"]
+    finally:
+        run.finish(error="the lock test released it")
+        runner.release()
+        client.close()
+
+
+def test_the_adds_run_is_scoped_to_the_new_slug(empty_db: Path, registry: Registry) -> None:
+    """``only`` is passed to the runner as the new slug, and the snapshot names it.
+
+    A whole-registry run would fetch twenty-one markets to learn about one, so the scoping is the
+    difference between a second-long add and a ninety-second one.
+    """
+    client = _add_client(registry, empty_db, sources={"bundled": _AnsweringSource()})
+    try:
+        response = client.post("/api/markets", json=_entry())
+        assert response.status_code == 201
+        run_id = response.json()["run_id"]
+
+        snapshot = _wait_for_run(client, run_id, status="ok")
+
+        assert snapshot["total"] == 1
+        assert [row["slug"] for row in snapshot["series"]] == [NEW_SLUG]
+    finally:
+        _wait_for_runner(client)
+        client.close()
+
+
+def test_a_ticker_no_source_can_answer_lands_flagged_not_missing(
+    empty_db: Path, registry: Registry
+) -> None:
+    """The phase's exit condition: a broken add lands flagged, never missing.
+
+    A broken add appears with ``unverified`` and ``all_sources_failed``.
+    Nothing about an unlandable ticker may become a 4xx or a 500 — the market is real, the *fetch*
+    failed — so the add is a 201 and the run's failure is recorded as flags on a row with
+    ``health: null``. That is ``_report_failure``'s path, and this is what proves the add route
+    reaches it rather than inventing a second failure handler.
+    """
+    client = _add_client(registry, empty_db, sources={"bundled": _FailingSource()})
+    try:
+        response = client.post("/api/markets", json=_entry())
+        assert response.status_code == 201
+        run_id = response.json()["run_id"]
+
+        _wait_for_run(client, run_id, status="failed")
+
+        row = client.get(f"/api/markets/{NEW_SLUG}").json()
+        assert row["health"] is None
+        assert set(row["flags"]) == {FLAG_UNVERIFIED, FLAG_ALL_SOURCES_FAILED}
+        assert set(row["flags"]) <= FLAGS
+    finally:
+        _wait_for_runner(client)
+        client.close()
+
+
+def test_an_offline_add_succeeds_and_lands_flagged_not_refused(
+    empty_db: Path, registry: Registry, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Offline is a flag, never a refusal — plan R4 and §4.2, over §4.1's slip.
+
+    ``_build_sources(offline=True)`` always supplies ``BundledSource``, so an offline add for a
+    ticker the bundle has never seen is a guaranteed fetch failure — and it must land as
+    ``unverified``/``all_sources_failed`` rather than as a 4xx. The offline flag comes from
+    ``app.config.settings`` and ``create_app`` has no keyword for it, so the module global is
+    patched; that is the seam ``tests/test_api_staleness.py`` already uses and names.
+    """
+    monkeypatch.setattr("app.main.settings", dataclasses.replace(settings, offline=True))
+    client = _add_client(registry, empty_db)
+    try:
+        response = client.post("/api/markets", json=_entry())
+        assert response.status_code == 201
+        run_id = response.json()["run_id"]
+
+        snapshot = _wait_for_run(client, run_id, status="failed")
+
+        assert snapshot["mode"] == "offline"
+
+        row = client.get(f"/api/markets/{NEW_SLUG}").json()
+        assert row["health"] is None
+        assert FLAG_UNVERIFIED in row["flags"]
+        assert FLAG_ALL_SOURCES_FAILED in row["flags"]
+    finally:
+        _wait_for_runner(client)
+        client.close()
+
+
+def test_the_add_route_refuses_a_database_it_cannot_persist_into(tmp_path: Path) -> None:
+    """A bare checkout answers the 409 that names the fix, rather than a 201 for a vanished row."""
+    absent = tmp_path / "nested" / "market.db"
+    client = TestClient(create_app(registry=load_registry(), db_path=absent))
+    try:
+        response = client.post("/api/markets", json=_entry())
+
+        assert response.status_code == 409
+        assert "make ingest" in response.json()["detail"]
+        assert not absent.exists()
+        assert not absent.parent.exists()
+    finally:
+        client.close()
+
+
+def test_a_stored_market_survives_a_restart(empty_db: Path, registry: Registry) -> None:
+    """The point of storing one: an app that boots fresh lists a market added by an earlier process.
+
+    Two separate apps over one database file stand in for two runs of the process. The second is
+    built with **no registry passed**, so ``create_app`` loads the curated file and the lifespan
+    hook is what merges the stored market in — which is the only path a real restart takes. The
+    context-manager client is required: a plain ``TestClient`` never enters the lifespan (plan
+    §2.6), so this assertion would silently pass against a hook that does nothing.
+    """
+    first = _add_client(registry, empty_db, sources={"bundled": _AnsweringSource()})
+    try:
+        assert first.post("/api/markets", json=_entry()).status_code == 201
+        _wait_for_runner(first)
+    finally:
+        first.close()
+
+    with TestClient(create_app(db_path=empty_db)) as restarted:
+        payload = restarted.get("/api/markets").json()
+        assert NEW_SLUG in [row["id"] for row in _rows(payload)]
+
+        # The merged registry is the curated entries followed by the stored one, so the rail's
+        # order is unchanged for everything that was already there.
+        ids = [row["id"] for row in _rows(payload)]
+        assert ids[:REGISTRY_ENTRY_COUNT] == list(load_registry().ids)
+        assert ids[-1] == NEW_SLUG
+
+
+def test_an_explicit_registry_is_never_merged_with_a_database(
+    empty_db: Path, registry: Registry
+) -> None:
+    """An app built around a registry the caller passed keeps exactly that registry.
+
+    The guard is what keeps every test in this suite honest: a fixture registry over a temp
+    database must not silently grow the rows that database stores, or "21 entries" would become a
+    moving number.
+    """
+    assert _stored_market_ids(empty_db) == []
+    client = _add_client(registry, empty_db, sources={"bundled": _AnsweringSource()})
+    try:
+        assert client.post("/api/markets", json=_entry()).status_code == 201
+        _wait_for_runner(client)
+    finally:
+        client.close()
+
+    with TestClient(create_app(registry=registry, db_path=empty_db)) as explicit:
+        payload = explicit.get("/api/markets").json()
+        assert [row["id"] for row in _rows(payload)] == list(registry.ids)
+
+
+def test_field_of_reads_the_registry_sentence_and_falls_back_to_the_entry() -> None:
+    """The one fragile step in the route: the ``loc`` field is parsed out of the sentence.
+
+    The two shapes ``entry_problems`` emits are both covered, plus the loop-level case where there
+    is no field at all — which is the branch a passed-in ``loc`` would get wrong silently.
+    """
+    from app.api.markets import _field_of
+
+    assert _field_of("series (new_market).id: 'Bad' is not lowercase snake_case") == "id"
+    assert _field_of("series (new_market).min_years: required for asset_class 'equity'") == (
+        "min_years"
+    )
+    assert _field_of("series (new_market).symbols: 'x' is not a known source") == "symbols"
+    # No ``.field:`` at all — a missing or misspelled key is about the entry, not one field.
+    assert _field_of("series (new_market): missing required key(s) ['note']") == "body"
+    assert _field_of("series (new_market): unknown key(s) ['min_year']") == "body"
