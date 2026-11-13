@@ -13,8 +13,8 @@
 //    window back. The `search` prop is forwarded verbatim, and `router.ts` is the only place it is
 //    spelled.
 //
-// The labels come from `TAB_LABELS` rather than from a literal here, so the strip, the placeholder
-// copy and the router cannot disagree about what a tab is called.
+// The labels come from `TAB_LABELS` rather than from a literal here, so the strip and the router
+// cannot disagree about what a tab is called.
 
 import type { CSSProperties } from 'react'
 

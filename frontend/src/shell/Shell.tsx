@@ -36,11 +36,14 @@ import { useEffect, useState, type CSSProperties } from 'react'
 
 import { markets } from '../api/client'
 import { DEFAULT_VIEW, type MarketRow } from '../api/types'
+import { BacktestTab } from '../screens/BacktestTab'
+import { DataQualityTab } from '../screens/DataQualityTab'
 import { OverviewTab } from '../screens/OverviewTab'
-import { PlaceholderTab, type PlaceholderTabId } from '../screens/PlaceholderTab'
+import { PeaksTab } from '../screens/PeaksTab'
+import { StatisticsTab } from '../screens/StatisticsTab'
 import { LeftRail } from './LeftRail'
 import { TabStrip } from './TabStrip'
-import { firstMarketHref, navigate, useRoute } from './router'
+import { firstMarketHref, navigate, useRoute, type TabId } from './router'
 
 /** The framing sentence. Verbatim from the pre-shell `App.tsx`: it is a rule, not a caption. */
 export const NOT_ADVICE =
@@ -143,19 +146,28 @@ export function Shell() {
 
 interface TabBodyProps {
   readonly market: MarketRow | null
-  readonly tab: 'overview' | PlaceholderTabId
-  /** The route's query string, forwarded to the one tab that owns a view. */
+  readonly tab: TabId
+  /** The route's query string, forwarded to the four tabs that own a view. */
   readonly search: string
   /** The unknown route's own pathname, when the route was not a market URL at all. */
   readonly pathname: string | null
 }
 
 /**
- * The tab panel: the market's Overview, a named placeholder, or the not-found panel.
+ * The tab panel: one of the five live tabs, or the not-found panel.
  *
  * A `market` route with an id the payload does not hold is *not* a crash and not a redirect: the
  * rail is still there, so the reader can see which market they meant. An `unknown` pathname gets
  * the same panel, naming the path it was asked for.
+ *
+ * A `switch` rather than a table from `TabId` to component, because the five props are **not**
+ * uniform: `DataQualityTab` reads `market.health` and `market.flags` off the row it is given and
+ * requests nothing (plan D6), so it declares no `search` at all — and `noUnusedParameters` plus
+ * `verbatimModuleSyntax` make that a compile error rather than a warning if this function forwards
+ * one anyway. A tuple of components would have to widen every tab's props to a common shape to
+ * express that, which is exactly the prop an unused `search` would be. The shape mirrors
+ * `router.ts`'s `pathOf`: one `return` per case, so `noFallthroughCasesInSwitch` is satisfied and
+ * the compiler is what proves every tab is routed.
  */
 function TabBody({ market, tab, search, pathname }: TabBodyProps) {
   if (market === null) {
@@ -172,11 +184,20 @@ function TabBody({ market, tab, search, pathname }: TabBodyProps) {
       </p>
     )
   }
-  return tab === 'overview' ? (
-    <OverviewTab market={market} search={search} />
-  ) : (
-    <PlaceholderTab tab={tab} />
-  )
+  switch (tab) {
+    case 'overview':
+      return <OverviewTab market={market} search={search} />
+    case 'peaks':
+      return <PeaksTab market={market} search={search} />
+    case 'statistics':
+      return <StatisticsTab market={market} search={search} />
+    case 'backtest':
+      return <BacktestTab market={market} search={search} />
+    case 'data-quality':
+      // No `search`: this tab owns no view, reads no query string and must not strip one — the
+      // `replace` a chart tab writes and a return to it restores is that tab's business.
+      return <DataQualityTab market={market} />
+  }
 }
 
 // A named `grid-area`-based layout, so the order of the DOM (header, rail, main, footer) is the

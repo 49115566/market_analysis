@@ -24,6 +24,7 @@ import {
   dayCount,
   delta,
   humanDate,
+  instant,
   isoDate,
   level,
   percent,
@@ -201,6 +202,42 @@ describe('humanDate', () => {
       expect(humanDate(value)).toBe(EM_DASH)
     },
   )
+})
+
+describe('instant', () => {
+  it('prints the day and the time of day, in UTC', () => {
+    // The wire's own spelling: a microsecond timestamp from the recording ingest.
+    expect(instant('2026-11-12T17:13:12.836843Z')).toBe('12 Nov 2026, 17:13')
+    expect(instant('2026-11-12T00:00:00Z')).toBe('12 Nov 2026, 00:00')
+  })
+
+  it('still prints the 12th and 17:13 when the host timezone is west of Greenwich', () => {
+    // The failure this pins: without `timeZone: 'UTC'` this is `12 Nov 2026, 12:13`, and the
+    // midnight case would print the *previous* day.
+    vi.stubEnv('TZ', HOSTILE_ZONE)
+    expect(instant('2026-11-12T17:13:12.836843Z')).toBe('12 Nov 2026, 17:13')
+    expect(instant('2026-11-12T00:30:00Z')).toBe('12 Nov 2026, 00:30')
+  })
+
+  it('does not print 24:00 for midnight, which is a different day to a reader', () => {
+    expect(instant('2026-01-01T00:00:00Z')).toBe('1 Jan 2026, 00:00')
+  })
+
+  it('is the em-dash for null and for a string with no instant in it', () => {
+    expect(instant(null)).toBe(EM_DASH)
+    // A date-only string has no time of day; `humanDate` is that case's formatter, and inventing
+    // `00:00` here would state an hour the payload never carried.
+    expect(instant('2026-11-12')).toBe(EM_DASH)
+    expect(instant('')).toBe(EM_DASH)
+    expect(instant('not a timestamp')).toBe(EM_DASH)
+  })
+
+  it('is not the em-dash for a real timestamp, which is what `humanDate` gets wrong', () => {
+    // `humanDate` appends `T00:00:00Z`, so the whole string is unparseable and it returns the dash.
+    // This case is the reason `instant` exists: it is the silent failure, stated out loud.
+    expect(humanDate('2026-11-12T00:00:00Z')).toBe(EM_DASH)
+    expect(instant('2026-11-12T00:00:00Z')).not.toBe(EM_DASH)
+  })
 })
 
 /** A two-decimal percent, the formatter `delta`'s cases sign. Module scope so it is made once. */
