@@ -93,6 +93,8 @@ export interface PeaksTabProps {
   readonly market: MarketRow
   /** The route's query string (`''` or `?...`), which is where the view lives. */
   readonly search?: string
+  /** Where an explanation's glossary link goes. Required — see `Explain`'s decision 4. */
+  readonly onGlossary: (id: ExplanationId) => void
 }
 
 /**
@@ -102,7 +104,7 @@ export interface PeaksTabProps {
  * last observation while it is still open), a peak/trough row's `window_start`/`window_end` — because
  * those are observation dates from the series, so the chart lands on a bar rather than between two.
  */
-export function PeaksTab({ market, search = '' }: PeaksTabProps) {
+export function PeaksTab({ market, search = '', onGlossary }: PeaksTabProps) {
   const { view, query, patch } = useView({ marketId: market.id, tab: 'peaks', search })
   const isYield = market.measure === 'yield'
   // Two markets have nothing to request: a yield, which every analysis route refuses (R6), and one
@@ -143,9 +145,6 @@ export function PeaksTab({ market, search = '' }: PeaksTabProps) {
     },
     [patch],
   )
-
-  // The phase-8 seam, exactly as `OverviewTab` spells it.
-  const onGlossary = useCallback((_id: ExplanationId) => {}, [])
 
   return (
     <section aria-labelledby="peaks-heading">

@@ -62,7 +62,7 @@
 // tab's whole payload). The payload's own warnings are shown, because a stored flag changes how a
 // number should be read.
 
-import { useCallback, useMemo, type CSSProperties } from 'react'
+import { useMemo, type CSSProperties } from 'react'
 
 import type { Key, MarketRow, StatsResponse } from '../api/types'
 import { series, stats } from '../api/client'
@@ -207,6 +207,8 @@ export interface StatisticsTabProps {
   readonly market: MarketRow
   /** The route's query string (`''` or `?...`), which is where the view lives. */
   readonly search?: string
+  /** Where an explanation's glossary link goes. Required — see `Explain`'s decision 4. */
+  readonly onGlossary: (id: ExplanationId) => void
 }
 
 /**
@@ -216,7 +218,7 @@ export interface StatisticsTabProps {
  * the eighteen numbers (the table and its absence count), what are the four the description calls
  * rolling windows (the recap), and what did the observations actually look like (the distribution).
  */
-export function StatisticsTab({ market, search = '' }: StatisticsTabProps) {
+export function StatisticsTab({ market, search = '', onGlossary }: StatisticsTabProps) {
   const { view, query, patch } = useView({ marketId: market.id, tab: 'statistics', search })
   const isYield = market.measure === 'yield'
   // A yield is refused by every analysis route and a never-ingested row has no data to answer with,
@@ -249,8 +251,6 @@ export function StatisticsTab({ market, search = '' }: StatisticsTabProps) {
 
   const anchorDate = view.start ?? seriesState.data?.dates.at(0) ?? null
   const caveat = caveatFor(market)
-
-  const onGlossary = useCallback((_id: ExplanationId) => {}, [])
 
   const warnings = new Set<string>([
     ...(statsState.data?.warnings ?? []),

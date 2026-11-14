@@ -38,18 +38,19 @@
 // The header keeps the `h1` the original bare `App` had (plan R10) and the footer keeps the
 // not-advice sentence **verbatim**, because it is the description's framing rule and not decoration.
 
-import { useEffect, useState, type CSSProperties } from 'react'
+import { useCallback, useEffect, useState, type CSSProperties } from 'react'
 
 import { markets } from '../api/client'
 import { DEFAULT_VIEW, type MarketRow } from '../api/types'
 import { BacktestTab } from '../screens/BacktestTab'
 import { ComparePage } from '../screens/ComparePage'
 import { DataQualityTab } from '../screens/DataQualityTab'
-import { GlossaryPage } from '../screens/GlossaryPage'
+import { GlossaryPage, glossaryHref } from '../screens/GlossaryPage'
 import { OverviewTab } from '../screens/OverviewTab'
 import { PeaksTab } from '../screens/PeaksTab'
 import { SettingsPage } from '../screens/SettingsPage'
 import { StatisticsTab } from '../screens/StatisticsTab'
+import type { ExplanationId } from '../glossary/model'
 import { LeftRail } from './LeftRail'
 import { TabStrip } from './TabStrip'
 import {
@@ -125,6 +126,14 @@ export function Shell() {
   const search = route.kind === 'market' ? route.search : ''
   const tab = route.kind === 'market' ? route.tab : 'overview'
 
+  // The one real glossary callback. Every tab passes it to every `Explain`, so "Open in glossary"
+  // and each `seeAlso` cross-reference navigate to the page and its anchor. `navigate` is the app's
+  // only writer of the address bar (router.ts rule 4), and `glossaryHref` the only place that spells
+  // a fragment, so neither the tabs nor this component retypes a URL.
+  const onGlossary = useCallback((id: ExplanationId) => {
+    navigate(glossaryHref(id))
+  }, [])
+
   return (
     <div style={shellStyle}>
       <header style={headerStyle}>
@@ -158,6 +167,7 @@ export function Shell() {
                   tab={tab}
                   search={search}
                   pathname={route.kind === 'unknown' ? route.pathname : null}
+                  onGlossary={onGlossary}
                 />
               </>
             )}
@@ -238,6 +248,8 @@ interface TabBodyProps {
   readonly search: string
   /** The unknown route's own pathname, when the route was not a market URL at all. */
   readonly pathname: string | null
+  /** The app's one glossary callback, forwarded to every tab so no "?" carries a dead link. */
+  readonly onGlossary: (id: ExplanationId) => void
 }
 
 /**
@@ -256,7 +268,7 @@ interface TabBodyProps {
  * `router.ts`'s `pathOf`: one `return` per case, so `noFallthroughCasesInSwitch` is satisfied and
  * the compiler is what proves every tab is routed.
  */
-function TabBody({ market, tab, search, pathname }: TabBodyProps) {
+function TabBody({ market, tab, search, pathname, onGlossary }: TabBodyProps) {
   if (market === null) {
     return (
       <p role="alert" style={alertStyle}>
@@ -273,17 +285,18 @@ function TabBody({ market, tab, search, pathname }: TabBodyProps) {
   }
   switch (tab) {
     case 'overview':
-      return <OverviewTab market={market} search={search} />
+      return <OverviewTab market={market} search={search} onGlossary={onGlossary} />
     case 'peaks':
-      return <PeaksTab market={market} search={search} />
+      return <PeaksTab market={market} search={search} onGlossary={onGlossary} />
     case 'statistics':
-      return <StatisticsTab market={market} search={search} />
+      return <StatisticsTab market={market} search={search} onGlossary={onGlossary} />
     case 'backtest':
-      return <BacktestTab market={market} search={search} />
+      return <BacktestTab market={market} search={search} onGlossary={onGlossary} />
     case 'data-quality':
       // No `search`: this tab owns no view, reads no query string and must not strip one — the
-      // `replace` a chart tab writes and a return to it restores is that tab's business.
-      return <DataQualityTab market={market} />
+      // `replace` a chart tab writes and a return to it restores is that tab's business. It does
+      // take `onGlossary`, because its flag table carries the only `flag:` popovers in the app.
+      return <DataQualityTab market={market} onGlossary={onGlossary} />
   }
 }
 

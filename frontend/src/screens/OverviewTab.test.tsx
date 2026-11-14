@@ -113,7 +113,9 @@ function urlsFor(requests: readonly Request[], route: string): string[] {
 /** Render the tab at a route, so the URL write-back has a real location to compare against. */
 function renderTab(market: MarketRow = SP500, search = '') {
   window.history.replaceState(null, '', `/markets/${market.id}/overview${search}`)
-  return render(<OverviewTab market={market} search={search} />)
+  const onGlossary = vi.fn()
+  const utils = render(<OverviewTab market={market} search={search} onGlossary={onGlossary} />)
+  return { ...utils, onGlossary }
 }
 
 /**
@@ -333,6 +335,20 @@ describe('the headline statistics', () => {
 })
 
 describe('every control changes what is asked for, drawn or read out', () => {
+  it('hands the glossary id back through the prop it was given', async () => {
+    stubApi()
+    const { onGlossary } = renderTab()
+    await chart()
+
+    // The link has no target of the tab's own: `Explain` decides, and `Shell` navigates. This is the
+    // seam milestone 7 replaced the no-op with, asserted at the call site that owns the prop.
+    expect(onGlossary).not.toHaveBeenCalled()
+    fireEvent.click(screen.getByRole('button', { name: `Explain ${explanationFor('stat:cagr').title}` }))
+    fireEvent.click(screen.getByRole('button', { name: 'Open in glossary' }))
+    expect(onGlossary).toHaveBeenCalledTimes(1)
+    expect(onGlossary).toHaveBeenCalledWith('stat:cagr')
+  })
+
   it('moves the window when a date picker does', async () => {
     const requests = stubApi()
     renderTab()

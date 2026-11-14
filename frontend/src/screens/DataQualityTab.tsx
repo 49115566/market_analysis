@@ -39,7 +39,7 @@
 // The strings a reader has to trust are exported constants, so the tests assert the component's own
 // words rather than a copy of them, as `ROLLING_CAPTION` and `YIELD_NO_PACE` already do.
 
-import { useCallback, type CSSProperties } from 'react'
+import type { CSSProperties } from 'react'
 
 import { FLAGS, type Flag, type MarketRow, type SeriesHealthRow } from '../api/types'
 import { Explain } from '../components/Explain'
@@ -231,6 +231,11 @@ export function flagRows(market: MarketRow): readonly FlagRow[] {
 export interface DataQualityTabProps {
   /** The market's row from `/api/markets` — the whole payload this tab reads. */
   readonly market: MarketRow
+  /**
+   * Where an explanation's glossary link goes. Required, following `Explain`'s own decision 4: no
+   * shipped popover may carry a dead link, so a call site that wants none has to say so out loud.
+   */
+  readonly onGlossary: (id: ExplanationId) => void
 }
 
 /**
@@ -240,11 +245,7 @@ export interface DataQualityTabProps {
  * landed gets the honest absence and the registry's own facts instead of the first panel, and keeps
  * the second, because that is where `unverified` and `all_sources_failed` live.
  */
-export function DataQualityTab({ market }: DataQualityTabProps) {
-  // The phase-8 seam: the glossary *page* does not exist yet, so the link is a documented no-op —
-  // the same one-line seam the other four tabs pass to `Explain`.
-  const onGlossary = useCallback((_id: ExplanationId) => {}, [])
-
+export function DataQualityTab({ market, onGlossary }: DataQualityTabProps) {
   const health = market.health
   const flags = flagRows(market)
   const facts = health === null ? registryFacts(market) : recordFacts(health)
