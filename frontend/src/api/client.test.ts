@@ -23,6 +23,26 @@
 //                        POST /api/markets/sp500/backtest, default view, body
 //                        {"mode":"lump_sum","lump_sum_date":"2015-01-02"}      (24 833 points)
 //   peaks_sp500.json     GET /api/markets/sp500/peaks                       (default view, 99 rows)
+//   compare_sp500_gold_dax.json
+//                        GET /api/compare?markets=sp500,gold,dax              (default view)
+//   settings_keys.json   GET /api/settings/keys, after one dummy FRED key was added
+//
+// The two phase-8 recordings are the newest of the set and each has a provenance detail worth
+// stating, because neither is reproducible from the file alone:
+//
+// * **The compare recording is the default view**, so its `view` echo round-trips to `''` like the
+//   pace/peaks/backtest recordings and the round-trip assertion in "the fixtures are the contract"
+//   stays meaningful. It carries each market's own dates and not an inner join, which is why the
+//   three curves are 24 833 / 6 575 / 9 830 points while `paired_count` is 5 593. It is written
+//   **compact** (`json.dumps(..., separators=(',', ':'))`, as the two backtests are) because at
+//   ~1.2 MB with `indent=2` it would be twice that for no reader's benefit.
+// * **`settings_keys.json` is the masked *list* route, not the single row the add route answers.**
+//   That is the payload milestone 8's screen renders, and one recorded row proves the "mask, never a
+//   key" claim end to end. Recording it needs a **migrated** scratch database: a key write against a
+//   database with no `provider_key` table is a 409 naming `make ingest`, so the scratch database
+//   came from `make offline-ingest` first. The stored dummy key's last four characters are `abcd`
+//   because `mask_key` reveals exactly those, and `used_by: []` because no committed registry entry
+//   lists `fred` in its priority.
 //
 // The three backtest/peaks recordings are read by every later milestone's tests, so their provenance
 // is stated with more than a route:
@@ -53,7 +73,27 @@ import { fileURLToPath } from 'node:url'
 
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
-import { backtest, episodes, markets, pace, peaks, series, settings, stats, toQuery } from './client'
+import {
+  addKey,
+  addMarket,
+  backtest,
+  compare,
+  episodes,
+  markets,
+  pace,
+  peaks,
+  putBacktestDefaults,
+  putThresholds,
+  refresh,
+  refreshSnapshot,
+  removeKey,
+  resetThresholds,
+  series,
+  settings,
+  stats,
+  testKey,
+  toQuery,
+} from './client'
 import {
   BACKTEST_MODES,
   DEFAULT_VIEW,
@@ -63,18 +103,27 @@ import {
   RULE_THRESHOLD_NAMES,
   URGENCY_BANDS,
   VIEW_FIELDS,
+  type BacktestDefaultsOut,
   type BacktestRequestIn,
   type BacktestResponse,
+  type CompareResponse,
+  type KeyTestOut,
+  type MarketAddedOut,
   type PeaksResponse,
+  type RefreshSnapshotOut,
+  type ThresholdsResetOut,
+  type ThresholdsWrittenOut,
   type ViewState,
 } from './types'
 import backtestContributionsFixture from './__fixtures__/backtest_contributions_sp500.json'
 import backtestLumpSumFixture from './__fixtures__/backtest_lump_sum_sp500.json'
+import compareFixture from './__fixtures__/compare_sp500_gold_dax.json'
 import episodesFixture from './__fixtures__/episodes_sp500.json'
 import marketsFixture from './__fixtures__/markets.json'
 import paceFixture from './__fixtures__/pace_sp500.json'
 import peaksFixture from './__fixtures__/peaks_sp500.json'
 import seriesFixture from './__fixtures__/series_sp500.json'
+import settingsKeysFixture from './__fixtures__/settings_keys.json'
 import settingsFixture from './__fixtures__/settings.json'
 import statsFixture from './__fixtures__/stats_sp500.json'
 import viewContract from './__fixtures__/view_contract.json'
@@ -92,6 +141,17 @@ const LUMP_SUM = backtestLumpSumFixture as unknown as BacktestResponse
 const PEAKS = peaksFixture as unknown as PeaksResponse
 /** The series recording, which the peaks payload must agree with (see the cross-fixture pin). */
 const SERIES = seriesFixture as unknown as { dates: readonly string[]; values: readonly (number | null)[] }
+/** The compare recording: three markets, so `tsc` must not infer 40 000 literal points from it. */
+const COMPARE = compareFixture as unknown as CompareResponse
+/** The masked key list, which has one row because one dummy key was added. */
+const KEYS_LIST = settingsKeysFixture as unknown as {
+  readonly keys: readonly {
+    readonly provider: string
+    readonly mask: string
+    readonly added_at: string
+    readonly used_by: readonly string[]
+  }[]
+}
 
 afterEach(() => {
   vi.unstubAllGlobals()
@@ -152,6 +212,24 @@ function stubRecordingFetch(body: unknown, status = 200): Call[] {
         headers: { 'Content-Type': 'application/json' },
       }),
     )
+  })
+  return calls
+}
+
+/**
+ * Replace `fetch` with a stub answering **204 and no body**, and return every call it saw.
+ *
+ * `new Response(JSON.stringify({}), { status: 204 })` **throws** on this Node:
+ * `TypeError: Response constructor: Invalid response status code 204` — a 204 carries no body by
+ * definition and the constructor enforces it. So the stub must pass `null`. That is the first of the
+ * two traps the 204 branch exists for: the second is that `response.json()` on the same empty body
+ * rejects, which is the failure a parser without an explicit branch reports as `unexpected`.
+ */
+function stubEmptyFetch(): Call[] {
+  const calls: Call[] = []
+  vi.stubGlobal('fetch', (input: RequestInfo | URL, init?: RequestInit) => {
+    calls.push({ url: String(input), init })
+    return Promise.resolve(new Response(null, { status: 204 }))
   })
   return calls
 }
@@ -560,6 +638,261 @@ describe('the one write path', () => {
   })
 })
 
+describe('the write shape widened to PUT and DELETE, and the 204 it must survive', () => {
+  it('sends DELETE with no Content-Type, and resolves a 204 as an empty success', async () => {
+    // The assertion that only passes because `request` has an explicit 204 branch: the same stub's
+    // `json()` rejects on the empty body, so a parser without the branch answers `unexpected`.
+    const calls = stubEmptyFetch()
+    const result = await removeKey('fred')
+
+    expect(calls.map((call) => call.url)).toEqual(['/api/settings/keys/fred'])
+    expect(calls[0]?.init).toEqual({ method: 'DELETE', headers: { Accept: 'application/json' } })
+    // No body: a DELETE that advertised `{}` would be a request the server did not ask for.
+    expect(calls[0]?.init?.body).toBeUndefined()
+    expect(result.ok).toBe(true)
+    if (!result.ok) return
+    expect(result.data).toBeNull()
+  })
+
+  it('keeps a DELETE answering 404 as the server’s own refusal', async () => {
+    const sentence = "there is no stored key for 'fred' to remove"
+    stubFetch({ detail: sentence }, 404)
+    const result = await removeKey('fred')
+
+    expect(result.ok).toBe(false)
+    if (result.ok) return
+    expect(result.error).toEqual({
+      kind: 'refusal',
+      status: 404,
+      message: sentence,
+      problems: [],
+    })
+  })
+
+  it('serialises exactly the body a PUT was given, and nothing else', async () => {
+    const calls = stubRecordingFetch({
+      written: 1,
+      backtest: settingsFixture.backtest,
+    } as unknown as BacktestDefaultsOut)
+    await putBacktestDefaults({ fee_rate: 0.0015 })
+
+    expect(calls[0]?.url).toBe('/api/settings/backtest')
+    expect(calls[0]?.init?.method).toBe('PUT')
+    expect(calls[0]?.init?.body).toBe(JSON.stringify({ fee_rate: 0.0015 }))
+    expect(JSON.parse(String(calls[0]?.init?.body))).toEqual({ fee_rate: 0.0015 })
+  })
+
+  it('sends no body and no Content-Type on the bodyless POST', async () => {
+    // `testKey` is why the widening is not only about DELETE: `{method: 'POST'}` with `body` absent
+    // has to be a legal shape, and the provider is in the path rather than the body.
+    const calls = stubRecordingFetch({
+      provider: 'fred',
+      ok: false,
+      message: 'the provider rejected the key',
+    } satisfies KeyTestOut)
+    const result = await testKey('fred')
+
+    expect(calls[0]?.url).toBe('/api/settings/keys/fred/test')
+    expect(calls[0]?.init).toEqual({ method: 'POST', headers: { Accept: 'application/json' } })
+    expect(calls[0]?.init?.body).toBeUndefined()
+    // A rejected key is a *successful* test with `ok: false`, not a failure of the request.
+    expect(result.ok).toBe(true)
+    if (!result.ok) return
+    expect(result.data.ok).toBe(false)
+    expect(result.data.message).toBe('the provider rejected the key')
+  })
+})
+
+describe('the compare and refresh routes', () => {
+  it('puts markets=a,b,c on the query beside the view’s own fields', async () => {
+    const urls = stubFetch(compareFixture)
+    await compare(['sp500', 'gold', 'dax'], DEFAULT_VIEW)
+    await compare(['sp500', 'gold'], FULL_VIEW)
+
+    expect(urls).toEqual([
+      '/api/compare?markets=sp500,gold,dax',
+      `/api/compare?${toQuery(FULL_VIEW)}&markets=sp500,gold`,
+    ])
+  })
+
+  it('percent-encodes each slug and leaves the separators literal', async () => {
+    // A list handed to `URLSearchParams.set` would arrive as `markets=a%2Fb%2Cc`: the server would
+    // still split it, so only an assertion on the URL catches the difference.
+    const urls = stubFetch(compareFixture)
+    await compare(['a/b', 'c d'], DEFAULT_VIEW)
+
+    expect(urls).toEqual(['/api/compare?markets=a%2Fb,c%20d'])
+  })
+
+  it('posts to /api/refresh with an empty body, because the route requires one', async () => {
+    const calls = stubRecordingFetch({ run_id: 7, status: 'running' })
+    await refresh()
+
+    expect(calls[0]?.url).toBe('/api/refresh')
+    expect(calls[0]?.init?.method).toBe('POST')
+    // `RefreshIn` has no default on the route, so a bodyless POST would be a 422; `{}` is the call.
+    expect(calls[0]?.init?.body).toBe('{}')
+  })
+
+  it('sends the terms a caller named, and only those', async () => {
+    const calls = stubRecordingFetch({ run_id: 8, status: 'running' })
+    await refresh({ only: 'sp500', full: true })
+
+    expect(calls[0]?.init?.body).toBe(JSON.stringify({ only: 'sp500', full: true }))
+  })
+
+  it('gets one run’s snapshot by its id, as a plain read', async () => {
+    const calls = stubRecordingFetch({
+      run_id: 7,
+      status: 'running',
+      mode: 'incremental',
+    } satisfies Pick<RefreshSnapshotOut, 'run_id' | 'status' | 'mode'>)
+    await refreshSnapshot(7)
+
+    expect(calls[0]?.url).toBe('/api/refresh/7')
+    expect(calls[0]?.init).toEqual({ headers: { Accept: 'application/json' } })
+  })
+})
+
+describe('each settings write hits its own method and path', () => {
+  it('addMarket posts the entry to /api/markets', async () => {
+    const calls = stubRecordingFetch({
+      market: marketsFixture.markets[0],
+      run_id: 9,
+      status: 'running',
+    } as unknown as MarketAddedOut)
+    const entry = {
+      id: 'xyzzy',
+      name: 'Xyzzy Corp',
+      asset_class: 'equity',
+      currency: 'USD',
+      symbols: { yahoo: 'XYZ' },
+      note: 'a test ticker that no source will answer for',
+    }
+    await addMarket(entry)
+
+    expect(calls[0]?.url).toBe('/api/markets')
+    expect(calls[0]?.init?.method).toBe('POST')
+    expect(JSON.parse(String(calls[0]?.init?.body))).toEqual(entry)
+  })
+
+  it('addKey posts the provider and the key to /api/settings/keys', async () => {
+    const calls = stubRecordingFetch(settingsKeysFixture.keys[0])
+    await addKey({ provider: 'fred', api_key: 'demo-not-a-real-key-abcd' })
+
+    expect(calls[0]?.url).toBe('/api/settings/keys')
+    expect(calls[0]?.init?.method).toBe('POST')
+    // The key travels in the **body** only: a query parameter would land in the access log.
+    expect(calls[0]?.url).not.toContain('demo-not-a-real-key')
+    expect(JSON.parse(String(calls[0]?.init?.body))).toEqual({
+      provider: 'fred',
+      api_key: 'demo-not-a-real-key-abcd',
+    })
+  })
+
+  it('putThresholds PUTs a {values} body and scopes the query only when named', async () => {
+    const written = {
+      market: null,
+      written: 1,
+      thresholds: settingsFixture.thresholds,
+    } as unknown as ThresholdsWrittenOut
+    const calls = stubRecordingFetch(written)
+    await putThresholds({ pace_drawdown: 0.2 })
+    await putThresholds({ pace_drawdown: 0.2 }, 'sp500')
+
+    expect(calls.map((call) => call.url)).toEqual([
+      '/api/settings/thresholds',
+      '/api/settings/thresholds?market=sp500',
+    ])
+    expect(calls[0]?.init?.method).toBe('PUT')
+    // The wire body is `{"values": …}` — the model's field, not the map on its own.
+    expect(JSON.parse(String(calls[0]?.init?.body))).toEqual({ values: { pace_drawdown: 0.2 } })
+  })
+
+  it('resetThresholds POSTs with no body at all, and the scope as a query', async () => {
+    const reset = {
+      market: null,
+      removed: 0,
+      thresholds: settingsFixture.thresholds,
+    } as unknown as ThresholdsResetOut
+    const calls = stubRecordingFetch(reset)
+    await resetThresholds()
+    await resetThresholds('sp500')
+
+    expect(calls.map((call) => call.url)).toEqual([
+      '/api/settings/thresholds/reset',
+      '/api/settings/thresholds/reset?market=sp500',
+    ])
+    // The route takes no body parameter, so `{}` for symmetry with `refresh` would be invented.
+    expect(calls[0]?.init).toEqual({ method: 'POST', headers: { Accept: 'application/json' } })
+  })
+
+  it('settings’ market scope keeps the existing spelling through the shared helper', async () => {
+    const urls = stubFetch(settingsFixture)
+    await settings({ market: 'sp500' })
+    await settings({})
+
+    expect(urls).toEqual(['/api/settings?market=sp500', '/api/settings'])
+  })
+})
+
+describe('the add flow’s 422 keeps every problem, verbatim', () => {
+  it('reports both validator sentences with the field each is about', async () => {
+    // Recorded from `POST /api/markets` against the offline database: `_problem` renders one
+    // `entry_problems` sentence as `{type: 'value_error.entry', loc: ['body', <field>], msg}` so the
+    // add panel needs no second parser — `loc` names `body` and then the field, exactly as a
+    // pydantic body failure does.
+    stubFetch(
+      {
+        detail: [
+          {
+            type: 'value_error.entry',
+            loc: ['body', 'id'],
+            msg:
+              "'Not A Slug' is not lowercase snake_case (it is a table key, a column name and " +
+              'later a URL path)',
+          },
+          {
+            type: 'value_error.entry',
+            loc: ['body', 'note'],
+            msg:
+              "series (Not A Slug).note: 'equity' is no longer than the name; it must say why " +
+              'this market is a reliable long-term one, not repeat what it is called',
+          },
+        ],
+      },
+      422,
+    )
+    const result = await addMarket({
+      id: 'Not A Slug',
+      name: 'Same Name',
+      asset_class: 'equity',
+      currency: 'USD',
+      symbols: { yahoo: 'XYZ' },
+      note: 'equity',
+    })
+
+    expect(result.ok).toBe(false)
+    if (result.ok) return
+    expect(result.error.kind).toBe('refusal')
+    if (result.error.kind !== 'refusal') return
+    // Every problem, not the first: a person fixing a slug should not resubmit to find the second.
+    expect(result.error.problems.length).toBeGreaterThan(1)
+    // `field` is about a *query* parameter, so a body locator leaves it null — the panel reads `loc`.
+    for (const problem of result.error.problems) {
+      expect(problem.type).toBe('value_error.entry')
+      expect(problem.field).toBeNull()
+    }
+    expect(result.error.problems[0]?.loc).toEqual(['body', 'id'])
+    expect(result.error.problems[1]?.loc).toEqual(['body', 'note'])
+    // The sentences are the registry's own, rendered verbatim rather than paraphrased.
+    expect(result.error.problems[0]?.msg).toContain('is not lowercase snake_case')
+    expect(result.error.problems[1]?.msg).toContain('is no longer than the name')
+    expect(result.error.message).toContain('is not lowercase snake_case')
+    expect(result.error.message).toContain('is no longer than the name')
+  })
+})
+
 describe('a body refusal arrives through the same parser a query refusal does', () => {
   it('carries a 422 string detail verbatim — the analysis layer’s own sentence', async () => {
     // The sentence `BacktestAssumptions` really answers, recorded from the offline ingest:
@@ -782,6 +1115,9 @@ describe('the fixtures are the contract', () => {
     ['backtest_contributions_sp500.json', backtestContributionsFixture, ''],
     ['backtest_lump_sum_sp500.json', backtestLumpSumFixture, ''],
     ['peaks_sp500.json', peaksFixture, ''],
+    // `markets=` is a selector rather than a view field, exactly as `both=true` is, so the echoed
+    // view is the default one and the market list is deliberately not reproduced here.
+    ['compare_sp500_gold_dax.json', compareFixture, ''],
   ])('%s echoes a view that round-trips to the query that fetched it', (_name, fixture, query) => {
     const view = viewOf(fixture)
 
@@ -800,6 +1136,140 @@ describe('the fixtures are the contract', () => {
 
   it('records the 21 thresholds under the names the client knows', () => {
     expectSameMembers(Object.keys(settingsFixture.thresholds.values), RULE_THRESHOLD_NAMES)
+  })
+})
+
+describe('the compare recording is internally consistent', () => {
+  it('carries one overlay curve per market, in the resolved request order', () => {
+    // `markets` is the resolved request order after de-duplication, and the overlay is built from
+    // it, so the two lists agreeing is what lets a screen colour a curve by position.
+    expect(COMPARE.overlay).toHaveLength(COMPARE.markets.length)
+    expect(COMPARE.overlay.map((curve) => curve.series_id)).toEqual([...COMPARE.markets])
+    expect(COMPARE.markets).toEqual(['sp500', 'gold', 'dax'])
+
+    // Each curve keeps **its own** dates (plan D6), so the three are different lengths — the inner
+    // join is the matrix's job. A curve is strictly ascending and its two axes agree, the invariant
+    // `OverlayCurveOut._check_curve` enforces on the wire.
+    for (const curve of COMPARE.overlay) {
+      expect(curve.dates).toHaveLength(curve.values.length)
+      expect(curve.dates.length).toBeGreaterThan(0)
+      for (let position = 1; position < curve.dates.length; position += 1) {
+        const earlier = curve.dates[position - 1] ?? ''
+        const later = curve.dates[position] ?? ''
+        if (!(earlier < later)) throw new Error(`dates not strictly ascending at ${position}`)
+      }
+    }
+  })
+
+  it('carries a square matrix that is symmetric by identity, with a diagonal of exactly 1', () => {
+    // Identity, not near-equality: the backend refuses a matrix whose two readings of one pair
+    // disagree (`matrix.equals(matrix.T)`), so `toBe` states the route's own rule.
+    const { series: labels, cells } = COMPARE.correlation
+    expect(cells).toHaveLength(labels.length)
+    expect(labels).toEqual([...COMPARE.markets])
+
+    for (const [rowIndex, row] of cells.entries()) {
+      expect(row).toHaveLength(labels.length)
+      for (const [columnIndex, cell] of row.entries()) {
+        expect(cell).toBe(cells[columnIndex]?.[rowIndex])
+      }
+      // A series correlated with itself is exactly 1 — the payload's own claim about a measurable
+      // series, and `null` only for a constant one, which none of these three is.
+      expect(cells[rowIndex]?.[rowIndex]).toBe(1)
+    }
+  })
+
+  it('reports an unmeasurable cell as null, never as 0', () => {
+    // `0.0` reads as "uncorrelated", which is a different and confident claim; `FiniteFloat` maps
+    // the analysis layer's NaN to `null` for exactly this reason.
+    for (const row of COMPARE.correlation.cells) {
+      for (const cell of row) {
+        if (cell === null) continue
+        expect(typeof cell).toBe('number')
+      }
+    }
+    // And the claim is not vacuous for *this* recording: all three pairs are measurable.
+    const measured = COMPARE.correlation.cells.flat().filter((cell) => cell !== null)
+    expect(measured.length).toBe(9)
+  })
+
+  it('reports a paired count that is positive and no larger than the shortest curve', () => {
+    // The honesty number of plan D6: the matrix saw the inner join, the overlay did not.
+    const shortest = Math.min(...COMPARE.overlay.map((curve) => curve.dates.length))
+    expect(COMPARE.correlation.paired_count).toBeGreaterThan(0)
+    expect(COMPARE.correlation.paired_count).toBeLessThanOrEqual(shortest)
+    // And it is smaller than the longest, which is what stops the matrix being read as if it had
+    // seen every bar of the longest series.
+    const longest = Math.max(...COMPARE.overlay.map((curve) => curve.dates.length))
+    expect(COMPARE.correlation.paired_count).toBeLessThan(longest)
+    // Both warning tuples are present and each names a series, because every series paid for the
+    // join: the count alone would not say which one was clipped.
+    expect(COMPARE.correlation.overlap_warnings.length).toBe(COMPARE.markets.length)
+    for (const warning of COMPARE.correlation.overlap_warnings) {
+      expect(COMPARE.markets.some((market) => warning.startsWith(`${market}:`))).toBe(true)
+    }
+  })
+
+  it('places every timeline entry under a market in the request, inside the axis', () => {
+    // A timeline deliberately does not inner-join, so an entry's dates are its own market's — which
+    // is only meaningful if the entry names a market the request asked for.
+    const { start, end, entries } = COMPARE.timeline
+    expect(entries.length).toBeGreaterThan(0)
+    for (const entry of entries) {
+      expect(COMPARE.markets).toContain(entry.series_id)
+      if (start !== null) expect(start <= entry.episode.peak_date).toBe(true)
+      if (end !== null) expect(entry.episode.peak_date <= end).toBe(true)
+      // An episode's own order is `peak → trough → recovery`, the invariant every payload carries.
+      expect(entry.episode.peak_date < entry.episode.trough_date).toBe(true)
+    }
+    // Ascending by peak date, which is the order the payload promises.
+    for (let position = 1; position < entries.length; position += 1) {
+      const earlier = entries[position - 1]?.episode.peak_date ?? ''
+      const later = entries[position]?.episode.peak_date ?? ''
+      expect(earlier <= later).toBe(true)
+    }
+    // The axis is the **union** of the markets' spans, not the intersection: gold starts in 2000 and
+    // the S&P's 1929 is still on this axis.
+    expect(start).not.toBeNull()
+    expect(end).not.toBeNull()
+    expect(start !== null && start <= '2000-08-29').toBe(true)
+  })
+})
+
+describe('the masked key recording never carries a key', () => {
+  it('is the list route’s payload, with one row for the one dummy key', () => {
+    expect(Object.keys(settingsKeysFixture)).toEqual(['keys'])
+    expect(KEYS_LIST.keys).toHaveLength(1)
+    expect(KEYS_LIST.keys[0]?.provider).toBe('fred')
+  })
+
+  it('gives each row exactly the four fields of the masked model, and no fifth', () => {
+    // Derived from the recorded object rather than a hand-written list: a field the wire grew would
+    // be a field this test has never heard of, which is the point of asserting on the data.
+    const row = KEYS_LIST.keys[0]
+    expect(row).toBeDefined()
+    if (row === undefined) return
+    expect(KEYS_LIST.keys).toHaveLength(1)
+    expectSameMembers(Object.keys(row), ['provider', 'mask', 'added_at', 'used_by'])
+    // No field name suggests a secret, and no value is long enough to be one: the mask is 8 chars.
+    for (const name of Object.keys(row)) {
+      expect(name.toLowerCase()).not.toContain('key')
+      expect(name.toLowerCase()).not.toContain('api')
+      expect(name.toLowerCase()).not.toContain('secret')
+    }
+  })
+
+  it('masks the key with bullets and a four-character tail, never the value', () => {
+    // `mask_key` shows the last four characters of a key of twelve or more, and nothing below that.
+    // The recording's tail is `abcd` because the dummy key's was chosen to make that visible.
+    const mask = KEYS_LIST.keys[0]?.mask ?? ''
+    expect(mask.startsWith('••••')).toBe(true)
+    expect(mask).toBe('••••abcd')
+    // `used_by` is empty because no committed registry entry lists `fred` in its priority — the
+    // honest answer plan R11 asks for rather than an implied benefit.
+    expect(KEYS_LIST.keys[0]?.used_by).toEqual([])
+    // `added_at` is a timestamp with an explicit offset, so a reader never guesses the zone.
+    expect(KEYS_LIST.keys[0]?.added_at).toMatch(/^\d{4}-\d{2}-\d{2}T.*(Z|[+-]\d{2}:\d{2})$/)
   })
 })
 

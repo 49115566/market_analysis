@@ -1,7 +1,7 @@
 // The one place the browser talks to the API.
 //
-// Eight functions, one per route the shell reads, and one internal `request` that every one of them
-// goes through. The rules this module exists to enforce:
+// Eighteen functions, one or more per route the shell reads and writes, and one internal `request`
+// that every one of them goes through. The rules this module exists to enforce:
 //
 // 1. **Nothing outside this file calls `fetch`.** A screen that reached for the network itself
 //    would build its own URL and its own error handling, and the two would drift from these.
@@ -12,10 +12,15 @@
 //    that differs from the default says so in exactly the parameters that differ. The predicate is
 //    equality-with-default, never truthiness: `crash_threshold: 0` and `moving_average: 0` are
 //    values a person can pick, and `volatility_k: 1.5` is the default that must not be sent.
-// 4. **One fetch path, with or without a body.** The backtest is the only `POST`, and it goes
-//    through the same `request` as the seven `GET`s so its refusals reach the same parser: a 422
-//    about a body field must render as the server's own sentence exactly as a 422 about a query
-//    parameter does. A second `fetch` call for one route is the drift clause 1 exists to prevent.
+// 4. **One fetch path, with or without a body.** Eleven reads and seven writes go through the same
+//    `request`, so a 409 about a market and a 422 about a body field reach the same parser: a
+//    refusal must render as the server's own sentence exactly as a refusal about a query parameter
+//    does. A second `fetch` call for one route is the drift clause 1 exists to prevent.
+// 5. **A write is one of three methods and its body is optional.** `JsonWrite` carries
+//    `POST`/`PUT`/`DELETE` and a body only when the route takes one, so `DELETE /api/settings/keys/
+//    {provider}` and the bodyless `POST /api/settings/keys/{provider}/test` are the same shape a
+//    `PUT /api/settings/thresholds` is, minus the body — and a 204 is a *successful empty answer*
+//    rather than a parse failure, because `response.json()` rejects on an empty body.
 //
 // URLs are relative (`/api/...`) because `vite.config.ts` proxies `/api` to the backend in dev and
 // the built shell is served by the same process in production. There is no base URL to configure.
@@ -26,15 +31,29 @@ import {
   type ApiFailure,
   type ApiProblem,
   type ApiResult,
+  type BacktestDefaultsIn,
+  type BacktestDefaultsOut,
   type BacktestRequestIn,
   type BacktestResponse,
+  type CompareResponse,
   type EpisodesResponse,
+  type KeyIn,
+  type KeyTestOut,
+  type MarketAddedOut,
+  type MaskedKeyOut,
+  type MarketIn,
   type MarketsResponse,
   type PaceResponse,
   type PeaksResponse,
+  type RefreshRequestIn,
+  type RefreshSnapshotOut,
+  type RefreshStartedOut,
   type SeriesResponse,
   type SettingsResponse,
   type StatsResponse,
+  type ThresholdsIn,
+  type ThresholdsResetOut,
+  type ThresholdsWrittenOut,
   type ViewState,
 } from './types'
 
@@ -130,12 +149,14 @@ export function peaks(marketId: string, view: ViewState): Promise<ApiResult<Peak
 /**
  * `POST /api/markets/{id}/backtest` — one backtest's terms, its curves and the comparison.
  *
- * The only write in this module, and it goes through the same `request` as everything else. The
- * view still rides the **query string** (`post_backtest` takes it as a `Query()` model) while the
- * plan rides the body, so a backtest is `?basis=…` plus `{"mode": …}` rather than one or the other.
+ * It goes through the same `request` as everything else. The view still rides the **query string**
+ * (`post_backtest` takes it as a `Query()` model) while the plan rides the body, so a backtest is
+ * `?basis=…` plus `{"mode": …}` rather than one or the other.
  *
  * The parameter is named `body` rather than `request`: `request` is this module's fetch function,
- * and a parameter of that name would shadow it inside the one place that has to call it.
+ * and a parameter of that name would shadow it inside the one place that has to call it. Every
+ * write below takes the same name for the same reason — `refresh`'s milestone spelling is
+ * `refresh(request)`, which does not compile.
  *
  * Validation is the server's. A `lump_sum` body with no `lump_sum_date`, a non-zero `tax_rate` or a
  * `start` past the last observation answers a 422 whose sentence is meant to be rendered verbatim,
@@ -160,8 +181,197 @@ export function backtest(
  * global scope, which is the backend's own spelling of the same choice.
  */
 export function settings(options: SettingsOptions = {}): Promise<ApiResult<SettingsResponse>> {
-  const market = options.market === undefined ? '' : `market=${encodeURIComponent(options.market)}`
-  return request<SettingsResponse>('/settings', market)
+  return request<SettingsResponse>('/settings', marketQuery(options.market))
+}
+
+// --- The compare view: `GET /api/compare` ------------------------------------------------------
+
+/**
+ * `GET /api/compare` — the overlay, the correlation matrix and the crash timeline for one selection.
+ *
+ * `markets` is joined **by hand** rather than handed to `URLSearchParams.set`: a list passed as one
+ * value would be percent-encoded into `markets=a%2Cb%2Cc`. The server would still split it — its
+ * validator splits each element on commas — so the code would work while the route assertion
+ * (`markets=a,b,c`) failed. Each slug is encoded individually, so a slug with a space or a slash
+ * survives; the separator in the middle is a deliberate literal comma.
+ *
+ * The list is appended **after** the view's fields, matching how `episodes` appends `both=true`: the
+ * view's own order is `VIEW_FIELDS`, and anything that string-compares a URL (a test, a link) then
+ * has one stable order rather than two.
+ *
+ * The backend refuses a list of one with a 422, a yield or never-landed market with a 409 naming it,
+ * and an unknown slug with a 404 — the picker excludes those cases, so a hand-edited URL is what
+ * reaches the refusals.
+ */
+export function compare(
+  marketIds: readonly string[],
+  view: ViewState,
+): Promise<ApiResult<CompareResponse>> {
+  const joined = marketIds.map((marketId) => encodeURIComponent(marketId)).join(',')
+  const selection = `markets=${joined}`
+  return request<CompareResponse>('/compare', joinQuery(toQuery(view), selection))
+}
+
+// --- The add-market flow: `POST /api/markets`, and the health it reports -------------------------
+
+/**
+ * `POST /api/markets` — add one market, and hand its fetch to the refresh runner.
+ *
+ * Validation is the server's, through the registry's own `entry_problems`: a submission with several
+ * defects answers one 422 whose `detail` lists **every** problem, each with
+ * `type: 'value_error.entry'` and `loc: ['body', <field>]`. Nothing here refuses an entry before it
+ * is sent, and nothing here maps the problems — `request`'s parser already does, and the panel
+ * renders them beside their fields.
+ *
+ * The 201 does not wait for the fetch, so `market.health` is `null`; the caller polls
+ * `refreshSnapshot(add.run_id)` and only after that run closes does a ticker no source could answer
+ * for read `unverified` + `all_sources_failed`.
+ */
+export function addMarket(entry: MarketIn): Promise<ApiResult<MarketAddedOut>> {
+  return request<MarketAddedOut>('/markets', '', { method: 'POST', body: entry })
+}
+
+// --- Keys: the masked list's three writes, and nothing that returns a key -----------------------
+
+/**
+ * `POST /api/settings/keys` — store a provider key, answering the **masked** record only.
+ *
+ * A second add for one provider replaces the row, because the provider is the primary key; the
+ * response carries a mask and a timestamp and never any part of the key.
+ */
+export function addKey(body: KeyIn): Promise<ApiResult<MaskedKeyOut>> {
+  return request<MaskedKeyOut>('/settings/keys', '', { method: 'POST', body })
+}
+
+/**
+ * `POST /api/settings/keys/{provider}/test` — did the provider accept the stored key?
+ *
+ * The first **bodyless POST** in this module, and the reason `JsonWrite.body` is optional: the
+ * provider is in the path and there is no credential to send (the server reads the stored one), so
+ * the request carries no body and, because `initFor` keys `Content-Type` off the body rather than
+ * the method, no `Content-Type` either.
+ *
+ * A rejected key is a successful test with `ok: false` and the adapter's own sentence — not a 4xx —
+ * so the caller must render `message` rather than treat `ok: false` as a failure to fetch. A
+ * provider with no stored key is a 404 refusal instead.
+ */
+export function testKey(provider: string): Promise<ApiResult<KeyTestOut>> {
+  return request<KeyTestOut>(`/settings/keys/${encodeURIComponent(provider)}/test`, '', {
+    method: 'POST',
+  })
+}
+
+/**
+ * `DELETE /api/settings/keys/{provider}` — remove one stored key.
+ *
+ * Answers **204 with no body**, which is why `request` has an explicit 204 branch: `json()` on an
+ * empty body rejects, so a parser without that branch would turn every successful remove into a
+ * permanent "the response body was not JSON". The successful data is `null` — there is nothing to
+ * report beyond "it went".
+ *
+ * A second remove is a 404 with the server's own sentence, deliberately not an idempotent 204: a
+ * 204 twice would tell a screen its key was there when it had already been removed.
+ */
+export function removeKey(provider: string): Promise<ApiResult<null>> {
+  return request<null>(`/settings/keys/${encodeURIComponent(provider)}`, '', { method: 'DELETE' })
+}
+
+// --- The settings writes: thresholds and backtest defaults --------------------------------------
+
+/**
+ * `PUT /api/settings/thresholds` — store one or more rule thresholds, globally or for one market.
+ *
+ * A **partial** write: only the names a person changed. The values must already be numbers — the
+ * server's alias is a finite float under `strict=True`, so a string from a text input is a 422 and
+ * the parse belongs to the caller — and the body must not be `{}`, which is `min_length=1` and a 422
+ * on the same reasoning (an empty write is a form that lost its values).
+ *
+ * The answer carries the **re-read** resolved set, so a screen renders what the database holds
+ * rather than what it hoped it wrote. A refused weight total or a non-monotone band cut is a 422
+ * carrying the analysis layer's own sentence, and writes nothing.
+ */
+export function putThresholds(
+  values: ThresholdsIn['values'],
+  market?: string,
+): Promise<ApiResult<ThresholdsWrittenOut>> {
+  return request<ThresholdsWrittenOut>('/settings/thresholds', marketQuery(market), {
+    method: 'PUT',
+    body: { values },
+  })
+}
+
+/**
+ * `POST /api/settings/thresholds/reset` — delete stored overrides: every scope, or one market's.
+ *
+ * **No body at all**: the route takes only the `market` query parameter, so there is nothing to send
+ * and nothing to invent for symmetry with the threshold write. With no market every row goes and
+ * every threshold reads source `default`; with a market, only that market's rows go and it falls
+ * back to the **global** values. `removed: 0` with a 200 is a real answer — nothing was stored, so
+ * the request was already satisfied.
+ */
+export function resetThresholds(market?: string): Promise<ApiResult<ThresholdsResetOut>> {
+  return request<ThresholdsResetOut>('/settings/thresholds/reset', marketQuery(market), {
+    method: 'POST',
+  })
+}
+
+/**
+ * `PUT /api/settings/backtest` — store one or more backtest terms as a partial overlay.
+ *
+ * An absent term is left alone and a present one is applied over what is stored, so a stale screen
+ * cannot clobber a term it never showed. Every field is a number: the server's alias refuses `null`
+ * explicitly ("a backtest term has no null value") and an empty body is a 422, so neither is
+ * representable in `BacktestDefaultsIn` (`null`) or reachable without a caller sending `{}`.
+ *
+ * The answer is the **re-read** record, which is what the next run would start from, plus the count
+ * of terms the body named.
+ */
+export function putBacktestDefaults(
+  terms: BacktestDefaultsIn,
+): Promise<ApiResult<BacktestDefaultsOut>> {
+  return request<BacktestDefaultsOut>('/settings/backtest', '', { method: 'PUT', body: terms })
+}
+
+// --- The refresh trigger: start a run, then poll it ---------------------------------------------
+
+/**
+ * `POST /api/refresh` — start a refresh run and answer its id and status (202).
+ *
+ * The body defaults to `{}` because **a body is required** by the route: `start_refresh` declares
+ * `body: RefreshIn` with no default, so a bodyless `POST` is FastAPI's own 422. `{}` is the honest
+ * "refresh everything, with the process' settings" request.
+ *
+ * The parameter is named `body` rather than `request`: `request` is this module's fetch function,
+ * and the milestone's own `refresh(request)` spelling would not compile. That is the same deviation
+ * `backtest` documents.
+ *
+ * A run already in flight is a 409 in the route's own words ("a refresh is already running as run
+ * 7"). **Nothing in phase 8 calls this** — the add flow polls the `run_id` `addMarket` handed it,
+ * and no screen starts a manual refresh — so its only proof today is a route assertion.
+ */
+export function refresh(body: RefreshRequestIn = {}): Promise<ApiResult<RefreshStartedOut>> {
+  return request<RefreshStartedOut>('/refresh', '', { method: 'POST', body })
+}
+
+/**
+ * `GET /api/refresh/{run_id}` — one run's snapshot: counts, per-series rows, and its summary.
+ *
+ * This is what the add flow polls after `addMarket` answers a `run_id`. A run id the process never
+ * saw and the database never recorded is a 404 refusal.
+ */
+export function refreshSnapshot(runId: number): Promise<ApiResult<RefreshSnapshotOut>> {
+  return request<RefreshSnapshotOut>(`/refresh/${encodeURIComponent(String(runId))}`, '')
+}
+
+/**
+ * A market-scoping selector as a query fragment, so the `market=` spelling is written once.
+ *
+ * `settings`, `putThresholds` and `resetThresholds` all take the same optional scope, and the
+ * backend's own spelling of the global scope is the parameter's *absence* — so an unnamed market
+ * must produce no `market=` at all rather than `market=` with an empty value.
+ */
+function marketQuery(market: string | undefined): string {
+  return market === undefined ? '' : `market=${encodeURIComponent(market)}`
 }
 
 /** Join the non-empty pieces of a query string, so no caller has to think about the `&`. */
@@ -172,15 +382,20 @@ function joinQuery(first: string, second: string): string {
 }
 
 /**
- * A write: the only non-GET shape this module will send.
+ * A write: one of three methods, and a body only when the route takes one.
  *
  * Modelled as a discriminated shape rather than a loose `{method?, body?}` bag so that "GET with a
  * body" is unrepresentable — `fetch` rejects that combination outright, and a bag would let a caller
  * write it and fail at runtime instead. `undefined` in `request`'s third position means GET.
+ *
+ * `body` is optional because two routes are writes with no body at all:
+ * `POST /api/settings/keys/{provider}/test` (the provider is in the path) and
+ * `DELETE /api/settings/keys/{provider}`. Sending `{}` on their behalf would advertise a JSON body
+ * they do not have, and `Content-Type` follows the body rather than the method (`initFor`).
  */
-interface JsonPost {
-  readonly method: 'POST'
-  readonly body: unknown
+interface JsonWrite {
+  readonly method: 'POST' | 'PUT' | 'DELETE'
+  readonly body?: unknown
 }
 
 /**
@@ -190,18 +405,25 @@ interface JsonPost {
  * 404/409/422 is a `refusal` (the server's sentence is the payload worth rendering), and every
  * other non-2xx — or a 2xx whose body is not JSON — is `unexpected`.
  *
- * `post` absent is a GET, and a GET carries no `Content-Type`: only a request with a body has one,
+ * `write` absent is a GET, and a GET carries no `Content-Type`: only a request with a body has one,
  * and the body is serialised in this one place so there is no second JSON encoder to drift.
+ *
+ * **A 204 is a successful empty answer, and the branch is not cosmetic.**
+ * `DELETE /api/settings/keys/{provider}` answers 204 with an empty body, and `response.json()` on an
+ * empty body *rejects* (`SyntaxError: Unexpected end of JSON input`) — so without the branch every
+ * remove would be a permanent `unexpected`. `data` is `null` cast to `T`; `removeKey` is its only
+ * caller and it resolves to `ApiResult<null>`, which is what makes the cast honest rather than a
+ * hole in the type.
  */
 async function request<T>(
   path: string,
   query: string,
-  post?: JsonPost,
+  write?: JsonWrite,
 ): Promise<ApiResult<T>> {
   const url = query === '' ? `${API_PREFIX}${path}` : `${API_PREFIX}${path}?${query}`
   let response: Response
   try {
-    response = await fetch(url, initFor(post))
+    response = await fetch(url, initFor(write))
   } catch (error) {
     // `fetch` rejects only when the request never completed: DNS, offline, a refused connection.
     return {
@@ -218,6 +440,10 @@ async function request<T>(
   }
   if (!response.ok) {
     return { ok: false, error: await unexpected(response) }
+  }
+  if (response.status === 204) {
+    // No body by definition, so nothing to parse and nothing `json()` would accept: see above.
+    return { ok: true, data: null as unknown as T }
   }
 
   try {
@@ -237,17 +463,22 @@ async function request<T>(
 }
 
 /**
- * The `fetch` init for one call: a bare `Accept` read, or a JSON post.
+ * The `fetch` init for one call: a bare `Accept` read, or a write with or without a body.
  *
- * `Content-Type` is added **only** with a body — a GET carrying one is meaningless — and the body
- * is serialised here, the single place this module encodes JSON for the wire.
+ * `Content-Type` is added **only when there is a body** (`body !== undefined`), not merely when the
+ * method is a write: a bodyless `POST` (the key test) and a `DELETE` would otherwise advertise a
+ * JSON body they do not send, and the request would be a different request than it says it is.
+ * The body is serialised here, the single place this module encodes JSON for the wire.
  */
-function initFor(post: JsonPost | undefined): RequestInit {
-  if (post === undefined) return { headers: { Accept: 'application/json' } }
+function initFor(write: JsonWrite | undefined): RequestInit {
+  if (write === undefined) return { headers: { Accept: 'application/json' } }
+  if (write.body === undefined) {
+    return { method: write.method, headers: { Accept: 'application/json' } }
+  }
   return {
-    method: post.method,
+    method: write.method,
     headers: { Accept: 'application/json', 'Content-Type': 'application/json' },
-    body: JSON.stringify(post.body),
+    body: JSON.stringify(write.body),
   }
 }
 
