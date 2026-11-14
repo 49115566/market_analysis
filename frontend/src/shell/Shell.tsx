@@ -146,7 +146,7 @@ export function Shell() {
 
       <main style={mainStyle}>
         {route.kind === 'page' ? (
-          <PagePane page={route.page} />
+          <PagePane page={route.page} search={route.search} onGlossary={onGlossary} />
         ) : (
           <>
             {marketsState.status === 'loading' && (
@@ -225,19 +225,32 @@ function PageNav({ current }: { readonly current: PageId | null }) {
  *
  * A `switch` rather than a table, for the reason `TabBody`'s docstring gives: one `return` per case
  * satisfies `noFallthroughCasesInSwitch`, and the compiler — not a test — is what proves every page
- * in `PAGES` is routed. Each component takes no props in this milestone; the page route's `search`
- * is passed to nothing on purpose, because none of the three reads a query string yet and an unused
- * prop is a `noUnusedParameters` compile error under this tsconfig. Milestone 9 is where `compare`
- * starts reading it.
+ * in `PAGES` is routed.
+ *
+ * Since milestone 9 `compare` reads the query string: its view and its market list live there, so the
+ * page owns both and mirrors them back through `pageHref`. `search` is passed to that page **only** —
+ * `SettingsPage` and `GlossaryPage` still take no props, and forwarding one anyway would be a
+ * `noUnusedParameters` compile error under this tsconfig, which is the guard milestone 6's comment
+ * named. `onGlossary` goes the same way and for the same reason: so no explanation on this page
+ * carries a dead link.
  */
-function PagePane({ page }: { readonly page: PageId }) {
+function PagePane({
+  page,
+  search,
+  onGlossary,
+}: {
+  readonly page: PageId
+  /** The page route's query string (`''` or `?…`), which only `compare` reads. */
+  readonly search: string
+  readonly onGlossary: (id: ExplanationId) => void
+}) {
   switch (page) {
     case 'settings':
       return <SettingsPage />
     case 'glossary':
       return <GlossaryPage />
     case 'compare':
-      return <ComparePage />
+      return <ComparePage search={search} onGlossary={onGlossary} />
   }
 }
 
