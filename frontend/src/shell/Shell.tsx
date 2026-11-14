@@ -9,7 +9,7 @@
 //      text is what distinguishes them. `client.ts` never throws, so this component needs no error
 //      boundary and `main.tsx` stays untouched.
 //
-//   2. **The route.** `useRoute()` gives one of three shapes; the four rules below are what make
+//   2. **The route.** `useRoute()` gives one of four shapes; the five rules below are what make
 //      them total:
 //
 //        * `root` with no payload yet → the loading state, and nothing is redirected. Redirecting
@@ -21,7 +21,13 @@
 //          pushing a second entry and stops a re-render from looping.
 //        * `market` with an unknown id → the not-found panel with the rail still intact. A typo must
 //          not bounce the reader to a market they did not ask for.
-//        * `unknown` → the not-found panel too (phase 8 adds `/settings` and `/glossary`).
+//        * `page` (`/settings`, `/glossary`, `/compare`) → that page, inside the frame and **outside**
+//          the market-tab frame: the rail stays because it is the app's navigation, and `TabStrip`
+//          does not render because tabs are a per-market control (plan D9). The branch comes **first**
+//          in `main`, before the loading/failed/ready states, because `/settings` is exactly where a
+//          reader goes when the markets read is broken — and `marketId` is null on a page route, so
+//          no rail row is current and the `/` redirect effect is already inert.
+//        * `unknown` → the not-found panel too, naming the path.
 //
 //   3. **The layout.** A CSS grid via inline styles, the house pattern established by
 //      `components/Explain.tsx` and the reason `index.css` is unchanged apart from the one-line
@@ -37,13 +43,26 @@ import { useEffect, useState, type CSSProperties } from 'react'
 import { markets } from '../api/client'
 import { DEFAULT_VIEW, type MarketRow } from '../api/types'
 import { BacktestTab } from '../screens/BacktestTab'
+import { ComparePage } from '../screens/ComparePage'
 import { DataQualityTab } from '../screens/DataQualityTab'
+import { GlossaryPage } from '../screens/GlossaryPage'
 import { OverviewTab } from '../screens/OverviewTab'
 import { PeaksTab } from '../screens/PeaksTab'
+import { SettingsPage } from '../screens/SettingsPage'
 import { StatisticsTab } from '../screens/StatisticsTab'
 import { LeftRail } from './LeftRail'
 import { TabStrip } from './TabStrip'
-import { firstMarketHref, navigate, useRoute, type TabId } from './router'
+import {
+  PAGES,
+  PAGE_LABELS,
+  firstMarketHref,
+  isPlainLeftClick,
+  navigate,
+  pageHref,
+  useRoute,
+  type PageId,
+  type TabId,
+} from './router'
 
 /** The framing sentence. Verbatim from the pre-shell `App.tsx`: it is a rule, not a caption. */
 export const NOT_ADVICE =
@@ -111,30 +130,37 @@ export function Shell() {
       <header style={headerStyle}>
         <h1 style={titleStyle}>Market Analysis</h1>
         <p style={subtitleStyle}>{SUBTITLE}</p>
+        <PageNav current={route.kind === 'page' ? route.page : null} />
       </header>
 
       <LeftRail markets={rows} currentMarketId={marketId} search={search} tab={tab} />
 
       <main style={mainStyle}>
-        {marketsState.status === 'loading' && (
-          <p role="status" style={noteStyle}>
-            Loading markets…
-          </p>
-        )}
-        {marketsState.status === 'failed' && (
-          <p role="alert" style={alertStyle}>
-            {marketsState.message}
-          </p>
-        )}
-        {marketsState.status === 'ready' && (
+        {route.kind === 'page' ? (
+          <PagePane page={route.page} />
+        ) : (
           <>
-            {market !== null && <TabStrip marketId={market.id} current={tab} search={search} />}
-            <TabBody
-              market={market}
-              tab={tab}
-              search={search}
-              pathname={route.kind === 'unknown' ? route.pathname : null}
-            />
+            {marketsState.status === 'loading' && (
+              <p role="status" style={noteStyle}>
+                Loading markets…
+              </p>
+            )}
+            {marketsState.status === 'failed' && (
+              <p role="alert" style={alertStyle}>
+                {marketsState.message}
+              </p>
+            )}
+            {marketsState.status === 'ready' && (
+              <>
+                {market !== null && <TabStrip marketId={market.id} current={tab} search={search} />}
+                <TabBody
+                  market={market}
+                  tab={tab}
+                  search={search}
+                  pathname={route.kind === 'unknown' ? route.pathname : null}
+                />
+              </>
+            )}
           </>
         )}
       </main>
@@ -142,6 +168,67 @@ export function Shell() {
       <footer style={footerStyle}>{NOT_ADVICE}</footer>
     </div>
   )
+}
+
+/**
+ * The header's three links to the top-level pages.
+ *
+ * A `nav` with `aria-label="Pages"`, not a fourth item in the rail: the rail is the market list and
+ * these are not markets. The name is distinct from `Markets` and `Market tabs` on purpose — the
+ * tests scope their queries by it, so a second landmark with a third name is what keeps them honest.
+ *
+ * `aria-current` marks the page being read, the same spelling `TabStrip` and `LeftRail` use. The
+ * links are ordinary anchors with a real `href` and only take the click over for a plain left click,
+ * so a middle click or a modifier still opens a new tab at the right URL.
+ */
+function PageNav({ current }: { readonly current: PageId | null }) {
+  return (
+    <nav aria-label="Pages" style={pageNavStyle}>
+      <ul style={pageNavListStyle}>
+        {PAGES.map((page) => {
+          const selected = page === current
+          const target = pageHref(page)
+          return (
+            <li key={page}>
+              <a
+                href={target}
+                aria-current={selected ? 'page' : undefined}
+                onClick={(event) => {
+                  if (!isPlainLeftClick(event)) return
+                  event.preventDefault()
+                  navigate(target)
+                }}
+                style={selected ? selectedPageStyle : pageStyle}
+              >
+                {PAGE_LABELS[page]}
+              </a>
+            </li>
+          )
+        })}
+      </ul>
+    </nav>
+  )
+}
+
+/**
+ * The three top-level pages, one per `PageId`.
+ *
+ * A `switch` rather than a table, for the reason `TabBody`'s docstring gives: one `return` per case
+ * satisfies `noFallthroughCasesInSwitch`, and the compiler — not a test — is what proves every page
+ * in `PAGES` is routed. Each component takes no props in this milestone; the page route's `search`
+ * is passed to nothing on purpose, because none of the three reads a query string yet and an unused
+ * prop is a `noUnusedParameters` compile error under this tsconfig. Milestone 9 is where `compare`
+ * starts reading it.
+ */
+function PagePane({ page }: { readonly page: PageId }) {
+  switch (page) {
+    case 'settings':
+      return <SettingsPage />
+    case 'glossary':
+      return <GlossaryPage />
+    case 'compare':
+      return <ComparePage />
+  }
 }
 
 interface TabBodyProps {
@@ -233,6 +320,38 @@ const subtitleStyle: CSSProperties = {
   margin: 0,
   color: 'var(--color-text-muted)',
   fontSize: 'var(--font-size-sm)',
+}
+
+// The page links sit at the end of the header's baseline-aligned row. `marginInlineStart: 'auto'`
+// is what pushes them there without a second flex container.
+const pageNavStyle: CSSProperties = {
+  marginInlineStart: 'auto',
+}
+
+const pageNavListStyle: CSSProperties = {
+  display: 'flex',
+  flexWrap: 'wrap',
+  gap: 'var(--space-1)',
+  margin: 0,
+  padding: 0,
+  listStyle: 'none',
+}
+
+const pageStyle: CSSProperties = {
+  display: 'inline-block',
+  padding: 'var(--space-1) var(--space-2)',
+  borderRadius: 'var(--radius-sm)',
+  color: 'var(--color-text-secondary)',
+  textDecoration: 'none',
+  fontSize: 'var(--font-size-sm)',
+}
+
+// The current page is marked by colour *and* weight, the same "not colour alone" rule `TabStrip`
+// follows. Both styles spell every property out rather than spreading a partial map.
+const selectedPageStyle: CSSProperties = {
+  ...pageStyle,
+  color: 'var(--color-text-primary)',
+  fontWeight: 'var(--font-weight-semibold)',
 }
 
 const mainStyle: CSSProperties = {

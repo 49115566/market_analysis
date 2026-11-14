@@ -1,20 +1,23 @@
-// The router: `/markets/:id/:tab`, hand-rolled on `pushState`/`popstate` (plan D8, §9 Q1).
+// The router: `/markets/:id/:tab` plus the three top-level pages (`/settings`, `/glossary`,
+// `/compare`), hand-rolled on `pushState`/`popstate` (plan D8, §9 Q1).
 //
 // Four rules, each of which is a way this could have been built wrong:
 //
 // 1. **The URL is spelled in exactly one module.** `href` is the only place that writes
-//    `/markets/<id>/<tab>`, and `parseRoute` is the only place that reads one. A second spelling
-//    anywhere else is a bookmark that breaks on the next rename, and `test_static.py` already pins
-//    the shape from the server side (`/markets/btc/overview` must serve the shell).
+//    `/markets/<id>/<tab>`, `pageHref` the only place that writes one of the three page paths, and
+//    `parseRoute` the only place that reads either. A second spelling anywhere else is a bookmark
+//    that breaks on the next rename, and `test_static.py` already pins the shape from the server side
+//    (`/markets/btc/overview` must serve the shell; the SPA catch-all serves the pages).
 //
 // 2. **`/` is a route, not an absence.** It parses to `{kind: 'root'}` and the *shell* decides what
 //    it means, because "the first curated market" comes from the `/api/markets` payload and this
 //    module must be testable before any fetch. `firstMarketHref` is that decision, taking the rows.
 //
-// 3. **`unknown` is distinct from `root`.** Anything that is not a market URL is `unknown`, so a
-//    later `/settings` or `/glossary` route (phase 8) can be added without `/settings` silently
-//    redirecting to `sp500` in the meantime. This is the forward-compatibility assertion in the
-//    tests, and it costs one union member.
+// 3. **`unknown` is distinct from both `root` and `page`.** A single segment names a page only if
+//    `PAGES` holds it; every other unrecognised path — a bare `/markets`, a fourth segment, a
+//    `/settings/anything` — stays `unknown`, so it renders the not-found panel instead of being
+//    silently redirected to `sp500`. That is the property the forward-compatibility assertion in the
+//    tests existed for, and phase 8 keeps it while adding the three routes it was protecting.
 //
 // 4. **`navigate` is the only writer.** `pushState` raises no event, so a component that called it
 //    directly would change the address bar and leave React on the old route. `navigate` writes the
@@ -53,13 +56,37 @@ export const TAB_LABELS: Record<TabId, string> = {
 }
 
 /**
+ * The three top-level pages, in the header's reading order: `PAGES` is the order the header renders
+ * and the set the router accepts. Each identifier is a URL segment, so a rename here is a URL change
+ * (`test_static.py`'s server side answers 200 for all three either way).
+ */
+export const PAGES = ['settings', 'glossary', 'compare'] as const
+
+/** One page's identifier, which is also its URL segment. */
+export type PageId = (typeof PAGES)[number]
+
+/**
+ * The page labels, spelled once — the `TAB_LABELS` precedent, for the same reason: a `Record` makes
+ * a fourth page a compile error until someone names it, and the header and the shell cannot disagree
+ * about what a page is called.
+ */
+export const PAGE_LABELS: Record<PageId, string> = {
+  settings: 'Settings',
+  glossary: 'Glossary',
+  compare: 'Compare',
+}
+
+/**
  * What a URL means, before any payload is known.
  *
  * `search` is the query string **with** its leading `?` (or `''`), i.e. `location.search` verbatim:
- * the router stores it rather than understanding it, because the view language is milestone 7's.
+ * the router stores it rather than understanding it, because the view language is milestone 7's. A
+ * `page` carries it too, so `/compare?…` round-trips through `pageHref` and the compare view's own
+ * controls can be mirrored into the URL without changing this union.
  */
 export type Route =
   | { readonly kind: 'market'; readonly marketId: string; readonly tab: TabId; readonly search: string }
+  | { readonly kind: 'page'; readonly page: PageId; readonly search: string }
   | { readonly kind: 'root' }
   | { readonly kind: 'unknown'; readonly pathname: string }
 
@@ -74,17 +101,27 @@ function isTab(value: string): value is TabId {
   return (TABS as readonly string[]).includes(value)
 }
 
+/** Whether a segment names one of the three top-level pages; the narrowing the parser needs. */
+function isPage(value: string): value is PageId {
+  return (PAGES as readonly string[]).includes(value)
+}
+
 /**
  * Parse a pathname and query string into a `Route`.
  *
- * `['markets', id]` and `['markets', id, tab]` are the only accepted shapes; an unrecognised third
- * segment falls back to `overview` rather than 404-ing, because a stale bookmark to a renamed tab
- * should still show the market. Anything else — including `/markets` with no id, and a fourth
- * segment — is `unknown`.
+ * `['markets', id]` and `['markets', id, tab]` are the only accepted market shapes; an unrecognised
+ * third segment falls back to `overview` rather than 404-ing, because a stale bookmark to a renamed
+ * tab should still show the market. A single segment is a page when `PAGES` holds it — so
+ * `/settings/` and `//settings//` are the same page, matching the server, which answers 200 for
+ * both. Anything else — a bare `/markets`, a fourth segment, a `/settings/anything` — is `unknown`.
  */
 export function parseRoute(pathname: string, search = ''): Route {
   const segments = pathname.split('/').filter((segment) => segment !== '')
   if (segments.length === 0) return { kind: 'root' }
+  if (segments.length === 1) {
+    const only = segments[0]
+    return isPage(only) ? { kind: 'page', page: only, search } : { kind: 'unknown', pathname }
+  }
   if (segments[0] !== 'markets' || segments.length > 3) return { kind: 'unknown', pathname }
 
   const idSegment = segments.at(1)
@@ -112,6 +149,16 @@ export function href(marketId: string, tab: TabId, search = ''): string {
   return `/markets/${encodeURIComponent(marketId)}/${tab}${searchSuffix(search)}`
 }
 
+/**
+ * The one spelling of a page URL: `/<page>` plus the query, verbatim.
+ *
+ * `search` is passed through so a page's own view (`/compare`'s control bar, milestone 9) survives a
+ * reload, and so `parseRoute(pageHref(p))` round-trips for every page.
+ */
+export function pageHref(page: PageId, search = ''): string {
+  return `/${page}${searchSuffix(search)}`
+}
+
 /** A route as a URL. `unknown` keeps its own pathname, so writing it back changes nothing. */
 function pathOf(route: Route): string {
   switch (route.kind) {
@@ -119,6 +166,8 @@ function pathOf(route: Route): string {
       return '/'
     case 'market':
       return href(route.marketId, route.tab, route.search)
+    case 'page':
+      return pageHref(route.page, route.search)
     case 'unknown':
       return route.pathname
   }

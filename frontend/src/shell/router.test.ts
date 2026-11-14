@@ -21,11 +21,14 @@ import { cleanup, renderHook, waitFor } from '@testing-library/react'
 import type { MarketRow } from '../api/types'
 import marketsFixture from '../api/__fixtures__/markets.json'
 import {
+  PAGES,
+  PAGE_LABELS,
   TABS,
   firstMarketHref,
   href,
   isPlainLeftClick,
   navigate,
+  pageHref,
   parseRoute,
   useRoute,
 } from './router'
@@ -99,9 +102,10 @@ describe('parseRoute', () => {
   })
 
   it('does not treat another route as root', () => {
-    // The forward-compatibility assertion: phase 8 adds /settings and /glossary, and a parser that
-    // called every unrecognised path "root" would silently redirect them to sp500.
-    expect(parseRoute('/settings')).toEqual({ kind: 'unknown', pathname: '/settings' })
+    // The forward-compatibility assertion, now that phase 8 has shipped the routes it was protecting:
+    // a parser that called every unrecognised path "root" would silently redirect them to sp500. The
+    // three pages are asserted below; what stays here is everything that must *not* become one.
+    expect(parseRoute('/nonsense')).toEqual({ kind: 'unknown', pathname: '/nonsense' })
     expect(parseRoute('/markets')).toEqual({ kind: 'unknown', pathname: '/markets' })
     expect(parseRoute('/markets/sp500/overview/extra')).toEqual({
       kind: 'unknown',
@@ -118,6 +122,54 @@ describe('parseRoute', () => {
   it('round-trips an id that needed encoding', () => {
     const target = href('a b/c', 'peaks')
     expect(parseRoute(target)).toMatchObject({ kind: 'market', marketId: 'a b/c', tab: 'peaks' })
+  })
+})
+
+describe('the three top-level pages', () => {
+  it.each(PAGES)('parses /%s as its own page route', (page) => {
+    expect(parseRoute(`/${page}`)).toEqual({ kind: 'page', page, search: '' })
+  })
+
+  it.each(PAGES)('round-trips the href for %s', (page) => {
+    // The property the shell's header links depend on: a page's spelling parses back to itself, so a
+    // click and a deep link cannot disagree.
+    expect(parseRoute(pageHref(page))).toEqual({ kind: 'page', page, search: '' })
+  })
+
+  it('spells each page and its query once', () => {
+    expect(PAGES.map((page) => pageHref(page))).toEqual(['/settings', '/glossary', '/compare'])
+    expect(pageHref('compare', '?moving_average=200')).toBe('/compare?moving_average=200')
+    expect(pageHref('compare', 'moving_average=200')).toBe('/compare?moving_average=200')
+  })
+
+  it('names every page, so the header and the router cannot disagree', () => {
+    expect(PAGES.map((page) => PAGE_LABELS[page])).toEqual(['Settings', 'Glossary', 'Compare'])
+  })
+
+  it('keeps a page’s query string verbatim', () => {
+    expect(parseRoute('/compare', '?moving_average=200')).toEqual({
+      kind: 'page',
+      page: 'compare',
+      search: '?moving_average=200',
+    })
+  })
+
+  it('reads a trailing slash and repeated separators as the same page', () => {
+    // The server answers 200 for `/settings/`, so the parser must not disagree with it.
+    expect(parseRoute('/settings/')).toEqual({ kind: 'page', page: 'settings', search: '' })
+    expect(parseRoute('//glossary//')).toEqual({ kind: 'page', page: 'glossary', search: '' })
+  })
+
+  it('does not turn a page path with a second segment into a page', () => {
+    // A page is exactly one segment: a deeper path is `unknown`, which renders the not-found panel.
+    expect(parseRoute('/settings/x')).toEqual({ kind: 'unknown', pathname: '/settings/x' })
+    expect(parseRoute('/compare/x')).toEqual({ kind: 'unknown', pathname: '/compare/x' })
+  })
+
+  it('does not treat /markets as a page', () => {
+    // `'markets'` is deliberately not a `PageId`, which is what makes this true by construction.
+    expect(PAGES).not.toContain('markets')
+    expect(parseRoute('/markets')).toEqual({ kind: 'unknown', pathname: '/markets' })
   })
 })
 
@@ -215,6 +267,15 @@ describe('navigate and useRoute', () => {
     window.history.replaceState(null, '', '/markets/gold/statistics')
     const { result } = renderHook(() => useRoute())
     expect(result.current).toMatchObject({ kind: 'market', marketId: 'gold', tab: 'statistics' })
+  })
+
+  it('reads a page deep link, and the hash is not the router’s', async () => {
+    // Milestone 7 lands on an entry through `#<id>`, which lives in `location.hash` and never reaches
+    // `parseRoute` — so the route is the bare page and the hash is the page's own business.
+    window.history.replaceState(null, '', '/glossary#stat:cagr')
+    const { result } = renderHook(() => useRoute())
+    expect(result.current).toEqual({ kind: 'page', page: 'glossary', search: '' })
+    expect(window.location.hash).toBe('#stat:cagr')
   })
 })
 
