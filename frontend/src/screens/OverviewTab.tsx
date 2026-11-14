@@ -56,7 +56,7 @@
 // the network rather than only of the rendering.
 
 
-import { useCallback, useMemo, type CSSProperties } from 'react'
+import { useMemo, type CSSProperties } from 'react'
 
 import type { IsoDate, Key, MarketRow, StatsResponse } from '../api/types'
 import { pace, series, stats } from '../api/client'
@@ -222,9 +222,14 @@ export interface OverviewTabProps {
   readonly market: MarketRow
   /** The route's query string (`''` or `?...`), which is where the view lives. */
   readonly search?: string
+  /**
+   * Where an explanation's glossary link goes: `Shell` navigates to `/glossary#<id>` with it.
+   * Required, following `Explain`'s decision 4 — a no-op has to be visible where review can see it.
+   */
+  readonly onGlossary: (id: ExplanationId) => void
 }
 
-export function OverviewTab({ market, search = '' }: OverviewTabProps) {
+export function OverviewTab({ market, search = '', onGlossary }: OverviewTabProps) {
   // One view, one URL mirror, one fetch per slot: all four come from `useView`, the pattern this
   // tab's tests proved and the other four tabs inherit (plan D4).
   const { view, query, patch } = useView({ marketId: market.id, tab: 'overview', search })
@@ -270,11 +275,6 @@ export function OverviewTab({ market, search = '' }: OverviewTabProps) {
   const headlines = headlineStats(statsState.data)
   const anchorDate = view.start ?? seriesState.data?.dates.at(0) ?? null
   const caveat = caveatFor(market)
-
-  // The phase-8 seam: the glossary *page* does not exist yet, so the link is a documented no-op
-  // rather than a dead route. `Explain` takes it as a required prop precisely so a call site has to
-  // say this out loud.
-  const onGlossary = useCallback((_id: ExplanationId) => {}, [])
 
   return (
     <section aria-labelledby="overview-heading">

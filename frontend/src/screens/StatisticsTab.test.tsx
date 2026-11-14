@@ -37,6 +37,7 @@ import {
   windowCaption,
 } from './StatisticsTab'
 import { NOT_STORED, YIELD_NOT_CHARTED } from './OverviewTab'
+import { explanationFor } from '../glossary/entries'
 import { dailyReturns } from '../charts/histogram'
 import { KEYS } from '../format/statistics'
 import type { MarketRow, SeriesResponse, StatsResponse } from '../api/types'
@@ -103,7 +104,9 @@ function urlsFor(requests: readonly Request[], route: string): string[] {
 /** Render the tab at a route, so the URL write-back has a real location to compare against. */
 function renderTab(market: MarketRow = SP500, search = '') {
   window.history.replaceState(null, '', `/markets/${market.id}/statistics${search}`)
-  return render(<StatisticsTab market={market} search={search} />)
+  const onGlossary = vi.fn()
+  const utils = render(<StatisticsTab market={market} search={search} onGlossary={onGlossary} />)
+  return { ...utils, onGlossary }
 }
 
 /** The eighteen-statistic table, by the caption that names it. */
@@ -375,6 +378,23 @@ describe('the return distribution is the series’ own returns', () => {
     expect(
       screen.queryByRole('img', { name: `${SP500.name} daily return distribution` }),
     ).not.toBeInTheDocument()
+  })
+})
+
+describe('the glossary link the milestone 7 seam replaced', () => {
+  it('hands the reported entry id back through the prop it was given', async () => {
+    stubApi()
+    const { onGlossary } = renderTab()
+    await statsRows()
+
+    // The tab owns no link target: `Explain` decides which id, and `Shell` navigates with it. The
+    // no-op this replaced would leave `onGlossary` uncalled, which is exactly the failure this case
+    // names.
+    expect(onGlossary).not.toHaveBeenCalled()
+    fireEvent.click(screen.getByRole('button', { name: `Explain ${explanationFor('stat:cagr').title}` }))
+    fireEvent.click(screen.getByRole('button', { name: 'Open in glossary' }))
+    expect(onGlossary).toHaveBeenCalledTimes(1)
+    expect(onGlossary).toHaveBeenCalledWith('stat:cagr')
   })
 })
 

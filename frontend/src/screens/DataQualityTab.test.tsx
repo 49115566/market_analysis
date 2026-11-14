@@ -24,8 +24,8 @@
 // The gap caption gets its own case: `gap_count` and `worst_gap_days` are different measurements
 // (`validate.py` says so), and the caption is the only thing stopping them being read as one fact.
 
-import { afterEach, describe, expect, it } from 'vitest'
-import { cleanup, render, screen, within } from '@testing-library/react'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import { cleanup, fireEvent, render, screen, within } from '@testing-library/react'
 
 import {
   DataQualityTab,
@@ -71,7 +71,9 @@ const SP500_HEALTH = SP500.health as SeriesHealthRow
 
 /** Render the tab on its own: no route, no shell, no fetch. */
 function renderTab(market: MarketRow = SP500) {
-  return render(<DataQualityTab market={market} />)
+  const onGlossary = vi.fn()
+  const utils = render(<DataQualityTab market={market} onGlossary={onGlossary} />)
+  return { ...utils, onGlossary }
 }
 
 describe('the record facts', () => {
@@ -190,6 +192,18 @@ describe('the tab', () => {
     // The trigger's own accessible name is the entry's title, which is how a reader knows what the
     // "?" is about before opening it.
     expect(within(flags).getByRole('button', { name: 'Explain Gap in the history' })).toBeVisible()
+  })
+
+  it('hands the flag id back through the prop it was given', () => {
+    const { onGlossary } = renderTab()
+
+    // This is the only tab whose popovers are all `flag:` ids, so it is the family the other four
+    // cannot cover. Milestone 7 replaced the documented no-op that used to sit here.
+    expect(onGlossary).not.toHaveBeenCalled()
+    fireEvent.click(screen.getByRole('button', { name: 'Explain Gap in the history' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Open in glossary' }))
+    expect(onGlossary).toHaveBeenCalledTimes(1)
+    expect(onGlossary).toHaveBeenCalledWith('flag:long_gap')
   })
 
   it('shows a yield series in full, because this tab makes no request to refuse', () => {

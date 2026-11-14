@@ -26,6 +26,7 @@ import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-li
 import { getInstanceByDom, type EChartsType } from 'echarts/core'
 
 import { EpisodeTable, EPISODE_SORT_DEFAULTS, crashDefinitionPhrase, sortEpisodes } from './EpisodeTable'
+import { explanationFor } from '../glossary/entries'
 import { humanDate } from '../format/numbers'
 import { NOT_STORED, YIELD_NOT_CHARTED } from './OverviewTab'
 import { PeaksTab } from './PeaksTab'
@@ -109,7 +110,9 @@ function urlsFor(requests: readonly Request[], route: string): string[] {
 /** Render the tab at a route, so the URL write-back has a real location to compare against. */
 function renderTab(market: MarketRow = SP500, search = '') {
   window.history.replaceState(null, '', `/markets/${market.id}/peaks${search}`)
-  return render(<PeaksTab market={market} search={search} />)
+  const onGlossary = vi.fn()
+  const utils = render(<PeaksTab market={market} search={search} onGlossary={onGlossary} />)
+  return { ...utils, onGlossary }
 }
 
 /**
@@ -177,6 +180,31 @@ function asEpisode(peak: string, depth: number | null, recovery: string | null):
 }
 
 describe('the tab reads its three routes for the routed market', () => {
+  // The whole tab mounts — four route stubs and an ECharts instance — before the control bar's "?"
+  // exists, which is comfortably inside vitest's default budget alone and is not under a 26-file
+  // run. An explicit budget states that, rather than leaving the case one busy machine away from a
+  // timeout that reads like a broken callback.
+  it(
+    'hands the glossary id back through the prop it was given',
+    async () => {
+      stubApi()
+      const { onGlossary } = renderTab()
+
+      // The control bar's own "?" is enough here, and waiting for the chart as well would make this a
+      // case about the chart's mount rather than about the callback. The link lands in `Shell`, which
+      // navigates to `/glossary#<id>`; the tab contributes only the id `Explain` emits.
+      expect(onGlossary).not.toHaveBeenCalled()
+      const trigger = await screen.findByRole('button', {
+        name: `Explain ${explanationFor('control:axis').title}`,
+      })
+      fireEvent.click(trigger)
+      fireEvent.click(screen.getByRole('button', { name: 'Open in glossary' }))
+      expect(onGlossary).toHaveBeenCalledTimes(1)
+      expect(onGlossary).toHaveBeenCalledWith('control:axis')
+    },
+    20_000,
+  )
+
   it('asks for the series, the episodes under both definitions, the peaks and the crash default', async () => {
     const requests = stubApi()
     renderTab()

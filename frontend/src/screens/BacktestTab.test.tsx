@@ -129,7 +129,9 @@ function postedBodies(requests: readonly Request[]): Record<string, unknown>[] {
 /** Render the tab at its own route, so the URL mirror has a real location to compare against. */
 function renderTab(market: MarketRow = SP500, search = '') {
   window.history.replaceState(null, '', `/markets/${market.id}/backtest${search}`)
-  return render(<BacktestTab market={market} search={search} />)
+  const onGlossary = vi.fn()
+  const utils = render(<BacktestTab market={market} search={search} onGlossary={onGlossary} />)
+  return { ...utils, onGlossary }
 }
 
 /** Wait for the terms to arrive, which is when the inputs and the Run button exist. */
@@ -305,12 +307,12 @@ describe('one explicit gesture, one request', () => {
     // The re-render half of the claim, on its own: React's `StrictMode`-shaped double render, a
     // parent re-render and a term edit all leave the request count untouched.
     const requests = stubApi()
-    const { rerender } = renderTab()
+    const { rerender, onGlossary } = renderTab()
     await termsReady()
     await run()
     expect(postedBodies(requests)).toHaveLength(1)
 
-    rerender(<BacktestTab market={SP500} />)
+    rerender(<BacktestTab market={SP500} onGlossary={onGlossary} />)
     setInput('Slippage rate (%)', '2')
     expect(postedBodies(requests)).toHaveLength(1)
   })
@@ -660,5 +662,20 @@ describe('the glossary’s seventh family', () => {
     // The trigger is reachable and opens the entry, which is what makes "every number explained" true.
     fireEvent.click(screen.getByRole('button', { name: 'Explain Final value' }))
     expect(await screen.findByText(BACKTEST_EXPLANATIONS.final_value.what)).toBeInTheDocument()
+  })
+
+  it('hands the backtest id back through the prop it was given', async () => {
+    stubApi()
+    const { onGlossary } = renderTab()
+    await termsReady()
+    await run()
+
+    expect(onGlossary).not.toHaveBeenCalled()
+    fireEvent.click(
+      screen.getByRole('button', { name: `Explain ${explanationFor('backtest:rule_moves').title}` }),
+    )
+    fireEvent.click(screen.getByRole('button', { name: 'Open in glossary' }))
+    expect(onGlossary).toHaveBeenCalledTimes(1)
+    expect(onGlossary).toHaveBeenCalledWith('backtest:rule_moves')
   })
 })

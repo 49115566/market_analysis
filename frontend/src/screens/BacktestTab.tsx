@@ -67,7 +67,7 @@
 // matters more here than elsewhere: this tab *posts*, and posting at `tnx` would manufacture a 409
 // out of an honest absence.
 
-import { useCallback, useMemo, useRef, useState, type CSSProperties } from 'react'
+import { useMemo, useRef, useState, type CSSProperties } from 'react'
 
 import { backtest as postBacktest, settings } from '../api/client'
 import {
@@ -243,6 +243,8 @@ export interface BacktestTabProps {
   readonly market: MarketRow
   /** The route's query string (`''` or `?…`), which is where the view lives. */
   readonly search?: string
+  /** Where an explanation's glossary link goes. Required — see `Explain`'s decision 4. */
+  readonly onGlossary: (id: ExplanationId) => void
 }
 
 /**
@@ -267,7 +269,7 @@ function loadBacktestSettings(
  * cost 24 833 points a keystroke would be the phase's most expensive mistake, and the response is
  * not cacheable by URL because there is no URL.
  */
-export function BacktestTab({ market, search = '' }: BacktestTabProps) {
+export function BacktestTab({ market, search = '', onGlossary }: BacktestTabProps) {
   const { view, query } = useView({ marketId: market.id, tab: 'backtest', search })
   const isYield = market.measure === 'yield'
   // The same two absences Overview and Peaks short-circuit on (D12/R6). Every hook takes it as its
@@ -297,8 +299,6 @@ export function BacktestTab({ market, search = '' }: BacktestTabProps) {
   )
   const [edits, setEdits] = useState<Partial<Terms>>({})
   const terms: Terms | null = seed === null ? null : { ...seed, ...edits }
-
-  const onGlossary = useCallback((_id: ExplanationId) => {}, [])
 
   function editTerm(field: TermField, text: string): void {
     setEdits((previous) => ({ ...previous, [field]: text }))
