@@ -342,6 +342,12 @@ def _sweep(client: TestClient) -> list[_Hit]:
         json_body={"values": REWEIGHTING},
     )
     hit("POST", "/api/settings/thresholds/reset", "/api/settings/thresholds/reset")
+    hit(
+        "PUT",
+        "/api/settings/backtest",
+        "/api/settings/backtest",
+        json_body={"fee_rate": 0.0015},
+    )
 
     # 4. The refresh family (constraint 3). Offline, so no source is built and the run reads the
     #    bundle the fixture already ingested; ``only`` keeps it to one series.
