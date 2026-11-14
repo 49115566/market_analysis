@@ -478,6 +478,100 @@ export interface PeaksResponse extends AnalysisEnvelope {
   readonly peak_trough: readonly PeakTroughRowOut[]
 }
 
+// --- Compare: `app/api/schemas.py`'s three comparison models ------------------------------------
+
+/**
+ * One market's curve for the overlay — `schemas.OverlayCurveOut`.
+ *
+ * Each market keeps **its own dates** (plan D6): the overlay is a picture, and an inner join of three
+ * markets' calendars would draw a line through bars no single market holds. The two arrays are
+ * parallel and `dates` strictly ascending, enforced by the backend's own `_check_curve` — a chart
+ * handed a misaligned pair draws a lie.
+ *
+ * There is no `paired_count` here on purpose: the paired statistic is the matrix, and it is the one
+ * that pays for the inner join.
+ */
+export interface OverlayCurveOut {
+  readonly series_id: string
+  readonly dates: readonly IsoDate[]
+  readonly values: readonly (number | null)[]
+}
+
+/**
+ * The pairwise Pearson matrix, its paired count and the two warning tuples — `CorrelationMatrixOut`.
+ *
+ * `series` is the request's ids in request order and `cells[i][j]` pairs `series[i]` with
+ * `series[j]`, so a matrix is square and **exactly** symmetric: the backend refuses anything but
+ * identity, not near-equality. **An unmeasurable pair is `null`, never `0`** — `0` reads as
+ * "uncorrelated", which is a different and confident claim.
+ *
+ * `paired_count` is the number of observations **every** series shares, measured on the full overlap
+ * *before* the view's window narrows which rows the statistic sees; it is the headline honesty number
+ * beside the table. The two tuples name which series paid for the join (`overlap_warnings`) and
+ * whether rows were dropped for a non-finite value (`incomplete_warnings`).
+ */
+export interface CorrelationMatrixOut {
+  readonly series: readonly string[]
+  readonly cells: readonly (readonly (number | null)[])[]
+  readonly paired_count: number
+  readonly overlap_warnings: readonly string[]
+  readonly incomplete_warnings: readonly string[]
+  readonly window_start: IsoDate | null
+  readonly window_end: IsoDate | null
+}
+
+/**
+ * One crash episode on the shared timeline: which market, and the episode itself — `TimelineEntryOut`.
+ *
+ * `episode` is `EpisodeOut` unchanged rather than a second flattening of the eight fields, so
+ * "which alias does `depth` use" has one answer. Its dates are **that market's own** observation
+ * dates: a timeline deliberately does not inner-join, so a peak on a date no other market traded is
+ * still reported on that date.
+ */
+export interface TimelineEntryOut {
+  readonly series_id: string
+  readonly episode: EpisodeOut
+}
+
+/**
+ * Every market's crash episodes on one axis — `CrashTimelineOut`.
+ *
+ * `start`/`end` are the **union** of the markets' spans clipped to the view's window, not the
+ * intersection, so the S&P's 1929 is visible beside bitcoin's 2014. Both are `null` exactly when no
+ * observation of any series falls inside the window, with `entries` empty — so "nothing here" is
+ * distinguishable from "a one-day axis".
+ *
+ * `warnings` names every series whose own span does not cover the axis, which is what stops a
+ * timeline mixing 1929 and 2014 from implying the short series was quietly complete. `entries`
+ * ascends by `peak_date`.
+ */
+export interface CrashTimelineOut {
+  readonly start: IsoDate | null
+  readonly end: IsoDate | null
+  readonly entries: readonly TimelineEntryOut[]
+  readonly warnings: readonly string[]
+}
+
+/**
+ * `GET /api/compare` — three markets' worth of answer in one payload (plan D1).
+ *
+ * **Deliberately not an `AnalysisEnvelope`**, and the next reader will otherwise try to make it one:
+ * `meta`, `warnings` and `thresholds` are facts about *one* series and there are N here. `markets` is
+ * the resolved request order instead, so the three payloads read against one list, and `view` is the
+ * echo every analysis response carries. There is no `thresholds` because the route reads no rule
+ * thresholds, and an invented all-default set would report a resolved table nothing used.
+ *
+ * The payload is **uncached** (§2.1, R3): the cache's key carries one series id and its invalidation
+ * is per series, so a multi-series answer has no key in that shape.
+ */
+export interface CompareResponse {
+  readonly view: ViewState
+  readonly markets: readonly string[]
+  readonly overlay: readonly OverlayCurveOut[]
+  readonly correlation: CorrelationMatrixOut
+  readonly timeline: CrashTimelineOut
+}
+
 /**
  * One rule input's "why": value, threshold, comparison, whether it fired, and its weight.
  *
@@ -675,6 +769,63 @@ export interface MarketsResponse {
   readonly markets: readonly MarketRow[]
 }
 
+/**
+ * The body of one add-market request — `schemas.MarketIn`, deliberately unvalidated here.
+ *
+ * **Every value rule is the registry's.** `app.ingest.registry.entry_problems` decides whether an
+ * entry is usable, so a market typed into the add form and one hand-edited into `registry.yaml`
+ * cannot disagree about what is legal. The fields are therefore the widest JSON types — `string`
+ * rather than a closed literal for `measure`/`asset_class`, `Record<string, string>` for `symbols` —
+ * so one submission reports **every** defect at once instead of stopping at the first field a
+ * narrower type would reject. A refusal is a 422 whose `detail` lists each problem with
+ * `type: 'value_error.entry'` and `loc: ['body', <field>]`.
+ *
+ * Two asymmetries worth stating rather than discovering:
+ *
+ * - `symbols` is **required** because `MarketIn` requires it: it is the mapping from source name to
+ *   that source's ticker, and an entry with no symbol can never be fetched.
+ * - `min_years` accepts an explicit `null`, and that is the *only* way to reach the registry's
+ *   "a non-crypto entry without `min_years`" refusal, because the model defaults it to 15. `crypto`
+ *   is the asset class that may legitimately leave it null. The `?` and the `| null` are both
+ *   needed: omitted means the server's 15, and `null` means "none" — two different submissions.
+ *
+ * `note` is required: it is a registry `REQUIRED_KEYS` member, and "the note must not repeat the
+ * name" needs a note to exist.
+ */
+export interface MarketIn {
+  readonly id: string
+  readonly name: string
+  readonly asset_class: string
+  readonly measure?: string
+  readonly currency: string
+  readonly symbols: Readonly<Record<string, string>>
+  readonly note: string
+  readonly basis_hint?: string | null
+  /** `undefined` omits it (the server's 15); `null` is the refusal-reachable explicit absence. */
+  readonly min_years?: number | null
+  readonly priority?: readonly string[]
+}
+
+/**
+ * `POST /api/markets` — the new rail row, and the refresh run the fetch was handed to.
+ *
+ * `market` is a whole `MarketRow`, byte-identical to one element of `GET /api/markets`, so a caller
+ * can drop it straight into the rail it already has rather than map a second row shape. Its
+ * `health` is `null` by construction: nothing has been fetched when the 201 is written. `run_id` and
+ * `status` are `POST /api/refresh`'s two fields, so the caller polls `GET /api/refresh/{run_id}`
+ * with a value it was handed rather than one it guessed.
+ */
+export interface MarketAddedOut {
+  readonly market: MarketRow
+  readonly run_id: number
+  readonly status: string
+}
+
+/** `GET /api/settings/keys` — the masked key list, and nothing unmasked (`schemas.KeysResponse`). */
+export interface KeysResponse {
+  readonly keys: readonly MaskedKeyOut[]
+}
+
 // --- Settings: `schemas.SettingsResponse` and its four blocks ----------------------------------
 
 /** The refresh knobs a person may tune — never where the process listens or where the file is. */
@@ -731,6 +882,191 @@ export interface SettingsResponse {
   readonly backtest: BacktestAssumptionsOut
   readonly thresholds: ThresholdsOut
   readonly keys: readonly MaskedKeyOut[]
+}
+
+// --- The settings writes: `app/api/settings.py` and `app/api/keys.py`'s `KeyIn` ----------------
+
+/**
+ * The body of one threshold write — `settings.ThresholdsIn`, whose model is `extra="forbid"`.
+ *
+ * A **partial** set: a name that is absent is left alone, so a screen sends only what a person
+ * changed. The values are `number` and not `number | null`: the server's alias is a finite float, so
+ * a `null` here is a 422 rather than "clear this override" — resetting is
+ * `resetThresholds`' job, not a write's.
+ *
+ * **`{}` is a 422, not a no-op.** `min_length=1` on the server refuses an empty body, because an
+ * empty write is a form that lost its values rather than a request to change nothing. The client
+ * must not "helpfully" send `{}`; it must not coerce a form's text into a number either, because a
+ * string is a 422 and the caller (a screen) is where the parse belongs.
+ */
+export interface ThresholdsIn {
+  readonly values: Readonly<Partial<Record<RuleThresholdName, number>>>
+}
+
+/**
+ * `PUT /api/settings/thresholds` — which scope was written, how many rows, and the state left.
+ *
+ * `thresholds` is the **re-read** resolved set rather than the candidate that was validated, so a
+ * screen rendering it shows what the database holds; that is why a write does not need a second
+ * `GET` to find out whether the edit is the one in force. `market` is `null` for a global write.
+ */
+export interface ThresholdsWrittenOut {
+  readonly market: string | null
+  readonly written: number
+  readonly thresholds: ThresholdsOut
+}
+
+/**
+ * `POST /api/settings/thresholds/reset` — which scope was cleared, how many rows went, and the state.
+ *
+ * `removed: 0` with a 200 is a real answer (nothing was stored, so the request was already
+ * satisfied). With no market every row goes and every threshold reads source `default`; with a
+ * market only that market's rows go, so it falls back to the **global** values.
+ */
+export interface ThresholdsResetOut {
+  readonly market: string | null
+  readonly removed: number
+  readonly thresholds: ThresholdsOut
+}
+
+/**
+ * The body of one backtest-defaults write — `settings.BacktestDefaultsIn` (`extra="forbid"`).
+ *
+ * A partial overlay, the same convention `ThresholdsIn` has: an absent term is left alone, and a
+ * present one is applied over what is stored. **Every field is non-nullable, and the server refuses
+ * an explicit `null`** — `{"fee_rate": null}` and `{}` are different questions, and a term has no
+ * null value to clear it to. So the type makes `null` unrepresentable rather than letting a screen
+ * write a body the server will refuse; the `?` is "unstated", never "cleared".
+ *
+ * `{}` is a 422 as well, on the same reasoning as a thresholds write.
+ */
+export interface BacktestDefaultsIn {
+  readonly monthly_amount?: number
+  readonly lump_sum_amount?: number
+  readonly fee_rate?: number
+  readonly slippage_rate?: number
+  readonly tax_rate?: number
+  readonly cash_return?: number
+  readonly fill?: 'daily_close'
+}
+
+/**
+ * `PUT /api/settings/backtest` — how many terms the body named, and the record it left stored.
+ *
+ * `backtest` is the **re-read** record, not the body echoed back: a screen rendering it shows the
+ * terms the next run would start from. `written` is the count the body carried, so a one-term
+ * overlay answers `written: 1` with the other six terms as they already were — terms rather than
+ * rows, because the whole set is one stored row.
+ */
+export interface BacktestDefaultsOut {
+  readonly written: number
+  readonly backtest: BacktestAssumptionsOut
+}
+
+/**
+ * The body of a key write — `app.api.keys.KeyIn`, the one request model with a secret in it.
+ *
+ * The key travels in a JSON **body only, never a query parameter**: `uvicorn`'s access log carries
+ * the request line, so a `?api_key=…` route would write the key into the log with no logging
+ * configuration involved. `extra="forbid"` on the server means a misspelt field is a 422 rather than
+ * a silently dropped credential.
+ *
+ * The value is a plain `string`: the length and control-character rules are `keystore.validate_key`'s,
+ * so the API refuses exactly what a CLI would, in the app's own 422 shape.
+ */
+export interface KeyIn {
+  readonly provider: string
+  readonly api_key: string
+}
+
+/**
+ * `POST /api/settings/keys/{provider}/test` — whether the provider accepted the stored key.
+ *
+ * A rejected key is a **successful test with a negative answer** (`ok: false` plus the adapter's own
+ * sentence), not a 4xx: a screen has to tell "your key is wrong" from "this route does not exist".
+ * A provider with no stored key is a 404 instead, because there is no credential to ask about.
+ */
+export interface KeyTestOut {
+  readonly provider: string
+  readonly ok: boolean
+  readonly message: string
+}
+
+// --- The refresh trigger: `app/api/refresh.py` -------------------------------------------------
+//
+// These models live in the router module rather than in `schemas.py`, which is why this block
+// mirrors `refresh.py` and names that file rather than the schema layer.
+
+/**
+ * The body of a refresh request — `refresh.RefreshIn` (`extra="forbid"`).
+ *
+ * A body is **required by the route**: `start_refresh` declares `body: RefreshIn` with no default, so
+ * a bodyless `POST` is FastAPI's own 422. `client.ts`'s `refresh()` therefore defaults the body to
+ * `{}`, which is the honest "refresh everything with the process' settings" call.
+ *
+ * `only` names one series; `full` ignores the TTL and the stored last date; `force` ignores the TTL
+ * alone; `offline` collapses the source priority to the bundled dataset; `max_seconds` is the run's
+ * budget, checked between series.
+ */
+export interface RefreshRequestIn {
+  readonly full?: boolean
+  readonly force?: boolean
+  readonly only?: string
+  readonly offline?: boolean
+  readonly max_seconds?: number
+}
+
+/** `POST /api/refresh` — the run's id and the status it is in, answered with a 202. */
+export interface RefreshStartedOut {
+  readonly run_id: number
+  readonly status: string
+}
+
+/**
+ * One series as the process watched it — `refresh.RefreshSeriesRowOut`.
+ *
+ * `kind` is the terminal event's kind (`series_done` or `series_failed`) rather than an enum, because
+ * the row is derived from the run's event stream and the stream is what names it. `skipped` is the
+ * TTL's answer and is only meaningful on a `done` row: a skipped series fetched nothing and its
+ * `message` says why.
+ */
+export interface RefreshSeriesRowOut {
+  readonly slug: string
+  readonly kind: string
+  readonly source: string | null
+  readonly rows: number
+  readonly flags: readonly string[]
+  readonly skipped: boolean
+  readonly message: string
+}
+
+/**
+ * `GET /api/refresh/{run_id}` — a run's counts, its per-series rows, and its summary when one exists.
+ *
+ * `status` spells `running` for a live run *and* for a row that was never closed, which is honest:
+ * from a snapshot's point of view they are the same state. `total`/`ok`/`failed` are the counts as
+ * the events so far report them, so a live run's numbers grow.
+ *
+ * **`summary` is deliberately untyped.** On the wire it is `dict[str, object] | null`:
+ * `RefreshSummary.as_dict()` has a known shape today, but the schema does not promise it, and
+ * inventing an interface here would be a second vocabulary the backend would not enforce — a dict
+ * that gained a key would make this type quietly wrong rather than visibly incomplete. A consumer
+ * that needs a field reads it from `unknown` and says so.
+ */
+export interface RefreshSnapshotOut {
+  readonly run_id: number
+  readonly status: string
+  readonly mode: string
+  readonly started_at: string
+  readonly finished_at: string | null
+  readonly note: string | null
+  readonly total: number
+  readonly ok: number
+  readonly failed: number
+  readonly skipped: number | null
+  readonly seeded: number | null
+  readonly series: readonly RefreshSeriesRowOut[]
+  readonly summary: Readonly<Record<string, unknown>> | null
 }
 
 // --- Failures: `app/main.py`'s handlers and `app/api/settings.py`'s three 409s -----------------
