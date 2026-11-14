@@ -38,10 +38,11 @@
 // The header keeps the `h1` the original bare `App` had (plan R10) and the footer keeps the
 // not-advice sentence **verbatim**, because it is the description's framing rule and not decoration.
 
-import { useCallback, useEffect, useState, type CSSProperties } from 'react'
+import { useCallback, useEffect, useRef, useState, type CSSProperties } from 'react'
 
 import { markets } from '../api/client'
 import { DEFAULT_VIEW, type MarketRow } from '../api/types'
+import { AddMarketPanel } from '../screens/AddMarketPanel'
 import { BacktestTab } from '../screens/BacktestTab'
 import { ComparePage } from '../screens/ComparePage'
 import { DataQualityTab } from '../screens/DataQualityTab'
@@ -82,14 +83,34 @@ type MarketsState =
   | { readonly status: 'failed'; readonly message: string }
   | { readonly status: 'ready'; readonly rows: readonly MarketRow[] }
 
-/** One fetch on mount; the rail and every tab read from the result. */
-function useMarkets(): MarketsState {
+/** The markets payload, and the one way to ask for it again after a market is added. */
+interface MarketsRead {
+  readonly state: MarketsState
+  readonly reload: () => void
+}
+
+/**
+ * One fetch on mount, and one per `reload`; the rail and every tab read from the result.
+ *
+ * `reload` exists because adding a market must show it in the rail (milestone 10). The mount fetch
+ * and a reload's fetch can be in flight at once — a reload during the first read is reachable — and
+ * a per-effect `ignore` flag cannot order two of them, so a **generation counter** does: each
+ * request carries the generation it was started in and only the newest one is allowed to set state.
+ * That is what stops a slow mount answer clobbering the rows a reload already delivered.
+ */
+function useMarkets(): MarketsRead {
   const [state, setState] = useState<MarketsState>({ status: 'loading' })
+  const [generation, setGeneration] = useState(0)
+  // The newest generation that has been started, so a reply from an older one is droppable even
+  // before React has re-run the effect.
+  const started = useRef(0)
 
   useEffect(() => {
+    const mine = generation
+    started.current = Math.max(started.current, mine)
     let ignore = false
     void markets(DEFAULT_VIEW).then((result) => {
-      if (ignore) return
+      if (ignore || mine !== started.current) return
       setState(
         result.ok
           ? { status: 'ready', rows: result.data.markets }
@@ -99,15 +120,24 @@ function useMarkets(): MarketsState {
     return () => {
       ignore = true
     }
+  }, [generation])
+
+  const reload = useCallback(() => {
+    setGeneration((previous) => previous + 1)
   }, [])
 
-  return state
+  return { state, reload }
 }
 
 export function Shell() {
   const route = useRoute()
-  const marketsState = useMarkets()
+  const marketsRead = useMarkets()
+  const marketsState = marketsRead.state
   const rows = marketsState.status === 'ready' ? marketsState.rows : []
+  // Whether the add-market panel is open. Local state, not a route: the panel is a control on the
+  // page being read, and closing it must leave the reader exactly where they were (`Shell.test.tsx`
+  // asserts the pane is restored).
+  const [addOpen, setAddOpen] = useState(false)
 
   const rootTarget = route.kind === 'root' ? firstMarketHref(rows) : null
   const marketId =
@@ -142,9 +172,26 @@ export function Shell() {
         <PageNav current={route.kind === 'page' ? route.page : null} />
       </header>
 
-      <LeftRail markets={rows} currentMarketId={marketId} search={search} tab={tab} />
+      <LeftRail
+        markets={rows}
+        currentMarketId={marketId}
+        search={search}
+        tab={tab}
+        onAddMarket={() => setAddOpen(true)}
+      />
 
       <main style={mainStyle}>
+        {/* Rendered only while open: `Shell.test.tsx`'s pane queries are unscoped and expect one
+            `h2` and one `role="status"` at a time, so a panel that was merely hidden would break
+            tests three milestones old — and an always-mounted panel would poll a run nobody asked
+            for. */}
+        {addOpen && (
+          <AddMarketPanel
+            onAdded={marketsRead.reload}
+            onClose={() => setAddOpen(false)}
+            onGlossary={onGlossary}
+          />
+        )}
         {route.kind === 'page' ? (
           <PagePane page={route.page} search={route.search} onGlossary={onGlossary} />
         ) : (
