@@ -53,12 +53,12 @@ from fastapi import FastAPI
 
 from app.main import create_app
 
-# Plan §4.1's nineteen routes plus phase 7's one addition and phase 8's two — twenty-two in all,
-# in the plan's order, spelled the way the app spells them. The twentieth is ``GET …/peaks``, which
-# plan §2.1 adds as phase 7's own route and which phase 5's table therefore does not list; the
-# twenty-first is ``GET /api/compare`` and the twenty-second ``POST /api/markets``, phase 8's
-# milestones 1 and 3. Plan §4.1 counts 23 for the whole phase: ``PUT /api/settings/backtest`` is
-# milestone 4's and lands with its own row here.
+# Plan §4.1's nineteen routes plus phase 7's one addition and phase 8's three — twenty-three in
+# all, in the plan's order, spelled the way the app spells them. The twentieth is ``GET …/peaks``,
+# which plan §2.1 adds as phase 7's own route and which phase 5's table therefore does not list; the
+# twenty-first is ``GET /api/compare``, the twenty-second ``POST /api/markets`` and the
+# twenty-third ``PUT /api/settings/backtest`` — phase 8's milestones 1, 3 and 4. Plan §4.1 counts 23
+# for the whole phase, and the table below now reaches it.
 #
 # The plan's table says ``{id}``; every market route in ``app/api/`` spells the parameter
 # ``{market_id}``, and refresh spells ``{run_id}`` and keys spell ``{provider}``. The table has to
@@ -87,6 +87,7 @@ DECLARED_ROUTES: tuple[tuple[str, str], ...] = (
     ("GET", "/api/settings"),
     ("PUT", "/api/settings/thresholds"),
     ("POST", "/api/settings/thresholds/reset"),
+    ("PUT", "/api/settings/backtest"),
     # keys, which are settings' writable half
     ("GET", "/api/settings/keys"),
     ("POST", "/api/settings/keys"),
@@ -101,7 +102,7 @@ DECLARED_ROUTES: tuple[tuple[str, str], ...] = (
 
 # Plan §4.1's own count, stated once so an edit that removes a row from both the table and the app
 # is a visible test change rather than a quietly smaller contract.
-DECLARED_ROUTE_COUNT = 22
+DECLARED_ROUTE_COUNT = 23
 
 # The prefix the API owns. Everything under it is a route this phase owes; everything outside it is
 # FastAPI's own document routes or the SPA catch-all, neither of which is part of §4.1.
@@ -193,11 +194,11 @@ def _schema_properties(schema: dict[str, Any], components: dict[str, Any]) -> di
     return dict(schema.get("properties", {}))
 
 
-def test_the_declared_table_is_twenty_two_distinct_routes() -> None:
+def test_the_declared_table_is_twenty_three_distinct_routes() -> None:
     """The table's count, asserted against itself before it is compared to anything.
 
     The set equality below cannot see this: a table that lost one row and gained another would still
-    be a set. This is the assertion that makes "twenty-two" a number rather than an adjective.
+    be a set. This is the assertion that makes "twenty-three" a number rather than an adjective.
     """
     assert len(DECLARED_ROUTES) == DECLARED_ROUTE_COUNT
     assert len(set(DECLARED_ROUTES)) == DECLARED_ROUTE_COUNT

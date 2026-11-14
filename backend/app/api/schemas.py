@@ -99,6 +99,7 @@ __all__ = [
     "AllTimeHighOut",
     "AnalysisEnvelope",
     "BacktestAssumptionsOut",
+    "BacktestDefaultsOut",
     "BacktestResponse",
     "BacktestSummaryOut",
     "CompareResponse",
@@ -1021,6 +1022,12 @@ class BacktestAssumptionsOut(_Model):
     block is what lets a reader see that rather than infer it. ``fill`` restates the analysis
     layer's inline ``Literal["daily_close"]``: it is not one of the five view vocabularies D2 is
     about, and a plain ``str`` here would let a typo through.
+
+    Since M4 this model serves two callers: a run's echoed terms, and — inside
+    :class:`SettingsResponse` — the *stored* defaults, which are the terms the next run would start
+    from. Both are built by :meth:`from_assumptions` from an explicit
+    :class:`~app.analysis.backtest.BacktestAssumptions`, so the block still cannot invent a number:
+    the route decides whether that record is stored or the analysis layer's own.
     """
 
     monthly_amount: FiniteFloat
@@ -1489,9 +1496,13 @@ class KeyTestOut(_Model):
 class SettingsResponse(_Model):
     """Everything the settings screen shows: policy, defaults, assumptions, thresholds and keys.
 
-    Four blocks that never change and one list that is empty until M6: the refresh policy (M5's
-    write surface), the crash defaults, the backtest assumptions every run echoes, the 21 resolved
-    thresholds with their sources, and the masked key list. No field here can carry an unmasked key.
+    Four blocks and one list: the refresh policy (M5's write surface), the crash defaults, the
+    backtest terms, the 21 resolved thresholds with their sources, and the masked key list. Three of
+    the four blocks are the analysis layer's own constants every time — the refresh policy from
+    :mod:`app.config`, the crash defaults from :mod:`app.analysis.episodes`, the thresholds from
+    :func:`~app.analysis.rules.resolve_thresholds` — while ``backtest`` is **stored-or-default**:
+    what ``PUT /api/settings/backtest`` last wrote, falling back to ``BacktestAssumptions()``. No
+    field here can carry an unmasked key.
     """
 
     refresh: RefreshPolicyOut
@@ -1535,3 +1546,22 @@ class ThresholdsResetOut(_Model):
     market: str | None
     removed: int
     thresholds: ThresholdsOut
+
+
+class BacktestDefaultsOut(_Model):
+    """One backtest-defaults write's answer: how many terms the body named, and the state it left.
+
+    ``backtest`` is the **re-read** record rather than the body echoed back, the same choice
+    :class:`ThresholdsWrittenOut` makes for thresholds: a screen that renders it is showing the
+    terms the next run would start from, and a database that stored something other than what the
+    request validated is a fact the caller can see instead of infer.
+
+    ``written`` is the number of terms the body carried — not seven, because the write is a partial
+    overlay: ``{"fee_rate": 0.0015}`` answers ``written: 1`` and a record whose other six terms are
+    the ones already stored. That is the same *meaning* as ``ThresholdsWrittenOut.written`` (what
+    the request asked for) with a different unit: terms rather than rows, because the whole set is
+    one stored row.
+    """
+
+    written: int
+    backtest: BacktestAssumptionsOut

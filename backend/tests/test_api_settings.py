@@ -1,6 +1,6 @@
-"""The settings routes: one read payload and the two threshold writes that change it.
+"""The settings routes: one read payload, the two threshold writes, and the backtest defaults.
 
-Three routes, and one claim each — but the milestone's central claim is the *order* of the write,
+Four routes, and one claim each — but the milestone's central claim is the *order* of the write,
 and
 that is what most of this module is about:
 
@@ -23,12 +23,19 @@ that is what most of this module is about:
   global values. Both return every threshold's resolved value and source, so a screen shows the
   state
   the request left behind.
+* **``PUT /api/settings/backtest``** is the same validate-then-persist order with
+  :class:`~app.analysis.backtest.BacktestAssumptions` as the gate, and the same double proof: a
+  refused term is a 422 carrying the analysis layer's own sentence *and*
+  ``store.read_setting(conn, "backtest")`` is still ``None``. It is a partial overlay, so "a second
+  write keeps the first term" is pinned as a fact rather than left to the reader.
 
 Two more facts are pinned because they are easy to lose in a refactor:
 
 * **The write routes refuse a database they cannot write to** (a missing file, or one that predates
-  the ``rule_threshold`` table) with a 409 naming the fix, and write nothing anywhere — including to
+  the table they write) with a 409 naming the fix, and write nothing anywhere — including to
   the worktree, which is the trap :func:`~app.api.deps.get_connection`'s in-memory fallback sets.
+  The backtest write names ``app_setting`` and not ``rule_threshold``: a v3 database has the latter,
+  so a shared write connection would answer it with a 500 from the upsert.
 * **The analysis cache is invalidated by a write.** A warmer ``/pace`` request is followed by a PUT,
   and the cache is asserted empty afterwards — the one call site
   ``AnalysisCache.invalidate``'s docstring reserved for this milestone.
@@ -61,6 +68,8 @@ from app.analysis.rules import SPECS, ThresholdScope, resolve_thresholds
 from app.api.cache import AnalysisCache
 from app.api.schemas import (
     EXCLUDED_SETTINGS_FIELDS,
+    BacktestAssumptionsOut,
+    BacktestDefaultsOut,
     RefreshPolicyOut,
     SettingsResponse,
     ThresholdsResetOut,
@@ -154,6 +163,19 @@ def second_series(conn: sqlite3.Connection) -> str:
     return SECOND_MARKET
 
 
+@pytest.fixture
+def writable(db_path: Path, conn: sqlite3.Connection) -> Path:
+    """Return a ``db_path`` whose file exists and is at the current schema version.
+
+    ``conn`` is requested for its side effect and named here because that is the whole point: a
+    backtest-defaults **write** refuses a database that is missing or predates ``app_setting`` (both
+    409s, pinned separately), while a *read* of an absent file is honest. So every test that writes
+    one term asks for this fixture, and the two tests that want the refusing states build their own
+    path.
+    """
+    return db_path
+
+
 def _app(registry: Registry, db_path: Path) -> FastAPI:
     """Build an app over ``db_path``, which is where its connection and cache come from."""
     return create_app(registry=registry, db_path=db_path)
@@ -191,6 +213,20 @@ def _stored(db_path: Path, market: str | None = None) -> dict[ThresholdScope, di
     connection = connect(db_path)
     try:
         return store.read_rule_thresholds(connection, market)
+    finally:
+        connection.close()
+
+
+def _stored_terms(db_path: Path) -> str | None:
+    """Return the raw stored backtest-defaults value, or ``None`` — on this test's own connection.
+
+    The backtest half of :func:`_stored`, and for the same reason: "nothing was written" has to be
+    a fact about the database rather than a claim about a response. ``None`` is the whole of the
+    assertion — a refused write must leave ``app_setting`` with no ``backtest`` row at all.
+    """
+    connection = connect(db_path)
+    try:
+        return store.read_setting(connection, "backtest")
     finally:
         connection.close()
 
@@ -657,10 +693,318 @@ def test_an_unknown_market_reset_is_a_404(registry: Registry, db_path: Path) -> 
     assert "not_a_market" in response.json()["detail"]
 
 
+# --- the backtest-defaults write --------------------------------------------------------------
+
+
+def test_the_stored_terms_replace_the_analysis_layers_defaults(
+    registry: Registry, writable: Path
+) -> None:
+    """A written term is what a fresh ``GET`` reports, and every other term keeps its default.
+
+    The overlay claim in its simplest form: one name submitted, one name changed. Asserted against
+    ``BacktestAssumptions()`` for the six untouched terms rather than against copied literals — the
+    module docstring's rule — so a drift in the analysis layer's defaults is a failure here too.
+    """
+    client = _client(registry, writable)
+
+    response = client.put("/api/settings/backtest", json={"fee_rate": 0.0015})
+
+    assert response.status_code == 200
+    written = BacktestDefaultsOut.model_validate(response.json())
+    assert written.written == 1
+
+    payload = SettingsResponse.model_validate(client.get("/api/settings").json())
+    honest = BacktestAssumptions()
+    assert payload.backtest.fee_rate == 0.0015
+    assert payload.backtest.monthly_amount == honest.monthly_amount
+    assert payload.backtest.lump_sum_amount == honest.lump_sum_amount
+    assert payload.backtest.slippage_rate == honest.slippage_rate
+    assert payload.backtest.cash_return == honest.cash_return
+    assert payload.backtest.fill == honest.fill
+
+
+def test_a_second_write_keeps_the_first_writes_term(registry: Registry, writable: Path) -> None:
+    """The write is a partial overlay: a name the second body omits is left as it was stored."""
+    client = _client(registry, writable)
+    assert client.put("/api/settings/backtest", json={"fee_rate": 0.0015}).status_code == 200
+
+    response = client.put("/api/settings/backtest", json={"slippage_rate": 0.0005})
+
+    assert response.status_code == 200
+    payload = SettingsResponse.model_validate(client.get("/api/settings").json())
+    assert payload.backtest.fee_rate == 0.0015
+    assert payload.backtest.slippage_rate == 0.0005
+
+
+def test_the_answer_is_the_state_the_write_left(registry: Registry, writable: Path) -> None:
+    """``backtest`` is re-read from the database; ``written`` counts the terms the body named."""
+    client = _client(registry, writable)
+
+    response = client.put(
+        "/api/settings/backtest", json={"monthly_amount": 350.0, "cash_return": 0.02}
+    )
+
+    assert response.status_code == 200
+    written = BacktestDefaultsOut.model_validate(response.json())
+    assert written.written == 2
+
+    read_back = SettingsResponse.model_validate(client.get("/api/settings").json())
+    assert written.backtest == read_back.backtest
+    stored = _stored_terms(writable)
+    assert stored is not None
+    assert json.loads(stored)["monthly_amount"] == 350.0
+
+
+def test_a_rate_round_trips_through_json_exactly(registry: Registry, writable: Path) -> None:
+    """``0.0015`` is stored and read back as the same float, not a rounded one.
+
+    The stored value is one JSON object, so the claim is float repr identity through
+    ``json.dumps``/``json.loads`` — no decimal formatting, no rounding to cents.
+    """
+    client = _client(registry, writable)
+
+    assert client.put("/api/settings/backtest", json={"fee_rate": 0.0015}).status_code == 200
+
+    payload = SettingsResponse.model_validate(client.get("/api/settings").json())
+    assert payload.backtest.fee_rate == 0.0015
+    assert repr(payload.backtest.fee_rate) == repr(0.0015)
+
+
+def test_a_non_zero_tax_rate_is_the_analysis_layers_own_refusal(
+    registry: Registry, writable: Path
+) -> None:
+    """The milestone's central claim, proved twice: the layer's sentence, and nothing stored.
+
+    ``0.25`` is the plan's own example. The 422's ``detail`` is
+    :class:`~app.analysis.backtest.BacktestAssumptions`' message — "no tax is modelled" and "not the
+    owner's tax" — rather than a pydantic error about a field. The second assertion is the one that
+    makes this more than a status code: ``app_setting`` holds no ``backtest`` row afterwards, read
+    on a connection this test owns.
+    """
+    client = _client(registry, writable)
+
+    response = client.put("/api/settings/backtest", json={"tax_rate": 0.25})
+
+    assert response.status_code == 422
+    detail = response.json()["detail"]
+    assert "no tax is modelled" in detail
+    assert "not the owner's tax" in detail
+    assert _stored_terms(writable) is None
+    payload = SettingsResponse.model_validate(client.get("/api/settings").json())
+    assert payload.backtest == BacktestAssumptionsOut.from_assumptions(BacktestAssumptions())
+
+
+def test_a_non_positive_amount_is_refused_and_persists_nothing(
+    registry: Registry, writable: Path
+) -> None:
+    """A plan that contributes nothing is not a plan, and the layer's sentence says which term."""
+    client = _client(registry, writable)
+
+    response = client.put("/api/settings/backtest", json={"monthly_amount": 0.0})
+
+    assert response.status_code == 422
+    assert "monthly_amount must be strictly positive" in response.json()["detail"]
+    assert _stored_terms(writable) is None
+
+
+def test_a_negative_rate_is_refused_and_persists_nothing(
+    registry: Registry, writable: Path
+) -> None:
+    """A negative fee would pay the plan to trade; the layer refuses it and nothing lands."""
+    client = _client(registry, writable)
+
+    response = client.put("/api/settings/backtest", json={"fee_rate": -0.01})
+
+    assert response.status_code == 422
+    assert "fee_rate must be zero or positive" in response.json()["detail"]
+    assert _stored_terms(writable) is None
+
+
+def test_a_json_true_is_refused_rather_than_read_as_a_full_fee(
+    registry: Registry, writable: Path
+) -> None:
+    """``true`` must not become ``1.0`` — the body model's ``strict`` alias is what stops it.
+
+    Pydantic's lax mode coerces ``True`` to ``1.0``, so a non-strict body would store a 100 % fee
+    and make :class:`~app.analysis.backtest.BacktestAssumptions`' explicit bool refusal unreachable
+    through this route. Nothing is stored, which is the proof that the value never became a number.
+    """
+    client = _client(registry, writable)
+
+    response = client.put("/api/settings/backtest", json={"fee_rate": True})
+
+    assert response.status_code == 422
+    assert response.json()["detail"][0]["loc"] == ["body", "fee_rate"]
+    assert _stored_terms(writable) is None
+
+
+def test_a_non_finite_term_is_a_422_naming_the_field(registry: Registry, writable: Path) -> None:
+    """JSON has no literal for ``NaN``, so it arrives as text — refused by the finite alias."""
+    client = _client(registry, writable)
+
+    response = client.put(
+        "/api/settings/backtest",
+        content=json.dumps({"monthly_amount": "NaN"}),
+        headers={"content-type": "application/json"},
+    )
+
+    assert response.status_code == 422
+    assert response.json()["detail"][0]["loc"] == ["body", "monthly_amount"]
+    assert _stored_terms(writable) is None
+
+
+def test_an_unknown_term_is_a_422_naming_the_body(registry: Registry, writable: Path) -> None:
+    """``extra="forbid"``: a term this model does not have is a typo, not a field to drop."""
+    client = _client(registry, writable)
+
+    response = client.put("/api/settings/backtest", json={"management_fee": 0.01})
+
+    assert response.status_code == 422
+    assert response.json()["detail"][0]["loc"] == ["body", "management_fee"]
+    assert _stored_terms(writable) is None
+
+
+def test_an_empty_body_is_refused(registry: Registry, writable: Path) -> None:
+    """A write with no terms is a form that lost its values, not a no-op to answer 200 to."""
+    client = _client(registry, writable)
+
+    response = client.put("/api/settings/backtest", json={})
+
+    assert response.status_code == 422
+    assert "at least one term" in response.json()["detail"][0]["msg"]
+    assert _stored_terms(writable) is None
+
+
+def test_an_explicit_null_term_is_refused_rather_than_ignored(
+    registry: Registry, writable: Path
+) -> None:
+    """``{"fee_rate": null}`` asked to clear a term; there is no null term to clear it to."""
+    client = _client(registry, writable)
+
+    response = client.put("/api/settings/backtest", json={"fee_rate": None})
+
+    assert response.status_code == 422
+    assert "may not be null" in response.json()["detail"][0]["msg"]
+    assert _stored_terms(writable) is None
+
+
+def test_a_backtest_write_against_a_missing_database_is_a_409(
+    registry: Registry, tmp_path: Path
+) -> None:
+    """The write never answers from ``get_connection``'s in-memory stand-in, and creates nothing."""
+    absent = tmp_path / "never-ingested" / "market.db"
+    client = TestClient(_app(registry, absent))
+
+    response = client.put("/api/settings/backtest", json={"fee_rate": 0.0015})
+
+    assert response.status_code == 409
+    assert "make ingest" in response.json()["detail"]
+    assert not absent.exists()
+    assert not absent.parent.exists()
+
+
+def test_a_backtest_write_against_a_pre_v4_database_is_a_409_naming_app_setting(
+    registry: Registry, tmp_path: Path
+) -> None:
+    """The sharp edge: a v3 file has ``rule_threshold`` but not ``app_setting``.
+
+    A shared write connection would pass this database through its gate and then raise
+    ``OperationalError: no such table: app_setting`` from the upsert — a 500 where a 409 belongs. So
+    the route's own dependency probes ``app_setting``, and the migration is left to the CLI rather
+    than performed by a request (asserted: the table is still absent afterwards).
+    """
+    path = tmp_path / "market.db"
+    connection = connect(path)
+    try:
+        init_db(connection)
+        connection.execute("DROP TABLE app_setting")
+    finally:
+        connection.close()
+    client = TestClient(_app(registry, path))
+
+    response = client.put("/api/settings/backtest", json={"fee_rate": 0.0015})
+
+    assert response.status_code == 409
+    detail = response.json()["detail"]
+    assert "app_setting" in detail
+    assert "make ingest" in detail
+
+    check = connect(path)
+    try:
+        assert not store.has_app_setting_table(check)
+    finally:
+        check.close()
+
+
+def test_a_corrupt_stored_value_is_a_409_naming_the_key_not_a_500(
+    registry: Registry, db_path: Path, conn: sqlite3.Connection
+) -> None:
+    """A hand-written row that is not a number refuses the read with a message a person can act on.
+
+    ``store.upsert_setting`` is string in, string out and format-agnostic, so nothing stops a raw
+    ``"abc"`` reaching the table outside this API. Answering 500 (or silently substituting a default
+    and showing terms the database does not hold) is what
+    :func:`~app.ingest.store.read_user_series`' docstring refuses for its own reader; the 409 names
+    the key and the route that rewrites it.
+    """
+    store.upsert_setting(conn, key="backtest", value=json.dumps({"monthly_amount": "abc"}))
+    client = _client(registry, db_path)
+
+    response = client.get("/api/settings")
+
+    assert response.status_code == 409
+    detail = response.json()["detail"]
+    assert "backtest" in detail
+    assert "PUT /api/settings/backtest" in detail
+
+
+def test_a_stored_value_with_an_unknown_term_still_reads(
+    registry: Registry, db_path: Path, conn: sqlite3.Connection
+) -> None:
+    """A term this phase does not know about is ignored: the row is newer, not broken.
+
+    ``app_setting`` is unversioned, so a term renamed or dropped by a later phase must not make
+    ``/api/settings`` unreadable. The unknown key simply stops applying, and the known ones that
+    were stored are honoured.
+    """
+    store.upsert_setting(
+        conn,
+        key="backtest",
+        value=json.dumps({"fee_rate": 0.002, "withholding_rate": 0.1}),
+    )
+    client = _client(registry, db_path)
+
+    response = client.get("/api/settings")
+
+    assert response.status_code == 200
+    payload = SettingsResponse.model_validate(response.json())
+    assert payload.backtest.fee_rate == 0.002
+
+
+def test_a_backtest_write_leaves_the_analysis_cache_alone(
+    registry: Registry, db_path: Path, seeded: str
+) -> None:
+    """No cache call, and that is the milestone's scope boundary rather than an omission.
+
+    ``POST /api/markets/{market_id}/backtest`` takes its terms from its own body, and the cache key
+    carries no backtest term, so nothing cached is stale. The stored block reaches the backtest tab
+    because the tab is seeded from ``GET /api/settings`` (phase 7's D10).
+    """
+    app = _app(registry, db_path)
+    client = TestClient(app)
+    cache = _cache(app)
+    assert client.get(f"/api/markets/{seeded}/pace").status_code == 200
+    assert len(cache) == 1
+
+    assert client.put("/api/settings/backtest", json={"fee_rate": 0.0015}).status_code == 200
+
+    assert len(cache) == 1
+
+
 # --- wiring, and the write-connection honesty latch -------------------------------------------
 
 
-def test_the_three_settings_routes_exist_on_the_app(registry: Registry, db_path: Path) -> None:
+def test_the_four_settings_routes_exist_on_the_app(registry: Registry, db_path: Path) -> None:
     """The router is registered, so the paths are reachable rather than merely importable.
 
     Read off the app's OpenAPI document rather than by walking ``app.routes``: this FastAPI version
@@ -674,6 +1018,7 @@ def test_the_three_settings_routes_exist_on_the_app(registry: Registry, db_path:
     assert set(paths["/api/settings"]) == {"get"}
     assert set(paths["/api/settings/thresholds"]) == {"put"}
     assert set(paths["/api/settings/thresholds/reset"]) == {"post"}
+    assert set(paths["/api/settings/backtest"]) == {"put"}
 
 
 def test_a_put_against_a_missing_database_is_a_409_and_creates_nothing(
@@ -753,6 +1098,7 @@ def test_every_settings_payload_dumps_without_a_non_finite_float(
         client.get("/api/settings").json(),
         client.put("/api/settings/thresholds", json={"values": REWEIGHTING}).json(),
         client.post("/api/settings/thresholds/reset").json(),
+        client.put("/api/settings/backtest", json={"fee_rate": 0.0015}).json(),
     ]
 
     for body in bodies:
