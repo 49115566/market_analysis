@@ -28,6 +28,12 @@
 //   * `window.history.replaceState(null, '', '/')`, because jsdom's location persists across tests
 //     in a file and a test that navigates would otherwise set the next test's starting route;
 //   * `vi.unstubAllGlobals()`, to put the real `fetch` back.
+//
+// Phase 8 turned `/settings` into a real route, so the "not a market at all" case now uses
+// `/nonsense` and the three pages get a block of their own. That is the R7 rewrite: the new
+// assertions are *stronger* than the ones they replaced — a heading, an intro, a header link with
+// `aria-current`, an absent tab strip, a present 21-row rail, the footer and an unchanged pathname,
+// rather than a single not-found sentence.
 
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
@@ -54,10 +60,13 @@ import {
   yearBefore,
 } from './LeftRail'
 import { FLAGS_LABEL, NO_FLAGS_NOTE, RECORD_LABEL } from '../screens/DataQualityTab'
+import { COMPARE_HEADING, COMPARE_INTRO } from '../screens/ComparePage'
+import { GLOSSARY_HEADING, GLOSSARY_INTRO } from '../screens/GlossaryPage'
 import { NOT_STORED, YIELD_NOT_CHARTED } from '../screens/OverviewTab'
+import { SETTINGS_HEADING, SETTINGS_INTRO } from '../screens/SettingsPage'
 import { NOT_ADVICE, notFoundMessage } from './Shell'
 import { Sparkline, sparklinePoints } from './Sparkline'
-import { TAB_LABELS, TABS, type TabId } from './router'
+import { PAGE_LABELS, PAGES, TAB_LABELS, TABS, pageHref, type PageId, type TabId } from './router'
 
 afterEach(() => {
   cleanup()
@@ -788,11 +797,146 @@ describe('routes this app does not have', () => {
 
   it('shows a not-found panel for a path that is not a market at all', async () => {
     stubApi()
-    window.history.replaceState(null, '', '/settings')
+    window.history.replaceState(null, '', '/nonsense')
     await renderShell()
 
-    expect(screen.getByRole('alert')).toHaveTextContent(notFoundMessage('/settings'))
+    expect(screen.getByRole('alert')).toHaveTextContent(notFoundMessage('/nonsense'))
     expect(screen.queryByRole('navigation', { name: 'Market tabs' })).not.toBeInTheDocument()
+  })
+
+  it('treats a page path with a second segment as unknown rather than as that page', async () => {
+    // `/settings/x` is not a page, so it gets the not-found panel — the same panel this file used to
+    // assert for `/settings` itself, which is now a real route.
+    stubApi()
+    window.history.replaceState(null, '', '/settings/x')
+    await renderShell()
+
+    expect(screen.getByRole('alert')).toHaveTextContent(notFoundMessage('/settings/x'))
+    expect(railLinks()).toHaveLength(21)
+  })
+})
+
+/**
+ * What each page says, keyed by its id.
+ *
+ * A total `Record<PageId, …>` rather than a second parallel list: a fourth page added to `PAGES` is a
+ * compile error here until someone states what it renders, and the test below derives its cases from
+ * `PAGES` so reordering is one line.
+ */
+const PAGE_CONTENT: Record<PageId, { readonly heading: string; readonly intro: string }> = {
+  settings: { heading: SETTINGS_HEADING, intro: SETTINGS_INTRO },
+  glossary: { heading: GLOSSARY_HEADING, intro: GLOSSARY_INTRO },
+  compare: { heading: COMPARE_HEADING, intro: COMPARE_INTRO },
+}
+
+/** The header's page links, in DOM order. */
+function pageLinks(): HTMLElement[] {
+  return within(screen.getByRole('navigation', { name: 'Pages' })).getAllByRole('link')
+}
+
+describe('the three top-level pages', () => {
+  it.each(PAGES)('renders /%s as its own page, with the rail and no tab strip', async (page) => {
+    stubApi()
+    window.history.replaceState(null, '', pageHref(page))
+    await renderShell()
+
+    const pane = mainPane()
+    expect(within(pane).getByRole('heading', { level: 2 })).toHaveTextContent(
+      PAGE_CONTENT[page].heading,
+    )
+    expect(within(pane).getByText(PAGE_CONTENT[page].intro)).toBeInTheDocument()
+
+    // D9: the rail stays because it is the app's navigation, and the tab strip does not render because
+    // tabs are a per-market control.
+    expect(railLinks()).toHaveLength(21)
+    expect(screen.queryByRole('navigation', { name: 'Market tabs' })).not.toBeInTheDocument()
+
+    // The shell's own furniture still applies: the not-advice footer, and no alert dressed up as a
+    // failure on a screen that requested nothing.
+    expect(screen.getByText(NOT_ADVICE)).toBeInTheDocument()
+    expect(screen.getByRole('heading', { level: 1 })).toHaveTextContent('Market Analysis')
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+
+    // The header marks the page being read, exactly once — and no rail row is current on a page
+    // route, because `marketId` is null there.
+    const current = pageLinks().filter((link) => link.getAttribute('aria-current') === 'page')
+    expect(current.map((link) => link.textContent)).toEqual([PAGE_LABELS[page]])
+    expect(railLinks().filter((link) => link.getAttribute('aria-current') === 'page')).toHaveLength(
+      0,
+    )
+
+    // A page must not be redirected by the `/` rule, which is the trap `parseRoute` returning
+    // `unknown` for `/settings` used to be.
+    expect(window.location.pathname).toBe(pageHref(page))
+  })
+
+  it.each(PAGES)('gives %s a heading that matches its header link', async (page) => {
+    stubApi()
+    window.history.replaceState(null, '', pageHref(page))
+    await renderShell()
+
+    // The label is spelled once in `PAGE_LABELS`, so the link and the page cannot disagree about what
+    // the page is called.
+    expect(within(mainPane()).getByRole('heading', { level: 2 })).toHaveTextContent(
+      PAGE_LABELS[page],
+    )
+  })
+
+  it('renders the three header links with their labels, in PAGES order', async () => {
+    stubApi()
+    await renderShell()
+
+    // The shape the tab-strip test already uses: derived from the label map, so reordering `PAGES` is
+    // one line here rather than three test edits.
+    expect(pageLinks().map((link) => link.textContent)).toEqual(
+      PAGES.map((page) => PAGE_LABELS[page]),
+    )
+    expect(pageLinks().map((link) => link.getAttribute('href'))).toEqual([
+      '/settings',
+      '/glossary',
+      '/compare',
+    ])
+    // No page is current on a market route.
+    expect(pageLinks().filter((link) => link.getAttribute('aria-current') === 'page')).toHaveLength(
+      0,
+    )
+  })
+
+  it('switches to a page when its header link is clicked, without a reload', async () => {
+    stubApi()
+    await renderShell()
+
+    fireEvent.click(within(screen.getByRole('navigation', { name: 'Pages' })).getByRole('link', {
+      name: PAGE_LABELS.glossary,
+    }))
+
+    expect(await within(mainPane()).findByText(GLOSSARY_INTRO)).toBeInTheDocument()
+    expect(window.location.pathname).toBe(pageHref('glossary'))
+    expect(within(mainPane()).getByRole('heading', { level: 2 })).toHaveTextContent(
+      GLOSSARY_HEADING,
+    )
+    // And back to the market list, which is the other half of "the rail is global navigation".
+    fireEvent.click(within(screen.getByRole('navigation', { name: 'Pages' })).getByRole('link', {
+      name: PAGE_LABELS.compare,
+    }))
+    expect(await within(mainPane()).findByText(COMPARE_INTRO)).toBeInTheDocument()
+    expect(window.location.pathname).toBe(pageHref('compare'))
+  })
+
+  it('does not leave the page route current once a market is open again', async () => {
+    stubApi()
+    window.history.replaceState(null, '', pageHref('settings'))
+    await renderShell()
+
+    fireEvent.click(screen.getByRole('link', { name: 'Gold' }))
+
+    expect(await within(mainPane()).findByRole('img', { name: 'Gold chart' })).toBeInTheDocument()
+    expect(window.location.pathname).toBe('/markets/gold/overview')
+    // The header link stops being current, and the strip comes back: the page route is finished.
+    expect(pageLinks().filter((link) => link.getAttribute('aria-current') === 'page')).toHaveLength(
+      0,
+    )
+    expect(screen.getByRole('navigation', { name: 'Market tabs' })).toBeInTheDocument()
   })
 })
 
