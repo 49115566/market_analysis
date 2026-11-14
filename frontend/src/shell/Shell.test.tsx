@@ -49,16 +49,19 @@ import settingsFixture from '../api/__fixtures__/settings.json'
 import statsFixture from '../api/__fixtures__/stats_sp500.json'
 import App from '../App'
 import {
+  ADD_MARKET_LABEL,
   ASSET_CLASS_LABELS,
   FLAG_SEVERITY,
   PACE_BAND_LABELS,
   YIELD_NO_PACE,
   groupByAssetClass,
   healthLabel,
+  isGraded,
   rowSeverity,
   sparklineWindow,
   yearBefore,
 } from './LeftRail'
+import { FORM_HEADING, FIELD_LABELS } from '../screens/AddMarketPanel'
 import { FLAGS_LABEL, NO_FLAGS_NOTE, RECORD_LABEL } from '../screens/DataQualityTab'
 import { COMPARE_HEADING, COMPARE_INTRO } from '../screens/ComparePage'
 import { GLOSSARY_HEADING, GLOSSARY_INTRO } from '../screens/GlossaryPage'
@@ -110,7 +113,53 @@ interface StubOptions {
   readonly marketsFailure?: { readonly status: number; readonly detail: string }
   /** Answer every `/series` request with the shape a yield series gets: a 409. */
   readonly seriesFailure?: boolean
+  /**
+   * The rows every `GET /api/markets` **after the first** answers with.
+   *
+   * The add flow re-reads the rail when its run closes, so a test that wants to see the new market
+   * appear answers the first read with the 21 curated rows and the second with those plus the added
+   * one — which is exactly what the server does once the write has landed.
+   */
+  readonly rowsAfterAdd?: readonly MarketRow[]
+  /** Answer `POST /api/markets` with a refusal instead of a 201. */
+  readonly addFailure?: { readonly status: number; readonly detail: string }
 }
+
+/** The row `POST /api/markets` answers with: the registry half present, `health: null` by design. */
+const ADDED_ROW: MarketRow = {
+  ...ROWS[0],
+  id: 'gspc',
+  name: 'S&P 500 Composite',
+  health: null,
+  flags: ['unverified'],
+  badge: null,
+}
+
+/**
+ * The snapshot a run for an added market answers with when no source could answer.
+ *
+ * A failed series carries no flags of its own for one that never landed, which is why the panel
+ * names `unverified` + `all_sources_failed` itself — and why the row the rail re-reads carries them
+ * at the top level, where the dot grades them (milestone 10's headline case).
+ */
+const FAILED_SNAPSHOT = {
+  run_id: 7,
+  status: 'failed',
+  mode: 'incremental',
+  started_at: '2026-11-12T00:00:00Z',
+  finished_at: '2026-11-12T00:00:04Z',
+  note: null,
+  total: 1,
+  ok: 0,
+  failed: 1,
+  skipped: 0,
+  seeded: 0,
+  series: [
+    { slug: 'gspc', kind: 'series_failed', source: null, rows: 0, flags: [], skipped: false, message: '' },
+  ],
+  summary: null,
+}
+
 
 /**
  * The analysis bodies the Overview tab reads.
@@ -141,17 +190,35 @@ function stubApi(options: StubOptions = {}): ApiStub {
   const rows = options.rows ?? ROWS
   const requests: string[] = []
   const seriesRequests: string[] = []
+  // How many `GET /api/markets` reads have been answered, so `rowsAfterAdd` can apply to the second.
+  let marketReads = 0
 
-  vi.stubGlobal('fetch', (input: RequestInfo | URL) => {
+  vi.stubGlobal('fetch', (input: RequestInfo | URL, init?: RequestInit) => {
     const url = String(input)
+    const method = init?.method ?? 'GET'
     requests.push(url)
+
+    if (url === '/api/markets' && method === 'POST') {
+      if (options.addFailure !== undefined) {
+        const failure = options.addFailure
+        return Promise.resolve(jsonResponse({ detail: failure.detail }, failure.status))
+      }
+      return Promise.resolve(jsonResponse({ market: ADDED_ROW, run_id: 7, status: 'running' }, 201))
+    }
 
     if (url === '/api/markets') {
       if (options.marketsFailure !== undefined) {
         const failure = options.marketsFailure
         return Promise.resolve(jsonResponse({ detail: failure.detail }, failure.status))
       }
-      return Promise.resolve(jsonResponse({ markets: rows }))
+      marketReads += 1
+      const after = options.rowsAfterAdd
+      const body = after !== undefined && marketReads > 1 ? [...rows, ...after] : rows
+      return Promise.resolve(jsonResponse({ markets: body }))
+    }
+
+    if (/^\/api\/refresh\/\d+$/.test(url)) {
+      return Promise.resolve(jsonResponse(FAILED_SNAPSHOT))
     }
 
     if (/^\/api\/markets\/[^/?]+\/series/.test(url)) {
@@ -205,6 +272,17 @@ function railLinks(): HTMLElement[] {
  */
 function mainPane(): HTMLElement {
   return screen.getByRole('main')
+}
+
+/**
+ * The add-market panel, by its own labelled region.
+ *
+ * Scoped rather than queried document-wide because the Overview tab's control bar owns a
+ * "Currency" control too: an unscoped `getByLabelText('Currency')` finds two nodes, and the failure
+ * reads as a duplicate-label bug rather than as a query that was not scoped.
+ */
+function addPanel(): HTMLElement {
+  return screen.getByRole('region', { name: FORM_HEADING })
 }
 
 /** A fixture row with fields overridden, for the states no recorded row is in. */
@@ -391,6 +469,100 @@ describe('the left rail', () => {
   })
 })
 
+describe('the add-market entry point', () => {
+  it('appears exactly once, and inside the Markets landmark', async () => {
+    stubApi()
+    await renderShell()
+
+    const rail = screen.getByRole('navigation', { name: 'Markets' })
+    const buttons = within(rail).getAllByRole('button', { name: ADD_MARKET_LABEL })
+    expect(buttons).toHaveLength(1)
+    // Once in the whole document, too: a second entry point elsewhere would pass the query above.
+    expect(screen.getAllByRole('button', { name: ADD_MARKET_LABEL })).toHaveLength(1)
+    // A button, not a link: it is not a market, so it must not be counted among the rail's rows.
+    expect(within(rail).queryByRole('link', { name: ADD_MARKET_LABEL })).toBeNull()
+    expect(railLinks()).toHaveLength(21)
+  })
+
+  it('opens the panel, which asks for nothing until it is submitted', async () => {
+    const stub = stubApi()
+    await renderShell()
+    // R10: nothing is rendered while closed, so the pane's own heading is still the only one.
+    expect(within(mainPane()).queryByRole('heading', { name: FORM_HEADING })).toBeNull()
+
+    fireEvent.click(screen.getByRole('button', { name: ADD_MARKET_LABEL }))
+
+    const panel = addPanel()
+    expect(within(panel).getByLabelText(FIELD_LABELS.ticker)).toHaveValue('')
+    expect(within(panel).getByLabelText(FIELD_LABELS.currency)).toHaveValue('')
+    // Opening a form is not a request: no `/api/refresh` and no `POST /api/markets` yet, which is
+    // why this test needs no route for either.
+    expect(stub.requests.filter((url) => url.includes('/api/refresh'))).toEqual([])
+  })
+
+  it('closes and leaves the pane it was opened over', async () => {
+    stubApi()
+    await renderShell()
+    fireEvent.click(screen.getByRole('button', { name: ADD_MARKET_LABEL }))
+
+    fireEvent.click(within(addPanel()).getByRole('button', { name: 'Close' }))
+
+    expect(screen.queryByRole('region', { name: FORM_HEADING })).toBeNull()
+    // The route did not move, and the tab panel is back — the panel is a control, not a page.
+    expect(window.location.pathname).toBe('/markets/sp500/overview')
+    expect(
+      await within(mainPane()).findByRole('img', { name: 'S&P 500 chart' }),
+    ).toBeInTheDocument()
+  })
+
+  it('re-reads the rail when the run closes, so a failed fetch is flagged where it is seen', async () => {
+    // The headline case, end to end: the add is accepted, the fetch fails, the rail re-reads, and
+    // the new row carries the two flags with a problem dot — the market is not dropped.
+    const broken = {
+      ...ADDED_ROW,
+      health: null,
+      flags: ['unverified', 'all_sources_failed'],
+    }
+    const stub = stubApi({ rowsAfterAdd: [broken] })
+    await renderShell()
+    fireEvent.click(screen.getByRole('button', { name: ADD_MARKET_LABEL }))
+
+    // The rail before the add has no such market.
+    expect(screen.queryByRole('link', { name: ADDED_ROW.name })).toBeNull()
+
+    const panel = addPanel()
+    fireEvent.change(within(panel).getByLabelText(FIELD_LABELS.ticker), {
+      target: { value: '^GSPC' },
+    })
+    fireEvent.change(within(panel).getByLabelText(FIELD_LABELS.name), {
+      target: { value: ADDED_ROW.name },
+    })
+    fireEvent.change(within(panel).getByLabelText(FIELD_LABELS.currency), {
+      target: { value: 'USD' },
+    })
+    fireEvent.change(within(panel).getByLabelText(FIELD_LABELS.note), {
+      target: { value: 'the broadest US large-cap index, read against everything else' },
+    })
+    fireEvent.click(within(panel).getByRole('button', { name: 'Add market' }))
+
+    // The 201 landed, so the panel polled its run; the run closed, so the rail was re-read. The
+    // budget is explicit because this is six async hops — the 201, the snapshot, the ending, the
+    // reload, the second `/api/markets` and a 22-row rail redraw — and RTL's 1 s default is not
+    // enough for that chain when the suite is running its other files at the same time.
+    expect(
+      await screen.findByRole('link', { name: ADDED_ROW.name }, { timeout: 5000 }),
+    ).toBeInTheDocument()
+    expect(stub.requests).toContain('/api/refresh/7')
+
+    const row = screen.getByRole('link', { name: ADDED_ROW.name }).parentElement as HTMLElement
+    expect(
+      within(row).getByRole('img', {
+        name: 'Health: 2 problems: unverified, all sources failed',
+      }),
+    ).toBeInTheDocument()
+  })
+})
+
 describe('the health dot and the flag table', () => {
   it('grades every one of the thirteen flags', () => {
     // Totality is what stops a flag added on the wire rendering as an unmarked dot.
@@ -425,6 +597,40 @@ describe('the health dot and the flag table', () => {
     const drifted = rowWith({ flags: ['a_flag_from_a_later_phase'] })
     expect(rowSeverity(drifted)).toBe('warning')
     expect(healthLabel(drifted)).toBe('Health: 1 warning: a flag from a later phase')
+  })
+
+  it('grades a never-landed row by its flags, and calls a flagless one not ingested', () => {
+    // Milestone 10's headline case: a source answered nothing, so the row has no health and carries
+    // `unverified` + `all_sources_failed` at the top level. Calling that "not ingested" and giving
+    // it the muted colour is the misreporting this milestone exists to remove.
+    const broken = rowWith({ health: null, flags: ['unverified', 'all_sources_failed'], badge: null })
+    expect(isGraded(broken)).toBe(true)
+    expect(healthLabel(broken)).toBe('Health: 2 problems: unverified, all sources failed')
+    expect(rowSeverity(broken)).toBe('problem')
+
+    // A row that never landed and recorded nothing keeps the plain state — `Shell.test.tsx`'s own
+    // never-ingested case, which must keep reading as it did.
+    const quiet = rowWith({ health: null, flags: [], badge: null })
+    expect(isGraded(quiet)).toBe(false)
+    expect(healthLabel(quiet)).toBe('Health: not ingested')
+  })
+
+  it('draws a never-landed row’s dot in the problem colour, not the muted one', async () => {
+    const broken = rowWith({
+      id: 'probe',
+      name: 'Probe Market',
+      health: null,
+      flags: ['unverified', 'all_sources_failed'],
+      badge: null,
+    })
+    stubApi({ rows: [broken] })
+    window.history.replaceState(null, '', '/markets/probe/overview')
+    render(<App />)
+
+    const dot = await screen.findByRole('img', { name: /^Health: 2 problems:/ })
+    expect(dot).toHaveAccessibleName('Health: 2 problems: unverified, all sources failed')
+    // The colour is the whole content of the dot, so its style is what a sighted reader sees.
+    expect(dot.style.background).toContain('--color-state-negative')
   })
 })
 

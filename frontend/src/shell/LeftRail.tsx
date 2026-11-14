@@ -12,8 +12,13 @@
 //
 // 2. **`health: null` is a state, not an omission.** A registry entry that has never been ingested
 //    still gets a row: the promise phase 1 made (broken series are flagged, never silently dropped)
-//    is kept here or broken here. It gets a muted dot that says "not ingested" and no sparkline
-//    request, because there is nothing to plot.
+//    is kept here or broken here. A row that never landed and has *no* flags gets a muted dot that
+//    says "not ingested" and no sparkline request, because there is nothing to plot — and nothing
+//    recorded either. A row that never landed but *does* carry flags is graded by them (milestone
+//    10): `flags` sits at the top level of `MarketRow` precisely because it is the only record of a
+//    failed attempt on a series with no health row, and reading that row as a grey "not ingested"
+//    would hide the one thing an operator most needs to see. `isGraded` is the single predicate the
+//    dot's colour and its accessible name share, so the two cannot disagree.
 //
 // 3. **`measure: 'yield'` gets no pace badge (plan R5).** Every analysis route answers 409 for such
 //    a series, so the badge would be a permanent error beside a permanent row. Instead the cell
@@ -194,14 +199,33 @@ export function rowSeverity(market: MarketRow): Severity {
 }
 
 /**
+ * Whether a row's flags are the thing to grade, or whether it is simply "not ingested".
+ *
+ * The one predicate `healthLabel` and `HealthDot` share, so the dot's colour and its spoken name
+ * cannot disagree about which state a row is in.
+ *
+ * `health === null` with **no** flags is the plain never-ingested state: nothing landed and nothing
+ * was recorded as failing, so there is no severity to grade and the dot is muted. `health === null`
+ * *with* flags is a row whose fetch was attempted and failed — `unverified` +
+ * `all_sources_failed`, in the one case the top-level `flags` array exists for — and grading it is
+ * the whole point (milestone 10): a market a source never answered for must be flagged where the
+ * person can see it rather than shown as a quiet grey row.
+ */
+export function isGraded(market: MarketRow): boolean {
+  return market.health !== null || market.flags.length > 0
+}
+
+/**
  * The health dot's accessible name.
  *
- * `health === null` is "not ingested" — the state, not a warning about the data. Otherwise the name
- * counts the flags and names them, so a screen-reader user gets the same information the colour
- * gives a sighted one. `price_only` alone therefore reads as one note, never as a problem.
+ * A row that is not graded at all (`isGraded` false) is "not ingested" — the state, not a warning
+ * about the data. Otherwise the name counts the flags and names them, so a screen-reader user gets
+ * the same information the colour gives a sighted one. `price_only` alone therefore reads as one
+ * note, never as a problem, and a never-landed row with `unverified` + `all_sources_failed` reads as
+ * one problem naming both.
  */
 export function healthLabel(market: MarketRow): string {
-  if (market.health === null) return 'Health: not ingested'
+  if (!isGraded(market)) return 'Health: not ingested'
   if (market.flags.length === 0) return 'Health: good'
   const severity = rowSeverity(market)
   const noun = SEVERITY_NOUN[severity]
@@ -347,7 +371,9 @@ const noBadgeStyle: CSSProperties = {
 
 /** The health dot. `role="img"` because the colour is the whole content and needs a name. */
 function HealthDot({ market }: { readonly market: MarketRow }) {
-  const severity = market.health === null ? null : rowSeverity(market)
+  // `null` severity is the muted never-ingested dot, and it is reachable only for a row with no
+  // flags to grade — see `isGraded`, which the label reads too.
+  const severity = isGraded(market) ? rowSeverity(market) : null
   const colour = severity === null ? 'var(--color-text-muted)' : SEVERITY_COLOUR[severity]
   return (
     <span
@@ -397,20 +423,47 @@ export interface LeftRailProps {
   readonly search?: string
   /** Which tab a row's link should open; the shell keeps the reader on the tab they were on. */
   readonly tab?: TabId
+  /** Open the add-market panel. Required on purpose: see `ADD_MARKET_LABEL`. */
+  readonly onAddMarket: () => void
 }
 
 /**
- * The rail: seven groups, one row per market.
+ * The rail's add-market entry point, spelled once.
+ *
+ * Required rather than optional, following `Explain`'s decision 4: the description's left-rail line
+ * ends "an 'add market' entry point", so a rail without one is a rail that does not do its job, and
+ * an optional prop would let a call site ship that silently. A call site that genuinely wants no
+ * entry point has to pass a no-op where review can see it.
+ */
+export const ADD_MARKET_LABEL = 'Add a market'
+
+/**
+ * The rail: seven groups, one row per market, and the add-market entry point.
  *
  * The rows are real anchors carrying real `href`s, so a middle click, a copy-link and a deep link
  * all work without JavaScript. A plain left click is intercepted and routed (`isPlainLeftClick`),
  * which is the only place the app takes over from the browser.
+ *
+ * The entry point is a `<button type="button">` and deliberately **not** a `<li>` in any group and
+ * not an `<a>`: it is not a market, so it must not be reachable by "the rail's links" (the spike's
+ * counts and the tests' link assertions both mean markets) and it must not appear as a row with a
+ * health dot it has no health for. It sits above the first group, where a navigation list's "new"
+ * action belongs.
  */
-export function LeftRail({ markets, currentMarketId, search = '', tab = 'overview' }: LeftRailProps) {
+export function LeftRail({
+  markets,
+  currentMarketId,
+  search = '',
+  tab = 'overview',
+  onAddMarket,
+}: LeftRailProps) {
   const groups = groupByAssetClass(markets)
 
   return (
     <nav aria-label="Markets" style={railStyle}>
+      <button type="button" onClick={onAddMarket} style={addButtonStyle}>
+        {ADD_MARKET_LABEL}
+      </button>
       {groups.map((group) => (
         <section key={group.assetClass} aria-labelledby={`rail-${group.assetClass}`}>
           <h2 id={`rail-${group.assetClass}`} style={groupHeadingStyle}>
@@ -453,6 +506,21 @@ const railStyle: CSSProperties = {
   padding: 'var(--space-3) var(--space-2)',
   borderInlineEnd: 'var(--border-width-hairline) solid var(--color-border-hairline)',
   background: 'var(--color-surface-raised)',
+}
+
+// Full width and first in the rail, so it reads as the list's own action rather than as one row's.
+const addButtonStyle: CSSProperties = {
+  display: 'block',
+  width: '100%',
+  padding: 'var(--space-1) var(--space-2)',
+  border: 'var(--border-width-hairline) solid var(--color-border-control)',
+  borderRadius: 'var(--radius-sm)',
+  background: 'transparent',
+  color: 'var(--color-text-secondary)',
+  font: 'inherit',
+  fontSize: 'var(--font-size-sm)',
+  textAlign: 'left',
+  cursor: 'pointer',
 }
 
 // `h2` rather than a heading level faked with a div: the groups are what the rail's landmarks are
