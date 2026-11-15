@@ -26,6 +26,7 @@
 //   compare_sp500_gold_dax.json
 //                        GET /api/compare?markets=sp500,gold,dax              (default view)
 //   settings_keys.json   GET /api/settings/keys, after one dummy FRED key was added
+//   health.json          GET /api/health                                   (recorded with OFFLINE=1)
 //
 // The two phase-8 recordings are the newest of the set and each has a provenance detail worth
 // stating, because neither is reproducible from the file alone:
@@ -65,6 +66,22 @@
 // so a trailing mean over the returned values equals `/stats`'s figure only when there is no window.
 // Milestone 7's overlay-equality assertion depends on that, and nothing would notice a windowed
 // recording until it tried. This comment is here because a JSON file cannot carry one.
+//
+// The phase-9 health recording carries three provenance facts a reader would otherwise have to
+// guess, and the third is the one that matters most:
+//
+// * **`offline: true` only because `OFFLINE=1` preceded `create_app`.** `get_offline` reads
+//   `app.state.offline`, which `create_app` records from `Settings` at construction — so a recording
+//   whose environment variable was set *after* the app was built carries `offline: false` while
+//   looking perfectly valid.
+// * **This recording is stale, not fresh**, and that is a fact about the bundle rather than about
+//   the machine that recorded it: ingest decides staleness against its own clock, and the committed
+//   bundle's last bars are 2026-11-10/11. It therefore exercises the `stale: true` + counted branch
+//   (`stale_series: 11` of 21) and **not** the fresh one. `HealthPanel.test.tsx` says which
+//   conditions the recording covers and constructs the rest.
+// * **It is a scratch database's, never `data/market.db`'s.** One
+//   `python -m app.ingest.cli refresh --offline --db <scratch>` then one `TestClient(...).get(
+//   '/api/health')`, written with `json.dumps(..., indent=2)` like the other multi-KiB payloads.
 
 /// <reference types="node" />
 import { readFileSync, readdirSync } from 'node:fs'
@@ -79,6 +96,7 @@ import {
   backtest,
   compare,
   episodes,
+  health,
   markets,
   pace,
   peaks,
@@ -107,6 +125,7 @@ import {
   type BacktestRequestIn,
   type BacktestResponse,
   type CompareResponse,
+  type HealthResponse,
   type KeyTestOut,
   type MarketAddedOut,
   type PeaksResponse,
@@ -119,6 +138,7 @@ import backtestContributionsFixture from './__fixtures__/backtest_contributions_
 import backtestLumpSumFixture from './__fixtures__/backtest_lump_sum_sp500.json'
 import compareFixture from './__fixtures__/compare_sp500_gold_dax.json'
 import episodesFixture from './__fixtures__/episodes_sp500.json'
+import healthFixture from './__fixtures__/health.json'
 import marketsFixture from './__fixtures__/markets.json'
 import paceFixture from './__fixtures__/pace_sp500.json'
 import peaksFixture from './__fixtures__/peaks_sp500.json'
@@ -143,6 +163,13 @@ const PEAKS = peaksFixture as unknown as PeaksResponse
 const SERIES = seriesFixture as unknown as { dates: readonly string[]; values: readonly (number | null)[] }
 /** The compare recording: three markets, so `tsc` must not infer 40 000 literal points from it. */
 const COMPARE = compareFixture as unknown as CompareResponse
+/**
+ * The health recording, asserted against `HealthResponse` and against the backend's own rules.
+ *
+ * Cast for the same reason as the three above: a static import of 21 rows of literal keys is a type
+ * `tsc` would walk for nothing, and every invariant checked below is checked on the data.
+ */
+const HEALTH = healthFixture as unknown as HealthResponse
 /** The masked key list, which has one row because one dummy key was added. */
 const KEYS_LIST = settingsKeysFixture as unknown as {
   readonly keys: readonly {
@@ -351,6 +378,16 @@ describe('toQuery', () => {
 })
 
 describe('each function requests its own route', () => {
+  it('health is the bare path, as a plain read', async () => {
+    const calls = stubRecordingFetch(healthFixture)
+    const result = await health()
+
+    expect(calls.map((call) => call.url)).toEqual(['/api/health'])
+    // A read, so the init carries no method and no body: the same shape `peaks` and `settings` assert.
+    expect(calls[0]?.init).toEqual({ headers: { Accept: 'application/json' } })
+    expect(result.ok).toBe(true)
+  })
+
   it('markets', async () => {
     const urls = stubFetch(marketsFixture)
     const result = await markets(DEFAULT_VIEW)
@@ -476,6 +513,50 @@ describe('the payload arrives typed', () => {
     if (!result.ok) return
     expect(result.data.alternate).not.toBeNull()
     expect(result.data.episodes.length).toBeGreaterThan(0)
+  })
+
+  it('returns the health recording, and its own counts hold against its own rows', async () => {
+    stubFetch(healthFixture)
+    const result = await health()
+
+    expect(result.ok).toBe(true)
+    if (!result.ok) return
+    const payload = result.data
+
+    // `status` is the route's oldest contract, and it is the one field that must not be re-spelled.
+    expect(payload.status).toBe('ok')
+    // Every registry series is a row, whether or not it landed — the left join's whole point.
+    expect(payload.series).toHaveLength(21)
+    // A recording made with `OFFLINE=1` before `create_app`, so the Offline branch has a real instance.
+    expect(payload.offline).toBe(true)
+  })
+
+  it('the recorded health payload obeys the backend’s own derivation rules', () => {
+    // Genuine cross-checks rather than restatements: each of these is a rule `app/api/health.py`
+    // states and applies, recomputed here from the rows so a re-recording that broke one fails here
+    // instead of in a screen.
+
+    // `stale` is *defined* as "at least one row carries the stored stale flag" — never recomputed
+    // from `as_of` against a clock.
+    const staleRows = HEALTH.series.filter((row) => row.flags.includes('stale'))
+    expect(HEALTH.stale).toBe(HEALTH.stale_series > 0)
+    expect(HEALTH.stale_series).toBe(staleRows.length)
+
+    // `as_of` is the newest `last` across the joined rows, and `null` when nothing landed.
+    const lasts = HEALTH.series.map((row) => row.last).filter((last): last is string => last !== null)
+    expect(HEALTH.as_of).toBe(lasts.reduce((best, last) => (last > best ? last : best), lasts[0] ?? ''))
+
+    // The two counts are of **different populations**: `unlanded_series` is rows whose `source` is
+    // `null` (never landed), which is why it is not a count of `rows === 0`.
+    const unlanded = HEALTH.series.filter((row) => row.source === null)
+    expect(HEALTH.unlanded_series).toBe(unlanded.length)
+
+    // The verdict is real on this recording — the bundle's last bars are behind this build's clock —
+    // so the panel's stale branch has a recorded instance and not only a constructed one.
+    expect(HEALTH.stale).toBe(true)
+    expect(HEALTH.stale_series).toBeGreaterThan(0)
+    expect(HEALTH.unlanded_series).toBe(0)
+    expect(HEALTH.refresh_in_progress).toBe(false)
   })
 })
 

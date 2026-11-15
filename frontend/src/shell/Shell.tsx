@@ -40,7 +40,7 @@
 
 import { useCallback, useEffect, useRef, useState, type CSSProperties } from 'react'
 
-import { markets } from '../api/client'
+import { health, markets } from '../api/client'
 import { DEFAULT_VIEW, type MarketRow } from '../api/types'
 import { AddMarketPanel } from '../screens/AddMarketPanel'
 import { BacktestTab } from '../screens/BacktestTab'
@@ -52,6 +52,7 @@ import { PeaksTab } from '../screens/PeaksTab'
 import { SettingsPage } from '../screens/SettingsPage'
 import { StatisticsTab } from '../screens/StatisticsTab'
 import type { ExplanationId } from '../glossary/model'
+import { HealthPanel, type HealthState } from './HealthPanel'
 import { LeftRail } from './LeftRail'
 import { TabStrip } from './TabStrip'
 import {
@@ -86,6 +87,12 @@ type MarketsState =
 /** The markets payload, and the one way to ask for it again after a market is added. */
 interface MarketsRead {
   readonly state: MarketsState
+  readonly reload: () => void
+}
+
+/** The health payload, and the one way to ask for it again after a refresh run closes. */
+interface HealthRead {
+  readonly state: HealthState
   readonly reload: () => void
 }
 
@@ -129,9 +136,51 @@ function useMarkets(): MarketsRead {
   return { state, reload }
 }
 
+/**
+ * The freshness report, fetched once on mount and again per `reload`.
+ *
+ * Deliberately the same shape as `useMarkets`, generation counter included, rather than a second
+ * pattern: milestone 4's re-read after a refresh run closes races the mount read exactly as
+ * `useMarkets.reload` does today, and a per-effect `ignore` flag alone cannot order two replies. One
+ * difference is stated rather than shared: the failure here is **not** an app-level alert, so the
+ * state carries the API's sentence and `HealthPanel` renders it passively.
+ *
+ * No refresh is triggered from this hook — `refresh_in_progress` is displayed here and the control
+ * that sets it is milestone 4's.
+ */
+function useHealth(): HealthRead {
+  const [state, setState] = useState<HealthState>({ status: 'loading' })
+  const [generation, setGeneration] = useState(0)
+  const started = useRef(0)
+
+  useEffect(() => {
+    const mine = generation
+    started.current = Math.max(started.current, mine)
+    let ignore = false
+    void health().then((result) => {
+      if (ignore || mine !== started.current) return
+      setState(
+        result.ok
+          ? { status: 'ready', health: result.data }
+          : { status: 'failed', message: result.error.message },
+      )
+    })
+    return () => {
+      ignore = true
+    }
+  }, [generation])
+
+  const reload = useCallback(() => {
+    setGeneration((previous) => previous + 1)
+  }, [])
+
+  return { state, reload }
+}
+
 export function Shell() {
   const route = useRoute()
   const marketsRead = useMarkets()
+  const healthRead = useHealth()
   const marketsState = marketsRead.state
   const rows = marketsState.status === 'ready' ? marketsState.rows : []
   // Whether the add-market panel is open. Local state, not a route: the panel is a control on the
@@ -169,6 +218,12 @@ export function Shell() {
       <header style={headerStyle}>
         <h1 style={titleStyle}>Market Analysis</h1>
         <p style={subtitleStyle}>{SUBTITLE}</p>
+        {/* Between the subtitle and `PageNav` on purpose: `PageNav`'s `marginInlineStart: 'auto'`
+            keeps the page links at the right edge, so the panel sits beside the subtitle in both DOM
+            and visual order rather than being pushed past the links. It renders above every route
+            branch, which is what makes it present on `/settings` too — the page a reader goes to
+            when the markets read itself is broken. */}
+        <HealthPanel state={healthRead.state} onGlossary={onGlossary} />
         <PageNav current={route.kind === 'page' ? route.page : null} />
       </header>
 

@@ -10,6 +10,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { cleanup, render, screen } from '@testing-library/react'
 
 import App from './App'
+import healthFixture from './api/__fixtures__/health.json'
 import marketsFixture from './api/__fixtures__/markets.json'
 
 afterEach(() => {
@@ -18,12 +19,19 @@ afterEach(() => {
   window.history.replaceState(null, '', '/')
 })
 
-/** Serve `/api/markets` from the fixture and refuse everything else, so nothing reaches the network. */
+/** Serve `/api/markets` and `/api/health` from the fixtures; refuse everything else. */
 function stubMarkets(): void {
   vi.stubGlobal('fetch', (input: RequestInfo | URL) => {
     const url = String(input)
-    const body = url === '/api/markets' ? marketsFixture : { detail: `no stub for ${url}` }
-    const status = url === '/api/markets' ? 200 : 404
+    // The shell header reads health on mount, so an unanswered `/api/health` would render the
+    // panel's "could not be read" sentence in every case here — passing for the wrong reason.
+    const bodies: Record<string, unknown> = {
+      '/api/markets': marketsFixture,
+      '/api/health': healthFixture,
+    }
+    const known = url in bodies
+    const body = known ? bodies[url] : { detail: `no stub for ${url}` }
+    const status = known ? 200 : 404
     return Promise.resolve(
       new Response(JSON.stringify(body), {
         status,

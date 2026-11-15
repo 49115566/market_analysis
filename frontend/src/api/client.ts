@@ -1,7 +1,7 @@
 // The one place the browser talks to the API.
 //
-// Eighteen functions, one or more per route the shell reads and writes, and one internal `request`
-// that every one of them goes through. The rules this module exists to enforce:
+// Nineteen functions, one per route the shell reads and writes, and one internal `request` that
+// every one of them goes through. The rules this module exists to enforce:
 //
 // 1. **Nothing outside this file calls `fetch`.** A screen that reached for the network itself
 //    would build its own URL and its own error handling, and the two would drift from these.
@@ -12,10 +12,13 @@
 //    that differs from the default says so in exactly the parameters that differ. The predicate is
 //    equality-with-default, never truthiness: `crash_threshold: 0` and `moving_average: 0` are
 //    values a person can pick, and `volatility_k: 1.5` is the default that must not be sent.
-// 4. **One fetch path, with or without a body.** Eleven reads and seven writes go through the same
+// 4. **One fetch path, with or without a body.** Ten reads and nine writes go through the same
 //    `request`, so a 409 about a market and a 422 about a body field reach the same parser: a
 //    refusal must render as the server's own sentence exactly as a refusal about a query parameter
-//    does. A second `fetch` call for one route is the drift clause 1 exists to prevent.
+//    does. A second `fetch` call for one route is the drift clause 1 exists to prevent. The split is
+//    by **method**, and one member of the nine is worth naming: `backtest` is a *read* expressed as
+//    a `POST` (the view rides the query, the plan rides the body), so it is the ninth write by
+//    method rather than a second kind of request.
 // 5. **A write is one of three methods and its body is optional.** `JsonWrite` carries
 //    `POST`/`PUT`/`DELETE` and a body only when the route takes one, so `DELETE /api/settings/keys/
 //    {provider}` and the bodyless `POST /api/settings/keys/{provider}/test` are the same shape a
@@ -37,6 +40,7 @@ import {
   type BacktestResponse,
   type CompareResponse,
   type EpisodesResponse,
+  type HealthResponse,
   type KeyIn,
   type KeyTestOut,
   type MarketAddedOut,
@@ -92,6 +96,23 @@ export function toQuery(view: ViewState): string {
   }
   return params.toString()
 }
+
+// --- Process health: `GET /api/health` ---------------------------------------------------------
+
+/**
+ * `GET /api/health` — is the process up, how old is the data, and is any of it stale.
+ *
+ * First in this file because it is first in `backend/tests/test_api_contracts.py`'s
+ * `DECLARED_ROUTES`, and a reader comparing the two should not have to hunt.
+ *
+ * The empty query is what makes this the bare path, exactly as `markets` is: `request` appends a
+ * query string only when there is one, so nothing here can produce a trailing `?`.
+ */
+export function health(): Promise<ApiResult<HealthResponse>> {
+  return request<HealthResponse>('/health', '')
+}
+
+// --- The rail and the tabs: `GET /api/markets` and the five analysis routes ----------------------
 
 /** `GET /api/markets` — every registry entry in registry order, the rail's whole payload. */
 export function markets(view: ViewState): Promise<ApiResult<MarketsResponse>> {
