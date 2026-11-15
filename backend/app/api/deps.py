@@ -89,8 +89,12 @@ def get_offline(request: Request) -> bool:
 def get_connection(request: Request) -> Iterator[sqlite3.Connection]:
     """Yield one connection to the app's database, closed when the request ends.
 
-    A sync generator on purpose: FastAPI runs it and a sync endpoint on the same thread (§2.7), so
-    the connection is only ever used where it was created.
+    A sync generator dependency, so the connection is created, used and closed without ever being
+    held by two threads at once — but **not**, as this docstring claimed until phase 9, necessarily
+    on one *single* thread: under load anyio hands the dependency's ``next()``, the endpoint body
+    and the ``finally`` to different worker threads, in strict sequence. ``app.db.connect``
+    therefore opens with ``check_same_thread=False``; see its docstring for the measurement (54 of
+    60 concurrent reads failed with the guard on) and for why lifting it takes nothing away.
 
     The database is opened read-only in spirit — this dependency never calls ``init_db`` on the
     file, so an API request can never create or migrate a schema. The two cases it cannot serve from
@@ -127,9 +131,11 @@ def _empty_database() -> sqlite3.Connection:
 
     The pragmas are ``connect``'s minus the two that only mean something for a file (WAL and
     ``synchronous``), and ``row_factory`` is set because every read in ``store`` addresses columns
-    by name.
+    by name. ``check_same_thread=False`` is set for the reason ``connect``'s docstring states at
+    length: an in-memory connection still travels from the dependency's ``next()`` to the endpoint
+    through the anyio threadpool, and the fallback must not be the one path that 500s under load.
     """
-    connection = sqlite3.connect(":memory:", isolation_level=None)
+    connection = sqlite3.connect(":memory:", isolation_level=None, check_same_thread=False)
     connection.row_factory = sqlite3.Row
     connection.execute("PRAGMA foreign_keys = ON")
     init_db(connection)
