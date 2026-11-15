@@ -76,6 +76,14 @@ import {
   UNAVAILABLE_PREFIX,
   behindSentence,
 } from './HealthPanel'
+import {
+  FOLLOW_LATEST_LABEL,
+  FORCE_LABEL,
+  REFRESH_LABEL,
+  REFRESH_PANEL_LABEL,
+  REFUSED_PREFIX,
+  followRunLabel,
+} from '../screens/RefreshPanel'
 import { Sparkline, sparklinePoints } from './Sparkline'
 import { PAGE_LABELS, PAGES, TAB_LABELS, TABS, pageHref, type PageId, type TabId } from './router'
 
@@ -140,6 +148,14 @@ interface StubOptions {
   readonly health?: HealthResponse
   /** Answer `GET /api/health` with a refusal instead of a payload. */
   readonly healthFailure?: { readonly status: number; readonly detail: string }
+  /**
+   * Answer `POST /api/refresh` with a refusal instead of a 202.
+   *
+   * The refresh panel's own refusals are `RefreshPanel.test.tsx`'s business; this knob exists so the
+   * frame test can prove the *placement* — that the header carries the control and that the control's
+   * sentence reaches the reader on whatever route they are on.
+   */
+  readonly refreshFailure?: { readonly status: number; readonly detail: string }
 }
 
 /** The row `POST /api/markets` answers with: the registry half present, `health: null` by design. */
@@ -173,6 +189,31 @@ const FAILED_SNAPSHOT = {
   seeded: 0,
   series: [
     { slug: 'gspc', kind: 'series_failed', source: null, rows: 0, flags: [], skipped: false, message: '' },
+  ],
+  summary: null,
+}
+
+/**
+ * The snapshot a live refresh answers with, for the frame's `/latest` and `POST` branches.
+ *
+ * `finished_at: null` with `status: 'running'` is the open-run pair, so a case can see the poll
+ * still asking. Nothing here asserts this body: `RefreshPanel.test.tsx` owns the payload conditions,
+ * and this file owns only that the control is in the header.
+ */
+const RUNNING_SNAPSHOT = {
+  run_id: 7,
+  status: 'running',
+  mode: 'incremental',
+  started_at: '2026-11-12T00:00:00Z',
+  finished_at: null,
+  note: null,
+  total: 21,
+  ok: 2,
+  failed: 0,
+  skipped: null,
+  seeded: null,
+  series: [
+    { slug: 'sp500', kind: 'series_done', source: 'bundled', rows: 412, flags: [], skipped: false, message: '' },
   ],
   summary: null,
 }
@@ -245,6 +286,20 @@ function stubApi(options: StubOptions = {}): ApiStub {
       return Promise.resolve(jsonResponse(FAILED_SNAPSHOT))
     }
 
+    // The two refresh branches, matched before the catch-all for the reason the health branch's
+    // comment gives: a missing stub would surface as a mystery 404 in a case three milestones old.
+    // The run a `POST /api/refresh` starts is closed on its first read, so the panel settles at once.
+    if (url === '/api/refresh' && method === 'POST') {
+      if (options.refreshFailure !== undefined) {
+        const failure = options.refreshFailure
+        return Promise.resolve(jsonResponse({ detail: failure.detail }, failure.status))
+      }
+      return Promise.resolve(jsonResponse({ run_id: 7, status: 'running' }, 202))
+    }
+    if (url === '/api/refresh/latest') {
+      return Promise.resolve(jsonResponse(RUNNING_SNAPSHOT))
+    }
+
     if (/^\/api\/markets\/[^/?]+\/series/.test(url)) {
       seriesRequests.push(url)
       if (options.seriesFailure === true) {
@@ -306,6 +361,17 @@ function railLinks(): HTMLElement[] {
  */
 function healthPanel(): HTMLElement {
   return screen.getByRole('region', { name: HEALTH_PANEL_LABEL })
+}
+
+/**
+ * The refresh control, by its own labelled region.
+ *
+ * Scoped for a second reason beyond the usual one: the header carries two regions, and an unscoped
+ * `getByRole('button', { name: 'Refresh' })` would find this panel's trigger only until something
+ * else on the page grew a button with that word.
+ */
+function refreshPanel(): HTMLElement {
+  return screen.getByRole('region', { name: REFRESH_PANEL_LABEL })
 }
 
 /**
@@ -439,14 +505,85 @@ describe('the freshness panel', () => {
   it('contributes no second live region, so the loading state stays singular', async () => {
     // The stub never settles, so both reads are in flight and every loading surface renders at once.
     // The pane's own "Loading markets…" must be the document's only `role="status"` — which is why
-    // `HealthPanel` renders nothing rather than a skeleton while loading.
+    // `HealthPanel` renders nothing rather than a skeleton while loading, and why `RefreshPanel`'s
+    // idle state renders neither a status nor an alert.
     vi.stubGlobal('fetch', () => new Promise<Response>(() => {}))
     render(<App />)
 
     expect(screen.getAllByRole('status')).toHaveLength(1)
     expect(screen.getByRole('status')).toHaveTextContent('Loading markets')
     expect(screen.queryByRole('region', { name: HEALTH_PANEL_LABEL })).not.toBeInTheDocument()
+    // The control is in the frame from the first render, and it says nothing until it is used.
+    expect(within(refreshPanel()).getByRole('button', { name: REFRESH_LABEL })).toBeInTheDocument()
+    expect(within(refreshPanel()).queryByRole('alert')).toBeNull()
   })
+})
+
+/**
+ * The manual refresh, proved where the shell owns it: the placement and the wiring.
+ *
+ * The refusals, the per-series rows and the summary are `RefreshPanel.test.tsx`'s — this file's job
+ * is that the control is in the **header on every route** (plan D2, the same reason the freshness
+ * panel is there), that a 409 the route answers is actionable from the frame, and that a closed run
+ * re-reads both the rail and the freshness report.
+ */
+describe('the manual refresh control', () => {
+  it('is in the header, beside the freshness panel, on a market route and on /settings', async () => {
+    stubApi()
+    await renderShell()
+
+    const control = refreshPanel()
+    expect(window.document.querySelector('header')?.contains(control)).toBe(true)
+    expect(within(control).getByRole('button', { name: REFRESH_LABEL })).toBeEnabled()
+    expect(within(control).getByRole('button', { name: FORCE_LABEL })).toBeEnabled()
+
+    // A page route renders `PagePane` and skips the markets branches, so a control placed inside
+    // those would vanish exactly when a reader is elsewhere in the app.
+    cleanup()
+    window.history.replaceState(null, '', pageHref('settings'))
+    await renderShell()
+    expect(window.document.querySelector('header')?.contains(refreshPanel())).toBe(true)
+  })
+
+  it('names the run a 409 reports, and adopting it starts the poll', async () => {
+    // The route refuses the POST because a run this browser did not start is already going — the one
+    // case where a refusal is actionable rather than final.
+    const stub = stubApi({
+      refreshFailure: { status: 409, detail: 'a refresh is already running as run 7' },
+    })
+    await renderShell()
+
+    fireEvent.click(within(refreshPanel()).getByRole('button', { name: REFRESH_LABEL }))
+
+    const sentence = await within(refreshPanel()).findByRole('alert')
+    expect(sentence).toHaveTextContent(`${REFUSED_PREFIX} `)
+    expect(sentence).toHaveTextContent('a refresh is already running as run 7')
+
+    fireEvent.click(within(refreshPanel()).getByRole('button', { name: followRunLabel(7) }))
+
+    // `/latest` resolved it, and the panel is now polling that run's id — the refusal became a view.
+    await waitFor(() => expect(stub.requests).toContain('/api/refresh/7'))
+    expect(stub.requests).toContain('/api/refresh/latest')
+    expect(within(refreshPanel()).queryByRole('button', { name: FOLLOW_LATEST_LABEL })).toBeNull()
+  })
+
+  it('re-reads the rail and the freshness report once a run closes', async () => {
+    const stub = stubApi()
+    await renderShell()
+
+    // The two mount reads have happened, so anything further is the settle.
+    const marketsBefore = stub.requests.filter((url) => url === '/api/markets').length
+    const healthBefore = stub.requests.filter((url) => url === '/api/health').length
+
+    fireEvent.click(within(refreshPanel()).getByRole('button', { name: REFRESH_LABEL }))
+
+    // The stubbed run closes on its first read, so the run ends without a clock being advanced.
+    await waitFor(() =>
+      expect(stub.requests.filter((url) => url === '/api/markets').length).toBe(marketsBefore + 1),
+    )
+    expect(stub.requests.filter((url) => url === '/api/health').length).toBe(healthBefore + 1)
+    expect(stub.requests).toContain('/api/refresh/7')
+  }, 20_000)
 })
 
 describe('the left rail', () => {

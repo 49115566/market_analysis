@@ -49,6 +49,7 @@ import { DataQualityTab } from '../screens/DataQualityTab'
 import { GlossaryPage, glossaryHref } from '../screens/GlossaryPage'
 import { OverviewTab } from '../screens/OverviewTab'
 import { PeaksTab } from '../screens/PeaksTab'
+import { RefreshPanel } from '../screens/RefreshPanel'
 import { SettingsPage } from '../screens/SettingsPage'
 import { StatisticsTab } from '../screens/StatisticsTab'
 import type { ExplanationId } from '../glossary/model'
@@ -213,6 +214,18 @@ export function Shell() {
     navigate(glossaryHref(id))
   }, [])
 
+  // One refresh run closing invalidates two reads: the rail's dots and badges (flags the run
+  // recorded) and the freshness panel's date and counts. The two reloads are taken out of their
+  // read objects as locals first, because they are the stable `useCallback`s this needs: depending on
+  // `marketsRead` itself would rebuild the callback on every state change, and the panel's settle
+  // effect depends on this identity.
+  const reloadMarkets = marketsRead.reload
+  const reloadHealth = healthRead.reload
+  const onRefreshSettled = useCallback(() => {
+    reloadMarkets()
+    reloadHealth()
+  }, [reloadMarkets, reloadHealth])
+
   return (
     <div style={shellStyle}>
       <header style={headerStyle}>
@@ -224,6 +237,14 @@ export function Shell() {
             branch, which is what makes it present on `/settings` too — the page a reader goes to
             when the markets read itself is broken. */}
         <HealthPanel state={healthRead.state} onGlossary={onGlossary} />
+        {/* Beside the freshness panel, and above every route branch, so a run started on one tab is
+            visible on the next. Its idle state renders no live region — `Shell.test.tsx` asserts the
+            `status` and `alert` roles unscoped and singular, and both cases render this header. */}
+        <RefreshPanel
+          health={healthRead.state}
+          onSettled={onRefreshSettled}
+          onGlossary={onGlossary}
+        />
         <PageNav current={route.kind === 'page' ? route.page : null} />
       </header>
 
