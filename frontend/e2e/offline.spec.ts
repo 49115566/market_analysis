@@ -100,6 +100,28 @@ const EM_DASH = '—'
 const QUIET_MS = 400
 
 /**
+ * How long a backtest *result* may take to render, on the assertions that follow a click.
+ *
+ * This is the one route whose latency swings by an order of magnitude, measured with `curl` against
+ * the same scratch database both ways:
+ *
+ * | Conditions | `contributions` | `lump_sum` |
+ * | --- | --- | --- |
+ * | idle box | 2.1 s | 21.9 s |
+ * | box at load ~19 | over 20 s | — |
+ *
+ * The two modes differ because the lump-sum rule decides a monthly sale against a single purchase
+ * across 24 833 rows where the contribution plan only banks a fixed amount. So the config's 15 s
+ * per-assertion default sits *below* the measured worst case and expires while the server is still
+ * working — which is a statement about the machine, not about the screen. 90 s is ~4× the slowest
+ * measurement, the house margin `playwright.config.ts` states for its own numbers.
+ *
+ * Applied to the result waits only. The assertions that follow them — the chart and the captions —
+ * keep the default, because those read a page that has already answered.
+ */
+const BACKTEST_TIMEOUT_MS = 90_000
+
+/**
  * How long a mount precondition may take: the rail rendered, and the API burst drained.
  *
  * Not the config's 15 s per-assertion default, because these two waits precede the assertion they
@@ -108,23 +130,6 @@ const QUIET_MS = 400
  * correctly. It matches `apiQuiet`'s own budget so the two halves of one wait agree.
  */
 const MOUNT_TIMEOUT_MS = 60_000
-
-/**
- * How long to wait for a **lump-sum** result, and only for that.
- *
- * The two modes are not equally expensive, measured with `curl` against the same scratch database on
- * an idle box: `{"mode":"contributions"}` answers in **2.1 s**, `{"mode":"lump_sum","lump_sum_date":
- * "2010-01-01"}` in **21.9 s** — an order of magnitude apart, because the lump-sum rule has to decide
- * a monthly sale against a single purchase over 24 833 rows where the contribution plan only banks a
- * fixed amount. The config's 15 s per-assertion default therefore expires *while the server is still
- * working*, which is what this constant exists to distinguish from a fault. 90 s is ~4× the measured
- * cost — the house margin `playwright.config.ts` states for its own numbers.
- *
- * Scoped to the two assertions that wait on the second run rather than applied file-wide: the
- * contributions run and every other screen fit the default comfortably, and a global raise would hide
- * a genuine hang behind a number that no route needs.
- */
-const LUMP_SUM_TIMEOUT_MS = 90_000
 
 /** Every external URL this spec's route handler aborted, in the order the browser asked for them. */
 let blocked: string[] = []
@@ -371,9 +376,9 @@ test('Statistics lists all eighteen keys', async ({ page }) => {
 // The date input's label changes with the mode ("Start date" for contributions, "Lump sum date" for a
 // lump sum), so it is queried *after* the mode switch, by its own name.
 //
-// No timeout override is needed: measured on an idle box, `POST …/backtest` answers in 2.7 s, and the
-// config's 15 s per-assertion default is comfortably above it. (An earlier draft of this spec carried
-// 60 s/300 s overrides; they were measuring another session's CPU contention, not this route.)
+// The two result waits carry `BACKTEST_TIMEOUT_MS` rather than the config's 15 s default: this is the
+// one route whose latency swings by an order of magnitude with load, and the default sits below the
+// measured worst case. See that constant's comment for the numbers.
 
 test('Backtest: both modes produce curves and the in-sample label is on screen', async ({ page }) => {
   await gotoOffline(page, '/markets/sp500/backtest')
@@ -391,7 +396,7 @@ test('Backtest: both modes produce curves and the in-sample label is on screen',
 
   // `in_sample` is `True` on every result (`schemas.py` makes it non-nullable), so this label's
   // presence is deterministic rather than incidental.
-  await expect(inSample).toBeVisible()
+  await expect(inSample).toBeVisible({ timeout: BACKTEST_TIMEOUT_MS })
   await expect(chart).toBeVisible()
   // The result's own table caption names the mode that produced it — a fact only a result carries,
   // unlike the mode phrase, which also renders under the form's picker.
@@ -414,8 +419,8 @@ test('Backtest: both modes produce curves and the in-sample label is on screen',
   // observable: a result replaces the previous result, so the old caption disappearing is the signal
   // that the second response has landed — and it is the wait that needs the lump-sum budget, because
   // this mode measures 21.9 s where the first measured 2.1 s.
-  await expect(contributionsCaption).toHaveCount(0, { timeout: LUMP_SUM_TIMEOUT_MS })
-  await expect(inSample).toBeVisible({ timeout: LUMP_SUM_TIMEOUT_MS })
+  await expect(contributionsCaption).toHaveCount(0, { timeout: BACKTEST_TIMEOUT_MS })
+  await expect(inSample).toBeVisible({ timeout: BACKTEST_TIMEOUT_MS })
   await expect(chart).toBeVisible()
   await expect(lumpSumCaption).toBeVisible()
 })
