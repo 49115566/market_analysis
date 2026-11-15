@@ -385,6 +385,26 @@ export function refreshSnapshot(runId: number): Promise<ApiResult<RefreshSnapsho
 }
 
 /**
+ * `GET /api/refresh/latest` — the most recent run, so a reload can resume a progress view.
+ *
+ * Three answers, and they are three different sentences to render rather than one success and two
+ * failures:
+ *
+ *   - **200** — the snapshot, from the live run when this process is watching one, otherwise from
+ *     the newest stored `refresh_runs` row.
+ *   - **503** — a run has started but has not recorded its run id yet; the route's own sentence says
+ *     to poll again. It arrives as `unexpected`, not `refusal` (`request` maps 404/409/422 only),
+ *     and the message is the server's text verbatim.
+ *   - **404** — no refresh run has been recorded at all, which is a fresh checkout's state and not
+ *     a failure: there is simply nothing to resume.
+ *
+ * A bare-path read through the same `request`, so this module keeps its one fetch path.
+ */
+export function refreshLatest(): Promise<ApiResult<RefreshSnapshotOut>> {
+  return request<RefreshSnapshotOut>('/refresh/latest', '')
+}
+
+/**
  * A market-scoping selector as a query fragment, so the `market=` spelling is written once.
  *
  * `settings`, `putThresholds` and `resetThresholds` all take the same optional scope, and the

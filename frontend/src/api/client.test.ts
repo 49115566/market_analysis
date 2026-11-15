@@ -103,6 +103,7 @@ import {
   putBacktestDefaults,
   putThresholds,
   refresh,
+  refreshLatest,
   refreshSnapshot,
   removeKey,
   resetThresholds,
@@ -832,6 +833,53 @@ describe('the compare and refresh routes', () => {
 
     expect(calls[0]?.url).toBe('/api/refresh/7')
     expect(calls[0]?.init).toEqual({ headers: { Accept: 'application/json' } })
+  })
+
+  it('gets the latest run from the bare `/latest` path, as a plain read', async () => {
+    // The route a reload uses to resume watching a run somebody else started, and the one a 409
+    // naming "run 7" turns into a link. `latest` is a literal path segment, not an id, so it is
+    // spelled here rather than encoded.
+    const calls = stubRecordingFetch({
+      run_id: 12,
+      status: 'running',
+      mode: 'incremental',
+      finished_at: null,
+    } satisfies Partial<RefreshSnapshotOut>)
+    const result = await refreshLatest()
+
+    expect(calls.map((call) => call.url)).toEqual(['/api/refresh/latest'])
+    expect(calls[0]?.init).toEqual({ headers: { Accept: 'application/json' } })
+    expect(result.ok).toBe(true)
+  })
+
+  it('keeps the 404 for a store with no recorded run as the server’s own refusal', async () => {
+    // A fresh checkout's answer: nothing to resume is not a failure to report as one, and the
+    // sentence is the thing the panel renders.
+    const sentence = 'no refresh run has been recorded yet'
+    stubFetch({ detail: sentence }, 404)
+    const result = await refreshLatest()
+
+    expect(result.ok).toBe(false)
+    if (result.ok) return
+    expect(result.error).toEqual({
+      kind: 'refusal',
+      status: 404,
+      message: sentence,
+      problems: [],
+    })
+  })
+
+  it('reads a 503 `has not recorded its run yet` as unexpected, with the sentence intact', async () => {
+    // `request` maps 404/409/422 to `refusal` and every other status to `unexpected`, so a panel
+    // that rendered only refusals would swallow this one — the third answer this route gives.
+    const sentence =
+      'a refresh has started but has not recorded its run yet; poll `/api/refresh/latest` again'
+    stubFetch({ detail: sentence }, 503)
+    const result = await refreshLatest()
+
+    expect(result.ok).toBe(false)
+    if (result.ok) return
+    expect(result.error).toEqual({ kind: 'unexpected', status: 503, message: sentence })
   })
 })
 

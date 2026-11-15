@@ -39,19 +39,39 @@
 
 import { useCallback, useEffect, useRef, useState, type CSSProperties } from 'react'
 
-import { addMarket, refreshSnapshot } from '../api/client'
+import { addMarket } from '../api/client'
 import {
-  FLAGS,
   type ApiFailure,
   type ApiProblem,
-  type Flag,
   type MarketIn,
-  type RefreshSeriesRowOut,
   type RefreshSnapshotOut,
 } from '../api/types'
 import { Explain } from '../components/Explain'
 import type { ExplanationId } from '../glossary/model'
 import { ASSET_CLASS_LABELS, humanise } from '../shell/LeftRail'
+import {
+  NO_SOURCE_FLAGS,
+  POLL_BUDGET_MINUTES,
+  REFRESH_POLL_INTERVAL_MS,
+  REFRESH_POLL_LIMIT,
+  flagExplanations,
+  seriesRow,
+  useRefreshRun,
+} from './useRefreshRun'
+
+// Re-exported because this panel's behaviour is the extraction's proof: `AddMarketPanel.test.tsx`
+// imports the budget, the `seriesRow` lookup and the flag helpers from here, and that file must pass
+// **unmodified** for the move to count. The definitions themselves live in `useRefreshRun`, which is
+// the one place a refresh run's poll is implemented (plan D4); these lines are a re-export, not a
+// second vocabulary.
+export {
+  NO_SOURCE_FLAGS,
+  POLL_BUDGET_MINUTES,
+  REFRESH_POLL_INTERVAL_MS,
+  REFRESH_POLL_LIMIT,
+  flagExplanations,
+  seriesRow,
+}
 
 /** The panel's heading, spelled once so the shell and the tests cannot disagree about it. */
 export const FORM_HEADING = 'Add a market'
@@ -59,17 +79,6 @@ export const FORM_HEADING = 'Add a market'
 /** The sentence under the heading: what the panel does, and what it does not. */
 export const FORM_INTRO =
   'An added market is stored, and its first fetch is handed to the refresh runner. Nothing is dropped if that fetch fails: the row is kept and flagged.'
-
-/**
- * How often the panel asks for the run's snapshot, and how many times it will ask.
- *
- * Exported beside `DRAG_DEBOUNCE_MS`'s precedent so a test can advance the clock by the constant
- * rather than by a copied literal. One second and 120 polls is two minutes: a single-series fetch
- * against a throttled source finishes well inside that, and a run that has not closed by then is
- * better reported as "still running" than waited on indefinitely.
- */
-export const REFRESH_POLL_INTERVAL_MS = 1000
-export const REFRESH_POLL_LIMIT = 120
 
 /**
  * The source name the ticker is sent as.
@@ -301,31 +310,9 @@ export const STILL_RUNNING_HEADING = 'Added, the fetch is still running'
 export const INTERRUPTED_HEADING = 'Added, but the run could not be followed'
 
 /** What the failed ending names when the snapshot's own row carries no flags. */
-export const NO_SOURCE_FLAGS: readonly Flag[] = ['unverified', 'all_sources_failed']
-
-/** The still-running sentence's budget, in minutes, for the prose rather than the code. */
-export const POLL_BUDGET_MINUTES = (REFRESH_POLL_LIMIT * REFRESH_POLL_INTERVAL_MS) / 60_000
-
-/**
- * The explanation ids for a set of flags.
- *
- * Unknown flags are dropped rather than guessed at: `ExplanationId` is total, so `flag:<name>` for a
- * flag this build has never heard of would be a lookup with no entry. The flag is still *named* in
- * the sentence, through `humanise`, which is what the rail does with the same drift.
- */
-export function flagExplanations(flags: readonly string[]): readonly ExplanationId[] {
-  return flags
-    .filter((flag): flag is Flag => (FLAGS as readonly string[]).includes(flag))
-    .map((flag): ExplanationId => `flag:${flag}`)
-}
-
-/** The snapshot's row for one series, or `null` for a run that has not reached it yet. */
-export function seriesRow(
-  snapshot: RefreshSnapshotOut,
-  slug: string,
-): RefreshSeriesRowOut | null {
-  return snapshot.series.find((row) => row.slug === slug) ?? null
-}
+/* `NO_SOURCE_FLAGS`, `POLL_BUDGET_MINUTES`, `flagExplanations` and `seriesRow` are defined in
+ * `./useRefreshRun` and re-exported above: two screens now read a snapshot, so the reading lives
+ * with the poll rather than with one of its callers. */
 
 /**
  * Which ending a closed run is, from its own terminal event.
@@ -409,56 +396,32 @@ export function AddMarketPanel({ onAdded, onClose, onGlossary }: AddMarketPanelP
     })
   }, [form])
 
-  // The poll. One request now, then one per interval while the run is open; every exit path either
-  // stamps an ending or reports why it could not, and the cleanup clears a timer that is still set
-  // so unmounting mid-run leaves nothing behind to fire.
+  // The poll lives in `useRefreshRun`, which is the one implementation of "watch a run without
+  // lying about it" (plan D4). This panel keeps the part that is about *this* panel: which run it
+  // started, and what a closed run means for a market that was just added.
   const run = phase.status === 'polling' ? phase.run : null
-  const runId = run?.runId ?? null
-  const slug = run?.slug ?? null
-  const name = run?.name ?? null
+  const poll = useRefreshRun(run?.runId ?? null)
 
+  // The ending, applied once per run. A ref rather than the phase alone because the effect and the
+  // `setPhase` below are separated by a render, and `StrictMode`'s double mount must not call
+  // `onAdded` twice — a second `/api/markets` read per add is exactly the kind of eager extra
+  // request that reads as a race rather than as a bug.
+  const settled = useRef<number | null>(null)
   useEffect(() => {
-    if (runId === null || slug === null || name === null) return
-    let ignore = false
-    let timer: ReturnType<typeof setTimeout> | undefined
-    let polls = 0
+    if (run === null || !poll.settled || poll.runId !== run.runId) return
+    if (settled.current === run.runId) return
+    settled.current = run.runId
 
-    const finish = (outcome: Outcome): void => {
-      if (ignore) return
-      setPhase({ status: 'ended', outcome })
-      // The reload is the milestone's last step: the rail's dot is where a broken series is visible.
-      onAdded()
-    }
-
-    const tick = (): void => {
-      void refreshSnapshot(runId).then((result) => {
-        if (ignore) return
-        if (!result.ok) {
-          finish({ kind: 'interrupted', message: refusalMessage(result.error) })
-          return
-        }
-        const snapshot = result.data
-        // Both halves of "still running": a closed run keeps a stale `running` status for a
-        // crashed-but-open row, and `finished_at` is the evidence that it closed (plan R5).
-        if (snapshot.status === 'running' && snapshot.finished_at === null) {
-          polls += 1
-          if (polls >= REFRESH_POLL_LIMIT) {
-            finish({ kind: 'running', name })
-            return
-          }
-          timer = setTimeout(tick, REFRESH_POLL_INTERVAL_MS)
-          return
-        }
-        finish(endingFor(snapshot, { runId, slug, name }))
-      })
-    }
-
-    tick()
-    return () => {
-      ignore = true
-      if (timer !== undefined) clearTimeout(timer)
-    }
-  }, [runId, slug, name, onAdded])
+    const outcome: Outcome =
+      poll.failure !== null
+        ? { kind: 'interrupted', message: refusalMessage(poll.failure) }
+        : poll.expired || poll.snapshot === null
+          ? { kind: 'running', name: run.name }
+          : endingFor(poll.snapshot, run)
+    setPhase({ status: 'ended', outcome })
+    // The reload is the milestone's last step: the rail's dot is where a broken series is visible.
+    onAdded()
+  }, [run, poll, onAdded])
 
   const submitting = phase.status === 'submitting' || phase.status === 'polling'
   const refusals = phase.status === 'refused' ? phase.refusals : NO_REFUSALS
