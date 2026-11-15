@@ -100,6 +100,16 @@ const EM_DASH = '—'
 const QUIET_MS = 400
 
 /**
+ * How long a mount precondition may take: the rail rendered, and the API burst drained.
+ *
+ * Not the config's 15 s per-assertion default, because these two waits precede the assertion they
+ * guard and cost `/api/markets` answering plus React rendering 21 rows — a page load, not a claim
+ * about content. Measured on a box at load ~10, the default expired on a mount that then rendered
+ * correctly. It matches `apiQuiet`'s own budget so the two halves of one wait agree.
+ */
+const MOUNT_TIMEOUT_MS = 60_000
+
+/**
  * How long to wait for a **lump-sum** result, and only for that.
  *
  * The two modes are not equally expensive, measured with `curl` against the same scratch database on
@@ -227,7 +237,14 @@ async function gotoOffline(page: Page, path: string): Promise<void> {
   // the burst. A visible rail link is what proves the mount happened and its requests are on their
   // way. Measured: without this, a screen's first interaction could block for its whole budget while
   // sparklines landed one at a time.
-  await expect(page.locator('nav[aria-label="Markets"]').getByRole('link').first()).toBeVisible()
+  //
+  // `MOUNT_TIMEOUT_MS`, not the default 15 s: this is a *load precondition*, and its cost is
+  // `/api/markets` answering plus React rendering 21 rows — not the content assertion it precedes.
+  // The default expired here on a box at load ~10, which failed a test whose screen then rendered
+  // correctly. The same budget as `apiQuiet` keeps the two preconditions in step.
+  await expect(page.locator('nav[aria-label="Markets"]').getByRole('link').first()).toBeVisible({
+    timeout: MOUNT_TIMEOUT_MS,
+  })
   await quiet()
 }
 
