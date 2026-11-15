@@ -769,6 +769,44 @@ export interface MarketsResponse {
   readonly markets: readonly MarketRow[]
 }
 
+// --- Process health: `schemas.HealthResponse`, whose rows are the rail's `SeriesHealthRow` ------
+
+/**
+ * `GET /api/health` — what the process knows about itself and about the data it holds.
+ *
+ * **`status` stays `string`.** The backend declares `status: str = "ok"`, not a `Literal`, because
+ * that field is this route's oldest contract and everything beside it is additive; a union invented
+ * here would be a closed vocabulary the wire does not have, which is the one rule this module's
+ * header forbids.
+ *
+ * Three fields carry a verdict the frontend must **render rather than recompute**:
+ *
+ * - `as_of` is the newest `last` across the joined rows — the newest bar any stored series holds,
+ *   and `null` when nothing has landed.
+ * - `stale`/`stale_series` are read off each row's stored `stale` flag (`app/api/health.py`'s
+ *   docstring says why: ingest already decided it against its own clock). So a caller must not
+ *   measure "how many days old is `as_of`" against `Date.now()` — that would be a second
+ *   implementation of a rule the ingest layer owns, and against the committed bundle it would
+ *   disagree with the server on every render.
+ * - `unlanded_series` counts rows whose `source` is `null`, i.e. series that never landed. That is
+ *   not the same as `rows === 0`, and `collect_health`'s left join is what keeps such a series a
+ *   row of `null`s rather than an absence.
+ *
+ * `refresh_in_progress` is the one field answered by a live object (`runner.active()`), not by the
+ * database: "a run is happening right now" is a fact about this process that nothing in SQLite
+ * records truthfully while it is happening.
+ */
+export interface HealthResponse {
+  readonly status: string
+  readonly as_of: IsoDate | null
+  readonly stale: boolean
+  readonly offline: boolean
+  readonly stale_series: number
+  readonly unlanded_series: number
+  readonly refresh_in_progress: boolean
+  readonly series: readonly SeriesHealthRow[]
+}
+
 /**
  * The body of one add-market request — `schemas.MarketIn`, deliberately unvalidated here.
  *

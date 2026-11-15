@@ -38,9 +38,10 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 
-import type { MarketRow, SeriesHealthRow } from '../api/types'
+import type { HealthResponse, MarketRow, SeriesHealthRow } from '../api/types'
 import { FLAGS } from '../api/types'
 import episodesFixture from '../api/__fixtures__/episodes_sp500.json'
+import healthFixture from '../api/__fixtures__/health.json'
 import marketsFixture from '../api/__fixtures__/markets.json'
 import paceFixture from '../api/__fixtures__/pace_sp500.json'
 import peaksFixture from '../api/__fixtures__/peaks_sp500.json'
@@ -67,7 +68,14 @@ import { COMPARE_HEADING, COMPARE_INTRO } from '../screens/ComparePage'
 import { GLOSSARY_HEADING, GLOSSARY_INTRO } from '../screens/GlossaryPage'
 import { NOT_STORED, YIELD_NOT_CHARTED } from '../screens/OverviewTab'
 import { SETTINGS_HEADING, SETTINGS_INTRO } from '../screens/SettingsPage'
+import { humanDate } from '../format/numbers'
 import { NOT_ADVICE, notFoundMessage } from './Shell'
+import {
+  AS_OF_PREFIX,
+  HEALTH_PANEL_LABEL,
+  UNAVAILABLE_PREFIX,
+  behindSentence,
+} from './HealthPanel'
 import { Sparkline, sparklinePoints } from './Sparkline'
 import { PAGE_LABELS, PAGES, TAB_LABELS, TABS, pageHref, type PageId, type TabId } from './router'
 
@@ -123,6 +131,15 @@ interface StubOptions {
   readonly rowsAfterAdd?: readonly MarketRow[]
   /** Answer `POST /api/markets` with a refusal instead of a 201. */
   readonly addFailure?: { readonly status: number; readonly detail: string }
+  /**
+   * The payload `GET /api/health` answers with, defaulting to the recorded fixture.
+   *
+   * A knob rather than a constant because the panel's conditions are constructed: the recording can
+   * only carry the condition its own ingest produced (see `HealthPanel.test.tsx`'s header).
+   */
+  readonly health?: HealthResponse
+  /** Answer `GET /api/health` with a refusal instead of a payload. */
+  readonly healthFailure?: { readonly status: number; readonly detail: string }
 }
 
 /** The row `POST /api/markets` answers with: the registry half present, `health: null` by design. */
@@ -173,6 +190,13 @@ const EPISODES_BODY = episodesFixture
 const PACE_BODY = paceFixture
 const PEAKS_BODY = peaksFixture
 const SETTINGS_BODY = settingsFixture
+/**
+ * The freshness payload the header panel is handed by default: the committed recording.
+ *
+ * Recorded rather than written here, so the panel's default state in this file is a fact about the
+ * offline ingest. Cast because a static import would infer 21 literal row types for nothing.
+ */
+const HEALTH_BODY = healthFixture as unknown as HealthResponse
 
 /** Whether a `/series` URL is a rail sparkline: they are the ones that carry a window. */
 function isSparkline(url: string): boolean {
@@ -243,6 +267,16 @@ function stubApi(options: StubOptions = {}): ApiStub {
     if (/^\/api\/markets\/[^/?]+\/peaks/.test(url)) {
       return Promise.resolve(jsonResponse(PEAKS_BODY))
     }
+    // The freshness panel reads this on mount, above every route branch. Matched before the
+    // catch-all so a missing branch cannot masquerade as a panel failure in an unrelated case.
+    if (url === '/api/health') {
+      if (options.healthFailure !== undefined) {
+        const failure = options.healthFailure
+        return Promise.resolve(jsonResponse({ detail: failure.detail }, failure.status))
+      }
+      return Promise.resolve(jsonResponse(options.health ?? HEALTH_BODY))
+    }
+
     if (url.startsWith('/api/settings')) return Promise.resolve(jsonResponse(SETTINGS_BODY))
 
     return Promise.resolve(jsonResponse({ detail: `no stub for ${url}` }, 404))
@@ -261,6 +295,17 @@ async function renderShell(): Promise<void> {
 /** The rail's links, in DOM order. */
 function railLinks(): HTMLElement[] {
   return within(screen.getByRole('navigation', { name: 'Markets' })).getAllByRole('link')
+}
+
+/**
+ * The freshness panel, by its own labelled region.
+ *
+ * Module scope rather than inside its `describe`, because it captures nothing: the panel is found by
+ * its accessible name, and a helper recreated per call is what `oxlint`'s
+ * `consistent-function-scoping` objects to.
+ */
+function healthPanel(): HTMLElement {
+  return screen.getByRole('region', { name: HEALTH_PANEL_LABEL })
 }
 
 /**
@@ -336,6 +381,71 @@ describe('the shell frame', () => {
     expect(screen.getByRole('heading', { level: 1 })).toBeInTheDocument()
     expect(screen.getByText(NOT_ADVICE)).toBeInTheDocument()
     expect(screen.queryByRole('link', { name: 'S&P 500' })).not.toBeInTheDocument()
+  })
+})
+
+/**
+ * The freshness panel, in the frame rather than on a screen (plan D2).
+ *
+ * These cases are about **placement and wiring**, which is all `Shell` owns: the payload conditions
+ * themselves are `HealthPanel.test.tsx`'s, and the route is `client.test.ts`'s. What is proved here
+ * is that the header renders the panel on a market route *and* on `/settings` — the page a reader
+ * goes to when the markets read itself is broken — and that a failed health read says so without
+ * pretending to be an app-level alarm.
+ */
+describe('the freshness panel', () => {
+  it('is in the frame on a market route, showing the recorded date and verdict', async () => {
+    stubApi()
+    await renderShell()
+
+    const panel = healthPanel()
+    // In the header, not in the pane: the panel is a property of the frame and survives every tab.
+    expect(window.document.querySelector('header')?.contains(panel)).toBe(true)
+    expect(within(panel).getByText(`${AS_OF_PREFIX} ${humanDate(HEALTH_BODY.as_of)}`)).toBeVisible()
+    expect(
+      within(panel).getByText(behindSentence(HEALTH_BODY.stale_series, HEALTH_BODY.series.length)),
+    ).toBeVisible()
+  })
+
+  it('is in the frame on /settings, where a reader goes when the markets read failed', async () => {
+    // Both halves matter: the page route renders `PagePane` and skips the loading/failed/ready
+    // branches, so a panel placed inside those branches would vanish exactly when it is most useful.
+    stubApi({ marketsFailure: { status: 409, detail: 'the database is not available' } })
+    window.history.replaceState(null, '', pageHref('settings'))
+    render(<App />)
+
+    expect(await within(mainPane()).findByText(SETTINGS_INTRO)).toBeInTheDocument()
+    const panel = healthPanel()
+    expect(window.document.querySelector('header')?.contains(panel)).toBe(true)
+    expect(within(panel).getByText(`${AS_OF_PREFIX} ${humanDate(HEALTH_BODY.as_of)}`)).toBeVisible()
+    // The markets sentence is still the page's alarm, and the health panel is not a second one.
+    expect(screen.getAllByRole('alert')).toHaveLength(1)
+    expect(screen.getAllByRole('alert')[0]).toHaveTextContent('the database is not available')
+  })
+
+  it("renders the API's own sentence when the health read fails, without an alert", async () => {
+    const sentence = 'the freshness report could not be read from the store'
+    stubApi({ healthFailure: { status: 409, detail: sentence } })
+    await renderShell()
+
+    const panel = healthPanel()
+    expect(within(panel).getByText(`${UNAVAILABLE_PREFIX} ${sentence}`)).toBeVisible()
+    // A freshness note that failed to load is not an app-level alarm, and the markets read succeeded,
+    // so the document carries no alert at all. Three unscoped `queryByRole('alert')` assertions
+    // elsewhere in this file depend on the same discipline.
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+  })
+
+  it('contributes no second live region, so the loading state stays singular', async () => {
+    // The stub never settles, so both reads are in flight and every loading surface renders at once.
+    // The pane's own "Loading markets…" must be the document's only `role="status"` — which is why
+    // `HealthPanel` renders nothing rather than a skeleton while loading.
+    vi.stubGlobal('fetch', () => new Promise<Response>(() => {}))
+    render(<App />)
+
+    expect(screen.getAllByRole('status')).toHaveLength(1)
+    expect(screen.getByRole('status')).toHaveTextContent('Loading markets')
+    expect(screen.queryByRole('region', { name: HEALTH_PANEL_LABEL })).not.toBeInTheDocument()
   })
 })
 

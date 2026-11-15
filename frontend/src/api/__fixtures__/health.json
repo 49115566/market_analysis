@@ -1,0 +1,399 @@
+{
+  "status": "ok",
+  "as_of": "2026-11-11",
+  "stale": true,
+  "offline": true,
+  "stale_series": 11,
+  "unlanded_series": 0,
+  "refresh_in_progress": false,
+  "series": [
+    {
+      "slug": "sp500",
+      "name": "S&P 500",
+      "source": "bundled",
+      "rows": 24833,
+      "first": "1927-12-30",
+      "last": "2026-11-10",
+      "gap_count": 1,
+      "worst_gap_days": 12,
+      "basis": "price",
+      "measure": "price",
+      "currency": "USD",
+      "last_refresh_at": "2026-11-15T20:31:36.917175Z",
+      "last_refresh_status": "ok",
+      "flags": [
+        "long_gap",
+        "price_only",
+        "stale"
+      ]
+    },
+    {
+      "slug": "nasdaq_composite",
+      "name": "Nasdaq Composite",
+      "source": "bundled",
+      "rows": 14059,
+      "first": "1971-02-05",
+      "last": "2026-11-10",
+      "gap_count": 0,
+      "worst_gap_days": 7,
+      "basis": "price",
+      "measure": "price",
+      "currency": "USD",
+      "last_refresh_at": "2026-11-15T20:31:37.045951Z",
+      "last_refresh_status": "ok",
+      "flags": [
+        "price_only",
+        "stale"
+      ]
+    },
+    {
+      "slug": "russell_2000",
+      "name": "Russell 2000",
+      "source": "bundled",
+      "rows": 9867,
+      "first": "1987-09-10",
+      "last": "2026-11-10",
+      "gap_count": 0,
+      "worst_gap_days": 7,
+      "basis": "price",
+      "measure": "price",
+      "currency": "USD",
+      "last_refresh_at": "2026-11-15T20:31:37.128589Z",
+      "last_refresh_status": "ok",
+      "flags": [
+        "price_only",
+        "stale"
+      ]
+    },
+    {
+      "slug": "ftse_100",
+      "name": "FTSE 100",
+      "source": "bundled",
+      "rows": 10828,
+      "first": "1984-01-03",
+      "last": "2026-11-11",
+      "gap_count": 0,
+      "worst_gap_days": 5,
+      "basis": "price",
+      "measure": "price",
+      "currency": "GBP",
+      "last_refresh_at": "2026-11-15T20:31:37.211923Z",
+      "last_refresh_status": "ok",
+      "flags": [
+        "price_only"
+      ]
+    },
+    {
+      "slug": "dax",
+      "name": "DAX",
+      "source": "bundled",
+      "rows": 9830,
+      "first": "1987-12-30",
+      "last": "2026-11-11",
+      "gap_count": 0,
+      "worst_gap_days": 6,
+      "basis": "price",
+      "measure": "price",
+      "currency": "EUR",
+      "last_refresh_at": "2026-11-15T20:31:37.291780Z",
+      "last_refresh_status": "ok",
+      "flags": [
+        "price_only"
+      ]
+    },
+    {
+      "slug": "nikkei_225",
+      "name": "Nikkei 225",
+      "source": "bundled",
+      "rows": 15204,
+      "first": "1965-01-05",
+      "last": "2026-11-11",
+      "gap_count": 1,
+      "worst_gap_days": 11,
+      "basis": "price",
+      "measure": "price",
+      "currency": "JPY",
+      "last_refresh_at": "2026-11-15T20:31:37.422152Z",
+      "last_refresh_status": "ok",
+      "flags": [
+        "long_gap",
+        "price_only"
+      ]
+    },
+    {
+      "slug": "euro_stoxx_50",
+      "name": "Euro Stoxx 50",
+      "source": "bundled",
+      "rows": 4919,
+      "first": "2007-03-30",
+      "last": "2026-11-11",
+      "gap_count": 0,
+      "worst_gap_days": 7,
+      "basis": "price",
+      "measure": "price",
+      "currency": "EUR",
+      "last_refresh_at": "2026-11-15T20:31:37.491318Z",
+      "last_refresh_status": "ok",
+      "flags": [
+        "price_only"
+      ]
+    },
+    {
+      "slug": "msci_world",
+      "name": "MSCI World (URTH)",
+      "source": "bundled",
+      "rows": 3729,
+      "first": "2012-01-12",
+      "last": "2026-11-10",
+      "gap_count": 0,
+      "worst_gap_days": 5,
+      "basis": "total_return",
+      "measure": "price",
+      "currency": "USD",
+      "last_refresh_at": "2026-11-15T20:31:37.530733Z",
+      "last_refresh_status": "ok",
+      "flags": [
+        "stale"
+      ]
+    },
+    {
+      "slug": "emerging_markets",
+      "name": "Emerging Markets (EEM)",
+      "source": "bundled",
+      "rows": 5933,
+      "first": "2003-04-14",
+      "last": "2026-11-10",
+      "gap_count": 0,
+      "worst_gap_days": 5,
+      "basis": "total_return",
+      "measure": "price",
+      "currency": "USD",
+      "last_refresh_at": "2026-11-15T20:31:37.577324Z",
+      "last_refresh_status": "ok",
+      "flags": [
+        "stale"
+      ]
+    },
+    {
+      "slug": "treasuries_long",
+      "name": "Long-Term Treasuries",
+      "source": "bundled",
+      "rows": 10199,
+      "first": "1986-05-19",
+      "last": "2026-11-10",
+      "gap_count": 0,
+      "worst_gap_days": 7,
+      "basis": "total_return",
+      "measure": "price",
+      "currency": "USD",
+      "last_refresh_at": "2026-11-15T20:31:37.656013Z",
+      "last_refresh_status": "ok",
+      "flags": [
+        "stale"
+      ]
+    },
+    {
+      "slug": "bonds_aggregate",
+      "name": "US Aggregate Bonds",
+      "source": "bundled",
+      "rows": 10055,
+      "first": "1986-12-11",
+      "last": "2026-11-10",
+      "gap_count": 0,
+      "worst_gap_days": 7,
+      "basis": "total_return",
+      "measure": "price",
+      "currency": "USD",
+      "last_refresh_at": "2026-11-15T20:31:37.750219Z",
+      "last_refresh_status": "ok",
+      "flags": [
+        "stale"
+      ]
+    },
+    {
+      "slug": "tips",
+      "name": "US TIPS",
+      "source": "bundled",
+      "rows": 5769,
+      "first": "2003-12-05",
+      "last": "2026-11-10",
+      "gap_count": 0,
+      "worst_gap_days": 5,
+      "basis": "total_return",
+      "measure": "price",
+      "currency": "USD",
+      "last_refresh_at": "2026-11-15T20:31:37.811867Z",
+      "last_refresh_status": "ok",
+      "flags": [
+        "stale"
+      ]
+    },
+    {
+      "slug": "gold",
+      "name": "Gold",
+      "source": "bundled",
+      "rows": 6575,
+      "first": "2000-08-29",
+      "last": "2026-11-11",
+      "gap_count": 0,
+      "worst_gap_days": 5,
+      "basis": "price",
+      "measure": "price",
+      "currency": "USD",
+      "last_refresh_at": "2026-11-15T20:31:37.871718Z",
+      "last_refresh_status": "ok",
+      "flags": [
+        "price_only"
+      ]
+    },
+    {
+      "slug": "silver",
+      "name": "Silver",
+      "source": "bundled",
+      "rows": 6576,
+      "first": "2000-08-29",
+      "last": "2026-11-11",
+      "gap_count": 0,
+      "worst_gap_days": 5,
+      "basis": "price",
+      "measure": "price",
+      "currency": "USD",
+      "last_refresh_at": "2026-11-15T20:31:37.931551Z",
+      "last_refresh_status": "ok",
+      "flags": [
+        "extreme_move",
+        "price_only"
+      ]
+    },
+    {
+      "slug": "crude_wti",
+      "name": "WTI Crude",
+      "source": "bundled",
+      "rows": 6582,
+      "first": "2000-08-22",
+      "last": "2026-11-11",
+      "gap_count": 0,
+      "worst_gap_days": 5,
+      "basis": "price",
+      "measure": "price",
+      "currency": "USD",
+      "last_refresh_at": "2026-11-15T20:31:37.991630Z",
+      "last_refresh_status": "ok",
+      "flags": [
+        "extreme_move",
+        "price_only"
+      ]
+    },
+    {
+      "slug": "commodities_broad",
+      "name": "Broad Commodities (DBC)",
+      "source": "bundled",
+      "rows": 5224,
+      "first": "2006-02-06",
+      "last": "2026-11-10",
+      "gap_count": 0,
+      "worst_gap_days": 5,
+      "basis": "total_return",
+      "measure": "price",
+      "currency": "USD",
+      "last_refresh_at": "2026-11-15T20:31:38.043447Z",
+      "last_refresh_status": "ok",
+      "flags": [
+        "stale"
+      ]
+    },
+    {
+      "slug": "reits",
+      "name": "US REITs (VNQ)",
+      "source": "bundled",
+      "rows": 5565,
+      "first": "2004-09-29",
+      "last": "2026-11-10",
+      "gap_count": 0,
+      "worst_gap_days": 5,
+      "basis": "total_return",
+      "measure": "price",
+      "currency": "USD",
+      "last_refresh_at": "2026-11-15T20:31:38.098110Z",
+      "last_refresh_status": "ok",
+      "flags": [
+        "stale"
+      ]
+    },
+    {
+      "slug": "dollar_index",
+      "name": "US Dollar Index",
+      "source": "bundled",
+      "rows": 14184,
+      "first": "1971-01-04",
+      "last": "2026-11-11",
+      "gap_count": 0,
+      "worst_gap_days": 7,
+      "basis": "price",
+      "measure": "price",
+      "currency": "USD",
+      "last_refresh_at": "2026-11-15T20:31:38.216887Z",
+      "last_refresh_status": "ok",
+      "flags": [
+        "price_only"
+      ]
+    },
+    {
+      "slug": "bitcoin",
+      "name": "Bitcoin",
+      "source": "bundled",
+      "rows": 4439,
+      "first": "2014-09-17",
+      "last": "2026-11-11",
+      "gap_count": 0,
+      "worst_gap_days": 1,
+      "basis": "price",
+      "measure": "price",
+      "currency": "USD",
+      "last_refresh_at": "2026-11-15T20:31:38.286522Z",
+      "last_refresh_status": "ok",
+      "flags": [
+        "extreme_move",
+        "price_only"
+      ]
+    },
+    {
+      "slug": "ethereum",
+      "name": "Ethereum",
+      "source": "bundled",
+      "rows": 3290,
+      "first": "2017-11-09",
+      "last": "2026-11-11",
+      "gap_count": 0,
+      "worst_gap_days": 1,
+      "basis": "price",
+      "measure": "price",
+      "currency": "USD",
+      "last_refresh_at": "2026-11-15T20:31:38.318427Z",
+      "last_refresh_status": "ok",
+      "flags": [
+        "extreme_move",
+        "price_only"
+      ]
+    },
+    {
+      "slug": "tnx",
+      "name": "10-Year Treasury Yield (context)",
+      "source": "bundled",
+      "rows": 16203,
+      "first": "1962-01-02",
+      "last": "2026-11-10",
+      "gap_count": 0,
+      "worst_gap_days": 7,
+      "basis": "price",
+      "measure": "yield",
+      "currency": "USD",
+      "last_refresh_at": "2026-11-15T20:31:38.433293Z",
+      "last_refresh_status": "ok",
+      "flags": [
+        "stale",
+        "yield_series"
+      ]
+    }
+  ]
+}
