@@ -560,7 +560,7 @@ describe('the add-market entry point', () => {
         name: 'Health: 2 problems: unverified, all sources failed',
       }),
     ).toBeInTheDocument()
-  })
+  }, 20_000)
 })
 
 describe('the health dot and the flag table', () => {
@@ -868,7 +868,7 @@ describe('the five live tabs', () => {
 
     // The placeholder's own sentence, which no live tab may still say.
     expect(document.body.textContent).not.toContain('Phase 7 builds it.')
-  })
+  }, 20_000)
 })
 
 describe('every fixture market on every tab', () => {

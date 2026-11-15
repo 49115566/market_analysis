@@ -180,10 +180,17 @@ function asEpisode(peak: string, depth: number | null, recovery: string | null):
 }
 
 describe('the tab reads its three routes for the routed market', () => {
-  // The whole tab mounts — four route stubs and an ECharts instance — before the control bar's "?"
-  // exists, which is comfortably inside vitest's default budget alone and is not under a 26-file
-  // run. An explicit budget states that, rather than leaving the case one busy machine away from a
-  // timeout that reads like a broken callback.
+  // **Every case in this file that mounts a chart carries its own budget**, and this is the first of
+  // them. The whole tab mounts — four route stubs and an ECharts instance over a 24 833-date
+  // fixture — before the control bar's "?" exists. Alone, the heaviest case here measures ~1.2 s,
+  // a quarter of vitest's 5 s default; on a 20-CPU box carrying 20 busy loops (load average ~20–30)
+  // the same case has been measured at 6–7 s, past that default, where it reads as a broken callback
+  // rather than as a starved machine.
+  //
+  // 20_000 is the house number for exactly this — thirteen cases in `ComparePage.test.tsx` already
+  // carry it — and it is ~3× the worst starved measurement, not a round number. It is a
+  // **deadline, not an assertion**: every `expect` below is untouched, so a genuine hang still
+  // fails, and a real regression cannot be turned green by a longer budget.
   it(
     'hands the glossary id back through the prop it was given',
     async () => {
@@ -223,7 +230,7 @@ describe('the tab reads its three routes for the routed market', () => {
     expect(urlsFor(requests, '/api/settings')).toEqual(['/api/settings?market=sp500'])
     // The sharp one-line difference from Overview: this tab has no statistics slot.
     expect(urlsFor(requests, '/stats')).toEqual([])
-  })
+  }, 20_000)
 
   it('seeds the view from the URL, so a deep link is the same request as a control change', async () => {
     const requests = stubApi()
@@ -248,7 +255,7 @@ describe('the tab reads its three routes for the routed market', () => {
     await waitFor(() => {
       expect(bodyRows(episodeTable())).toHaveLength(EPISODES.alternate?.episodes.length ?? 0)
     })
-  })
+  }, 20_000)
 })
 
 describe('the episode table', () => {
@@ -273,7 +280,7 @@ describe('the episode table', () => {
       '9,137 days',
     ])
     expect(GREAT_CRASH.peak_date).toBe('1929-09-16')
-  })
+  }, 20_000)
 
   it('says who produced the rows, from the payload rather than a borrowed label', async () => {
     stubApi()
@@ -284,7 +291,7 @@ describe('the episode table', () => {
       expect(screen.getByText(/Episodes found under a percentage fall of 20%/)).toBeInTheDocument()
     })
     expect(screen.getByText(/One row per episode under a percentage fall of 20%/)).toBeInTheDocument()
-  })
+  }, 20_000)
 
   it('switches the crash definition from the alternate table without a second request', async () => {
     const requests = stubApi()
@@ -306,7 +313,7 @@ describe('the episode table', () => {
     expect(urlsFor(requests, '/episodes')).toHaveLength(before)
     // The caption names the definition that produced the rows now on screen.
     expect(screen.getByText(/Episodes found under 1.5 times rolling volatility/)).toBeInTheDocument()
-  })
+  }, 20_000)
 
   it('re-requests when the threshold moves', async () => {
     const requests = stubApi()
@@ -321,7 +328,7 @@ describe('the episode table', () => {
         '/api/markets/sp500/episodes?crash_threshold=0.27&both=true',
       )
     })
-  })
+  }, 20_000)
 
   it('says "not yet recovered" for an open episode and zooms it to the last observation', async () => {
     // An injected payload rather than the recording: the committed fixture has no open episode, and
@@ -360,7 +367,7 @@ describe('the episode table', () => {
     await waitFor(() => {
       expect(window.location.search).toBe(`?start=2021-01-04&end=${LAST_DATE}`)
     })
-  })
+  }, 20_000)
 
   it('reorders on a header click without re-fetching', async () => {
     const requests = stubApi()
@@ -384,7 +391,7 @@ describe('the episode table', () => {
     expect(rows.at(-1)?.[0]).toBe(humanDate('1929-09-16'))
     // Sorting is a view over rows already in hand: it must never cost a round trip.
     expect(requests).toHaveLength(before)
-  })
+  }, 20_000)
 })
 
 describe('rows that zoom the chart', () => {
@@ -413,7 +420,7 @@ describe('rows that zoom the chart', () => {
       expect(zoom?.startValue).toBe(Date.parse('1929-09-16T00:00:00Z'))
       expect(zoom?.endValue).toBe(Date.parse('1954-09-22T00:00:00Z'))
     })
-  })
+  }, 20_000)
 
   it('writes once from the keyboard button, so one gesture is one window', async () => {
     stubApi()
@@ -433,7 +440,7 @@ describe('rows that zoom the chart', () => {
       expect(window.location.search).toBe('?start=1929-09-16&end=1954-09-22')
     })
     expect(replace).toHaveBeenCalledTimes(1)
-  })
+  }, 20_000)
 })
 
 describe('the peak list', () => {
@@ -451,7 +458,7 @@ describe('the peak list', () => {
     await waitFor(() => {
       expect(bodyRows(peakTable())).toHaveLength(PEAKS.peak_trough.length)
     })
-  })
+  }, 20_000)
 
   it('reads the window width from the payload, not from a literal', async () => {
     stubApi((request) =>
@@ -464,7 +471,7 @@ describe('the peak list', () => {
       expect(screen.getAllByText(/2 calendar years/).length).toBeGreaterThan(0)
     })
     expect(screen.queryByText(/1 calendar year/)).not.toBeInTheDocument()
-  })
+  }, 20_000)
 
   it('zooms to a peak row’s own window', async () => {
     stubApi()
@@ -488,7 +495,7 @@ describe('the peak list', () => {
       expect(zoom?.startValue).toBe(Date.parse(`${first.window_start}T00:00:00Z`))
       expect(zoom?.endValue).toBe(Date.parse(`${first.window_end}T00:00:00Z`))
     })
-  })
+  }, 20_000)
 
   it('says there is no row rather than rendering a partial one', async () => {
     stubApi((request) =>
@@ -503,7 +510,7 @@ describe('the peak list', () => {
     expect(screen.queryByRole('table', { name: /Peak and trough per/ })).not.toBeInTheDocument()
     // The all-time high is still a statement, even with no windows under it.
     expect(screen.getByLabelText('The all-time high')).toHaveTextContent('7,818.9')
-  })
+  }, 20_000)
 })
 
 describe('refusals are the server’s own sentence', () => {
