@@ -3,16 +3,18 @@
 A local, single-user dashboard for tracking market behaviour over time. Built to give a
 mechanical summary of past behaviour — not a forecast, and not financial advice.
 
-**Phase 5 status:** the skeleton, a data pipeline, an analysis layer and the JSON API over it. An
-API of twenty routes and an app shell served by one process, and behind it a SQLite database at
-`data/market.db` filled by an ingest CLI over a curated registry of 21 series — twenty markets
-plus the 10-year Treasury yield as a yield-measure context series. Every series carries a health
-record and a closed set of quality flags. On top of that sits `backend/app/analysis/`: pure
+**Phase 9 status:** the whole app, in one process. A single-page interface over a JSON API: a left
+rail of 21 curated series — twenty markets plus the 10-year Treasury yield as a yield-measure context
+series — five tabs per market, three standalone pages, and a freshness panel in the header. Behind it
+a SQLite database at `data/market.db` filled by an ingest CLI, and `backend/app/analysis/`: pure
 functions for inflation and USD adjustment, crash episodes under two definitions, trend and
-underwater statistics, and cross-market correlation — reachable from a terminal through
-`make analysis`, which prints the statistics block and the episode table for one stored series.
-There is still no chart; those are phase 6. See [The API](#the-api), [Data ingestion](#data-ingestion)
-and [Analysis](#analysis).
+underwater statistics, and cross-market correlation — reachable from a browser screen and from a
+terminal through `make analysis`, which prints the statistics block and the episode table for one
+stored series. Every series carries a health record and a closed set of quality flags. The API is
+twenty-three routes. **Data freshness is reported, never maintained by the browser:** the panel says
+how old the stored data is, and [Data ingestion](#data-ingestion) is what makes it newer. See
+[The interface](#the-interface), [The API](#the-api), [DATA.md](DATA.md) and
+[DEFINITION-OF-DONE.md](DEFINITION-OF-DONE.md).
 
 ## Prerequisites
 
@@ -21,6 +23,9 @@ and [Analysis](#analysis).
   was tested on 24.18.0, which is what `.nvmrc` pins (`nvm use`).
 - **GNU `make`**.
 - **`uv`** for the Python side. See [Without `uv`](#without-uv) if it is not installed.
+- **Chromium, for the browser suite only.** `npx playwright install chromium` once per machine. It
+  is not needed for `make test` on a clean checkout, which skips that spec rather than failing — see
+  [The browser suite, on purpose](#the-browser-suite-on-purpose).
 
 The first run of anything installs from the committed lockfiles
 (`backend/uv.lock`, `frontend/package-lock.json`), so **it needs network access**. After
@@ -46,15 +51,177 @@ make run
 
 One command: builds `frontend/dist` with Vite, then starts a single uvicorn process that
 serves both the API and the built shell. Open **http://127.0.0.1:8000**. The API answers under
-`/api` — twenty routes, listed in [The API](#the-api) — and a path outside `/api` returns the
+`/api` — twenty-three routes, listed in [The API](#the-api) — and a path outside `/api` returns the
 shell, so client-side routes work on a reload. An unknown `/api/*` path is a **404 JSON**, not the
 shell, so an API typo cannot masquerade as a page. `/docs` is FastAPI's interactive API page.
 
 `make build` produces `frontend/dist` without starting a server.
 
+## The interface
+
+Open **http://127.0.0.1:8000** and the app is one frame: a header with the title, the freshness panel
+and three page links; a left rail of markets; a main pane; and a footer that states what the app is
+not. The five per-market tabs live at `/markets/<id>/<tab>` — `overview`, `peaks`, `statistics`,
+`backtest`, `data-quality` — and the three standalone pages at `/settings`, `/glossary` and
+`/compare`. `/` is a redirect to the first market in registry order, written with `replace` so the
+back button does not bounce. **The view lives in the query string**, so a link reproduces a screen:
+change the window, the crash definition or the axis on Overview and the address bar gains those
+parameters, and pasting that URL into a fresh tab shows the same chart. Switching tabs keeps them,
+which is why `/compare?...` is a documentable link rather than a transient state.
+
+Everything below describes what is on screen, from a reader's side: one paragraph per surface, in the
+order a reader meets them. Where a screen deliberately does less than you might expect, the paragraph
+says so and says why, because a silent absence reads as an oversight.
+
+### The left rail
+
+Markets in **registry order, grouped by asset class** — seven groups, each a heading and a list. A
+row is four things: the market's **name** as a link (a real `href`, so a middle click or a copy-link
+works without JavaScript), a **health dot** graded by `FLAG_SEVERITY` from the flags the ingest layer
+recorded, a **pace badge**, and a **one-year sparkline**. The grade is never colour alone: the dot's
+accessible name spells the flags out (`Health: 2 warnings: long gap, stale`), and a series nothing
+has ever been stored for says `Health: not ingested` and requests no sparkline at all. The pace badge
+is a band and a score as of the series' last observation; a **yield** series gets no badge and says
+`No buy pace: a yield is not a price` in its place, because a drawdown on a rate would be an invented
+insight. Above the first group sits **Add a market**, a button rather than a row — it is not a market,
+so it has no health dot and no position in the ordering.
+
+### The freshness panel
+
+In the header, present on every route including `/settings` — the page a reader goes to when the
+markets read itself has failed. It renders `GET /api/health` as five possible lines: `Data as of …`;
+`<n> of <m> series are behind` when the server says `stale`; `<n> series have never loaded` when
+something never landed; an **Offline** badge with the sentence explaining that this process fetches
+nothing; and a note while a refresh is running. Before the first ingest it does not print a date it
+does not have: `Data as of —` and the sentence "No observation has ever been stored, so there is no
+data date to report." A failure here is a passive paragraph carrying the API's own message, not an
+alarm — the markets read failing is the alarm.
+
+**It reports freshness; it does not create it.** The panel never recomputes staleness from a clock
+and never triggers a fetch. What makes the data fresh is `make ingest` — TTL-respecting, 90-second
+budget — or a `POST /api/refresh` issued from `/docs`. Reload the page afterwards and the date
+moves.
+
+### Overview
+
+The screen a reader lands on. The market's name, asset class, currency and how far its stored data
+reaches; the registry's one-line note; then the **eleven controls in three labelled groups** — *Time
+window* (from, to, drag-to-zoom), *Crashes* (the definition, its threshold, the volatility multiple)
+and *Display* (axis, rebase, moving average, nominal or real, price or total return, currency). Every
+control **re-requests and changes the numbers**: they are one view object written to the URL, not
+client-side filters. Beside the chart is a pace panel — the band, its score, and the four (or three)
+inputs with the value measured, the threshold compared, whether it fired and its weight, so you can
+disagree with a threshold rather than with a verdict. Under the chart, `What is drawn` reports what
+actually arrived: points drawn, the window, the values at each end. A **yield** market short-circuits
+all of it in one honest panel and issues no request.
+
+### Peaks & crashes
+
+The episode table — peak, trough, recovery, depth, and the three durations — beside the same chart,
+shaded with the episodes in the table. Under it, one peak/trough row per calendar year over a
+one-year window, with the all-time high, its date and both ages. Two things are worth knowing: the
+**crash definition flips without a second request** (the route is asked once with `both=true`, so
+switching between percentage and volatility is served from the payload already in hand; a changed
+*threshold* does re-request, because it changes which episodes exist), and **clicking a row zooms the
+chart** to that episode by writing `start`/`end` into the view.
+
+### Statistics
+
+All **eighteen statistics**, in the backend's declaration order rather than alphabetical, each with
+its own unit (`%`, days, or a bare ratio). A statistic the history cannot support renders an
+em-dash with the words `not measurable on this history` beside it rather than a `0.00%` — the
+distinction matters most on a short window, where `share_underwater` is honestly unmeasurable rather
+than zero. The four rolling returns get their own block as well as their rows, captioned with what
+they are: the **latest trailing value** as of the last observation, not a rolling series, since no
+route returns one. Under them, a histogram of simple daily returns computed in the browser from the
+`/series` payload, with its bin count and its observation-to-return count stated — an unbroken series
+of M values yields M − 1 returns, and a hole yields none across it.
+
+### Backtest
+
+Both modes: **contributions** invests a monthly budget modulated by the buy pace and leaves the rest
+in cash; **lump sum** invests one amount at an entry date and lets the sell urgency move fractions of
+the holding to cash. Each mode draws the rule's curve against a baseline given the same total by
+construction, and prints the comparison table — final value, total contributed, money-weighted
+return, max drawdown, time in market — plus the assumptions the run actually used. The
+**in-sample** label is not a footnote: it gets its own heading over every result, because the rule's
+thresholds were calibrated on the same history they are being measured against. The six terms are
+seeded from `GET /api/settings` and never invented in the browser; one `POST` happens per click, not
+per keystroke; and after a run the echoed assumptions still describe that run even if you edit a
+term. There is **no control bar on this tab**, deliberately: the eleven view controls change how a
+price series is looked at, while these inputs are questions about money. The view still reaches the
+request — it is simply not editable here.
+
+### Data & quality
+
+The stored record itself: where the data came from, its range and row count, the gap count, the worst
+gap, and every flag the series earned — each with its explanation and its severity. The two gap
+columns are captioned as **two different populations**, because confusing them is this screen's one
+real lie available: the count is breaks in the expected publication cadence, the worst gap is the
+widest calendar span between two consecutive observations, so a weekend can be the widest span on a
+series with no gaps at all. A never-ingested market gets the honest "nothing has ever been stored"
+paragraph plus what the registry holds for it, rather than a table of dashes. This tab **issues no
+request**: every fact on it travels on the payload the rail already fetched.
+
+### Compare
+
+A picker and three answers about one selection. Choose **two to eight markets** — the floor and the
+cap are the route's own (`MIN_COMPARE_MARKETS`/`MAX_COMPARE_MARKETS`), so a one-market selection
+issues **no request** and says "one more to go" instead of drawing a comparison with itself. The
+selection is an **ordered list**, and that order is the payload's order, the matrix's index order and
+the overlay's series order: reordering the picker would reorder all three together. Then one
+overlay with a key beside it (the chart option carries no `legend`, so three lines would
+otherwise be distinguishable only through the tooltip), the **pairwise correlation matrix** over the
+chosen window with each pair's `paired_count`, and the **shared crash timeline** on one axis. Markets
+the route refuses — a yield, or one nothing was stored for — are excluded from the picker *and named*
+with their reason, rather than silently missing. A moving-average window is inert here and the page
+says so.
+
+### Settings
+
+Six sections, split by whether you can change them. **Three are writable**: API keys (added,
+tested, removed — always returned as a mask), the **21 rule thresholds** (grouped into inputs, band
+cuts and weights, each showing whether its value in force is a default, a global override or one
+market's), and the six backtest terms. **Three are read-only**, and each names the file or environment
+variable that owns its values: refresh policy (`backend/app/config.py`, and an environment variable
+per knob), crash defaults (`backend/app/analysis/episodes.py`) and source priority
+(`backend/app/data/registry.yaml`). Re-prioritising a market is an edit to that file with its own
+validation, not a control on this screen. A dash in a read-only section means the payload did not
+report the value — unknown, not zero.
+
+### Glossary
+
+**70 entries in seven families** — statistics, data-quality flags, buy-pace bands, sell-urgency
+bands, rule inputs, controls, backtest summary fields. Every entry is addressable at `#<id>`
+(`/glossary#flag:stale`), and every entry has the same three parts: what it is, what a high and a low
+mean, and the caveat that belongs with it. A "?" beside any number, flag, band or control opens a
+popover with the same prose and an "Open in glossary" link, so the page and the popovers cannot
+disagree. A "How to read this page" block at the top holds the two sentences that apply to *every*
+entry — the not-advice framing and the in-sample warning.
+
+### Add a market
+
+Reached from the rail, and it opens in the main pane without leaving the page you were reading. Paste
+a ticker and the rest of the entry is derived, or fill in the id, name, asset class, currency, basis
+hint and note. Nothing is guessed about validity: **the server's own refusals are rendered beside the
+fields they name**, and an add with several faults reports all of them at once — a person fixing a
+slug should not have to resubmit to discover a second problem. Once accepted, the market is stored
+and its **first fetch becomes a refresh run**, polled once a second for up to two minutes and shown
+as per-series progress with one of four honest endings: added and landed, added but the fetch failed
+(with the flags that earned — a broken series is flagged where you can see it, including on the
+rail's dot), still running, or interrupted. A failed fetch is not a failed add.
+
+### The footer
+
+`A mechanical summary of past behaviour — not a forecast, and not financial advice.` It sits on every
+screen, and it is a **framing rule rather than a caption**: the glossary repeats it as the first of
+the two sentences that apply to every entry, and the in-sample warning is the second. Both are
+product constraints. A change to that sentence is a change to what the app claims, not to its
+styling.
+
 ## The API
 
-Twenty routes under `/api`, one per job. `/docs` serves the same table interactively, and
+Twenty-three routes under `/api`, one per job. `/docs` serves the same table interactively, and
 `backend/tests/test_api_contracts.py` asserts this list against the app's own route table in **both**
 directions — a route added without a contract case fails the suite, and so does a declared route the
 app does not serve.
@@ -64,6 +231,7 @@ app does not serve.
 | Method | Path | Answers |
 | --- | --- | --- |
 | `GET` | `/api/markets` | Every registry entry: id, name, asset class, measure, currency, note, health summary, flags, pace badge. |
+| `POST` | `/api/markets` | Add one market: `201` with the new row and the refresh run its first fetch was handed to; validates through the registry's own rules and refuses every problem at once. |
 | `GET` | `/api/markets/{id}` | One market: the same metadata, its health record, flags, `source_span` and `min_years`. |
 | `GET` | `/api/markets/{id}/series` | The adjusted series under a view, as `{dates, values, meta, view, warnings}`. |
 | `GET` | `/api/markets/{id}/stats` | The eighteen statistics under a view, with the window that produced them. |
@@ -71,6 +239,7 @@ app does not serve.
 | `GET` | `/api/markets/{id}/pace` | Buy pace and sell urgency, each with its full why-breakdown, plus the thresholds in force. |
 | `POST` | `/api/markets/{id}/backtest` | One of the two modes: paired curves, summary, assumptions, `in_sample`. |
 | `GET` | `/api/markets/{id}/peaks` | The all-time high with its date and both ages, and one peak/trough row per calendar year over a one-year window. |
+| `GET` | `/api/compare` | Two to eight markets in request order: their overlay curves, the pairwise correlation matrix with each pair's `paired_count`, and their crash episodes on a shared timeline. |
 
 `{id}` is the registry slug (`sp500`, `tnx`, …). Every route above accepts the same **view query
 parameters**, which are the analysis layer's own vocabulary and its own defaults: `basis`
@@ -88,6 +257,7 @@ the query string, so one spelling of a view serves every route.
 | `GET` | `/api/settings` | Refresh policy, crash defaults, backtest assumptions, rule thresholds with their sources, and the masked key list. |
 | `PUT` | `/api/settings/thresholds` | Set one or more thresholds; validates the whole candidate set, then persists. |
 | `POST` | `/api/settings/thresholds/reset` | Reset every override, or one market's. |
+| `PUT` | `/api/settings/backtest` | Store one or more of the seven backtest terms, validating the whole merged record first; answers how many the body named and the re-read block. |
 | `GET` | `/api/settings/keys` | The masked key list (also inside `/api/settings`). |
 | `POST` | `/api/settings/keys` | Add or replace one provider key; returns the masked record only. |
 | `POST` | `/api/settings/keys/{provider}/test` | Test a stored key against its provider; `ok`/failure and a message. |
@@ -109,9 +279,16 @@ the query string, so one spelling of a view serves every route.
 | Status | Means |
 | --- | --- |
 | `404` | An unknown market slug, an unknown keyed provider, or no run/key with that id. The message names the ids that do exist. |
-| `409` | The series exists but must not go through price maths (a `measure: yield` series such as `tnx`), a refresh is already running, or a write needs a database that has not been ingested yet. |
-| `422` | A refused view setting, a refused backtest term, or a malformed request body. `loc` names the offending parameter so a UI can point at the right control. |
+| `409` | The series exists but must not go through price maths (a `measure: yield` series such as `tnx`, or one nothing was ever stored for), a refresh is already running, a market is added under an id the registry already holds, or a write needs a database that has not been ingested yet. |
+| `422` | A refused view setting, a refused backtest term, or a malformed request body. `loc` names the offending parameter so a UI can point at the right control. `POST /api/markets` is the one route whose `detail` is a **list**: every problem with the submitted entry is reported at once, so a person fixing a slug need not resubmit to discover the second fault. |
 | `400` | An unknown `only` slug on a refresh trigger, naming the registry's ids. |
+
+Two refusals a reader can reach by hand rather than by typo. `GET /api/compare` takes **two to
+eight** markets (`MIN_COMPARE_MARKETS`/`MAX_COMPARE_MARKETS`) — fewer or more is a `422` naming the
+count and the bound — and a slug repeated in the list is de-duplicated in first-occurrence order
+before the cap is counted, so appending every click can neither duplicate a curve nor dodge the cap.
+`POST /api/markets` refuses a duplicate slug and a live refresh with the same `409` the refresh route
+answers, both before anything is written, so a refused add leaves no row behind.
 
 The handlers live in one place (`backend/app/main.py`), so they answer the same way on every route,
 and none of them echoes a request body or a traceback — see [Keys](#keys-stored-locally-and-masked).
@@ -146,7 +323,7 @@ The belt that keeps a key out of log lines this codebase does not write (`httpx`
 uvicorn traceback) is `backend/app/redaction.py`: a record factory that rewrites any registered key
 out of every record before a handler formats it. `backend/tests/test_no_key_leak.py` proves it by
 storing a sentinel and asserting it appears in no response body, no response header and no captured
-log record across every one of the twenty routes.
+log record across every one of the twenty-three routes.
 
 ## The three tiers
 
@@ -157,12 +334,45 @@ Every tier is a `make` target run from the repository root, which is exactly how
 | --- | --- |
 | `make typecheck` | TypeScript project references (`tsc -b --noEmit`) over `frontend/src`, then `mypy` in strict mode over `backend/app` and `backend/tests`. |
 | `make lint` | `oxlint --deny-warnings` on the frontend, then `ruff check .` and `ruff format --check .` in the backend. |
-| `make test` | Vitest (jsdom + Testing Library) on the frontend, then `pytest -q` on the backend. Both are offline and use no network. |
+| `make test` | Three commands, in this order: Vitest (jsdom + Testing Library), then the Playwright browser spec, then `pytest -q`. All three are offline and use no network. |
 
-Note on `make test` from a clean checkout: the two tests that assert the *real* built
-shell is served are skipped while `frontend/dist` does not exist (777 passed, 2 skipped).
-Run `make build` — or `make run` once — and they run, for 779 passed. A green
-first run therefore does not by itself prove the shell is served.
+No totals are quoted here on purpose: this table is about what each command *covers*, and a pass
+count written down is stale the next time a test is added. The skip conditions are the part worth
+knowing, because they are what makes a green run mean less than it looks like it does:
+
+- **Two backend tests skip on a clean checkout.** `backend/tests/test_static.py`'s two `needs_build`
+  cases assert that the *real* built shell is served, so they skip while `frontend/dist` does not
+  exist. Run `make build` — or `make run` once — and they run.
+- **The browser spec skips until *both* a `dist` and a Chromium build are present.**
+  `frontend/e2e/preconditions.ts` is the one predicate both the config and the spec read, and it only
+  checks that `frontend/dist/index.html` exists and that Playwright can resolve a Chromium path.
+- **So a green first run does not prove the shell is served.** Both of those gates are open by
+  absence on a fresh checkout, and the run is green with them skipped. Building first is what turns
+  the skips into assertions.
+
+### The browser suite, on purpose
+
+`make test` runs the browser spec only when its prerequisites are present, which is what keeps a
+clean checkout's tier green and offline. `make e2e` is the **unconditional** spelling: it sets
+`E2E_REQUIRE=1`, so a missing build or browser fails with the sentence naming what to do rather than
+reporting a skip as a pass. Run it in this order:
+
+```sh
+make build
+npx playwright install chromium
+make e2e
+```
+
+Then, offline and with no flags, it: ingests the committed bundle into a scratch database at
+`data/e2e.db` (gitignored, beside the real one, and deleted before each run so a run never inherits
+an older bundle's rows); starts the real `uvicorn` process over that database with `OFFLINE=1` on
+port 4399; and runs one spec — `frontend/e2e/smoke.spec.ts` — whose four steps are load the shell,
+pick a market that is not the first rail row, change the **From** window, and watch the chart follow
+(the URL gains the new `start`, and the readout reports fewer points drawn).
+
+It serves the **built** bundle rather than the Vite dev server, so the spec exercises what ships.
+`make e2e-db` and `make e2e-serve` are the two halves, exposed separately so either can be driven by
+hand; `frontend/playwright.config.ts`'s `webServer` runs `make e2e-serve`, which depends on `e2e-db`.
 
 ## Data ingestion
 
@@ -646,7 +856,8 @@ different questions and the output says which was answered.
 - **A level correlation is not evidence of a common driver.** `correlation_matrix` is Pearson over
   the aligned *levels*, because that is what makes two rising paths correlate strongly whether or
   not they move together. Treat it as a description of two paths. (The matrix is reachable through
-  the package's API, not through `analyze`; the chart is phase 8.)
+  the package's API and, drawn for a selection of markets, through
+  [Compare](#compare).)
 - **A converted or deflated series truncates.** Deflating drops pre-1947 rows and a USD conversion
   drops pre-rate rows, so a "real" or "USD" run describes a shorter history than the nominal one and
   cannot show the same episodes. Both truncations arrive as warnings rather than as silently missing
@@ -700,12 +911,14 @@ edit that proxy to match. `make run` does not use the dev server — it serves t
 
 ## Directory layout
 
-Phase 5 state; later phases add to it.
+The tree at phase 9. Everything the app serves, and the documents that describe it.
 
 ```text
-Makefile                     # setup, build, run, typecheck, lint, test + the ingest, analysis and rules targets
+Makefile                     # setup, build, run, typecheck, lint, test, e2e + the ingest, analysis and rules targets
 .agent/checks.json           # declares the three tiers as `make <target>`
-README.md
+README.md                    # this file: setup, the interface, the API, ingestion, analysis
+DATA.md                      # sources, provenance, licensing, limitations, adding a market
+DEFINITION-OF-DONE.md        # the written pass over the project description's twelve items
 .nvmrc                       # Node 24.18.0
 backend/
   pyproject.toml             # runtime deps, dev group, ruff/mypy/pytest config
@@ -722,10 +935,12 @@ backend/
       schemas.py             # SeriesViewQuery and every response model
       cache.py               # the analysis cache, keyed by view + thresholds + data fingerprint
       health.py              # GET /api/health
-      markets.py             # GET /api/markets, /api/markets/{id}
-      series.py              # GET …/series, …/stats
+      markets.py             # GET/POST /api/markets, GET /api/markets/{id}
+      series.py              # GET …/series, …/stats; the one curve-composition order
       rules.py               # GET …/episodes, …/pace; POST …/backtest
-      settings.py            # GET /api/settings; PUT/RESET the thresholds
+      peaks.py               # GET …/peaks
+      compare.py             # GET /api/compare: overlay, matrix and timeline in one payload
+      settings.py            # GET /api/settings; PUT/RESET the thresholds, PUT the backtest terms
       keys.py                # the four masked key routes
       refresh.py             # POST /api/refresh, its snapshot and its SSE stream
     ingest/
@@ -767,18 +982,76 @@ backend/
     test_analysis_end_to_end.py  # the analysis acceptance run over the committed bundle
     test_api_contracts.py        # the route table, asserted against the app's own, both ways
     test_no_key_leak.py          # a stored key in no response, header or log record, every route
-    test_api_{markets,series,rules,settings,keys,refresh,staleness,schemas}.py
+    test_performance.py          # every route's wall clock against its ceiling, on a full history
+    test_static.py               # the built shell is served; the two cases skip until dist exists
+    test_api_{markets,series,rules,peaks,compare,settings,keys,refresh,staleness,schemas}.py
 frontend/
-  package.json               # scripts: dev, build, typecheck, lint, test
+  package.json               # scripts: dev, build, typecheck, lint, test, test:e2e
   package-lock.json          # committed
   vite.config.ts             # react plugin, /api proxy, Vitest config
+  playwright.config.ts       # the browser suite: its own server, one worker, the skip guard
+  e2e/
+    preconditions.ts         # the one predicate behind both the skip and `make e2e`'s refusal
+    smoke.spec.ts            # load → pick a market → change the window → the chart follows
   index.html
-  src/                       # main.tsx, App.tsx, App.test.tsx, index.css, test-setup.ts
+  src/
+    main.tsx                 # the one mount
+    App.tsx                  # the router-to-shell seam
+    index.css                # custom properties and the body padding
+    test-setup.ts            # jsdom + Testing Library wiring for every test
+    api/
+      client.ts              # one `request`, every route as a thin function, never throws
+      types.ts               # the wire types, mirrored field for field
+      __fixtures__/          # recorded payloads — one TestClient call each, not hand-written
+    shell/
+      Shell.tsx              # header, rail, pane, footer; the markets and health reads
+      HealthPanel.tsx        # the freshness panel
+      LeftRail.tsx           # the grouped market list, FLAG_SEVERITY, the pace badge
+      Sparkline.tsx          # the rail's one-year curve, pure geometry
+      TabStrip.tsx           # the five tabs
+      router.ts              # the one spelling of every URL, on pushState/popstate
+    screens/
+      OverviewTab.tsx        # chart, the eleven controls, the readout
+      PeaksTab.tsx           # episodes, the peak table, rows that zoom the chart
+      StatisticsTab.tsx      # the eighteen statistics and the return distribution
+      BacktestTab.tsx        # both modes, both curves, the comparison table
+      DataQualityTab.tsx     # the stored record and every flag; issues no request
+      ComparePage.tsx        # the picker, the overlay, the matrix, the timeline
+      SettingsPage.tsx       # three writable sections, three read-only ones
+      GlossaryPage.tsx       # 70 entries in seven families, each at #<id>
+      AddMarketPanel.tsx     # the form, the server's refusals, the first fetch's progress
+      useView.ts             # the view, the URL mirror, one fetch per slot
+      episodeSelection.ts    # the instant crash-definition flip
+      PacePanel.tsx          # the pace and urgency reads, broken down
+      EpisodeTable.tsx, PeakTable.tsx, CorrelationTable.tsx, CrashTimeline.tsx
+    charts/
+      option.ts              # the line-chart option, pure
+      compareOption.ts       # the overlay, one colour per market
+      backtestOption.ts      # rule against baseline
+      histogram.ts           # the return distribution's bins, pure
+      MarketChart.tsx        # the one mount; registers LineChart and nothing else
+      Histogram.tsx          # the bar mount, so four screens never pull a bar in
+    controls/
+      ControlBar.tsx         # the eleven controls in three labelled groups
+      view.ts                # the ViewState <-> query-string pair
+    format/
+      numbers.ts             # percent, ratio, humanDate, the shared em-dash
+      statistics.ts          # the eighteen keys, their units and their formatting
+      backtest.ts, money.ts
+    glossary/
+      model.ts               # ExplanationId, the seven namespaces, the framing sentences
+      entries.ts             # the 70 entries
+    components/
+      Explain.tsx            # the "?" popover and its "Open in glossary" link
+    styles/
+      tokens.ts              # the categorical palette and its guarantees
   tsconfig*.json             # project references
 backend/.venv/               # generated by `make setup`, gitignored
 frontend/node_modules/       # generated by `make setup`, gitignored
 frontend/dist/               # generated by `make build` / `make run`, gitignored
+frontend/test-results/       # a failed browser run's trace, gitignored
 data/                        # runtime database from the ingest targets, gitignored
+data/e2e.db                  # the browser suite's scratch database, gitignored
 ```
 
 ## Without `uv`
@@ -798,7 +1071,7 @@ Then run the pieces individually: `.venv/bin/mypy app tests`, `.venv/bin/ruff ch
 `.venv/bin/ruff format --check .`, `.venv/bin/pytest -q`, and
 `.venv/bin/uvicorn app.main:app --host 127.0.0.1 --port 8000`. The frontend half needs
 only Node: `npm --prefix frontend ci`, then `run build`, `run typecheck`, `run lint`,
-`run test`.
+`run test`, `run test:e2e`.
 
 ## Troubleshooting
 
