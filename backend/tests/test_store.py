@@ -712,9 +712,7 @@ def test_settings_are_stored_as_opaque_strings(conn: sqlite3.Connection) -> None
 def test_a_naive_updated_at_is_refused(conn: sqlite3.Connection) -> None:
     """Same refusal as ``upsert_user_series``, for the same ordering reason."""
     with pytest.raises(ValueError, match="updated_at must be timezone-aware"):
-        upsert_setting(
-            conn, key="backtest", value="x", updated_at=dt.datetime(2024, 1, 2, 9, 0)
-        )
+        upsert_setting(conn, key="backtest", value="x", updated_at=dt.datetime(2024, 1, 2, 9, 0))
 
 
 # --- the version-4 tables on a pre-v4 file --------------------------------------------------
@@ -756,4 +754,3 @@ def test_after_a_v4_migration_the_same_database_holds_markets_and_settings(
         assert read_settings(connection) == {"backtest": "stored"}
     finally:
         connection.close()
-

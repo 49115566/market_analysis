@@ -510,7 +510,6 @@ def test_app_setting_holds_one_row_per_key(conn: sqlite3.Connection) -> None:
     assert [(str(row["key"]), str(row["value"])) for row in rows] == [("backtest", "second")]
 
 
-
 def test_provider_key_holds_one_row_per_provider(conn: sqlite3.Connection) -> None:
     """``provider`` is the primary key, which is what makes add-or-replace a single upsert."""
     conn.execute(

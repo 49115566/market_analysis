@@ -181,9 +181,7 @@ class Registry:
         return {entry.id: entry for entry in self.entries}
 
 
-def load_registry(
-    path: Path | None = None, *, conn: sqlite3.Connection | None = None
-) -> Registry:
+def load_registry(path: Path | None = None, *, conn: sqlite3.Connection | None = None) -> Registry:
     """Load and validate the registry file, raising :class:`RegistryError` if it is unusable.
 
     ``yaml.safe_load`` is used deliberately: the registry is hand-edited data, and the

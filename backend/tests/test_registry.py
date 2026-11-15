@@ -1486,4 +1486,3 @@ def test_a_broken_file_on_a_pre_v4_database_names_the_file_alone(
         assert "user_series" not in excinfo.value.source
     finally:
         connection.close()
-

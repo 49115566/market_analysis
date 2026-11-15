@@ -214,9 +214,9 @@ def _overlay_curve(
     """
     dates, values, _ = compose_curve(_meta(entry), observations, view)
     # ``compose_curve`` returns ``list[float]`` and the model's field is the nullable alias —
-    # ``float | None``, because :data:`FiniteFloat` has to be able to speak about a missing point. The
-    # widening is stated here rather than in the field's type: a curve the analysis layer produced is
-    # never null, and a nullable field nobody widens would be a marker with no meaning.
+    # ``float | None``, because :data:`FiniteFloat` has to be able to speak about a missing point.
+    # The widening is stated here rather than in the field's type: a curve the analysis layer
+    # produced is never null, and a nullable field nobody widens would be a marker with no meaning.
     curve: list[float | None] = list(values)
     return OverlayCurveOut(series_id=entry.id, dates=dates, values=curve)
 
