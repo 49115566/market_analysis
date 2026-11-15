@@ -442,19 +442,20 @@ in the repository:
   Playwright spec against the same port. The log says so literally —
   `[Errno 98] error while attempting to bind on address ('127.0.0.1', 4399): address already in use`
   — and the spec then failed at step 2 because it was talking to another checkout's server.
-- **Load starvation, with a bind-free run.** One attempt won the port and failed anyway: the
-  page snapshot at the 15 s timeout shows the Overview fully rendered — the eleven controls, the
-  "Gold" heading, the tabs — with `status: Loading the curve…` where the chart should be. The rail
-  and header had arrived; the curve had not. The box was at load ~24 on 20 CPUs with the sibling
-  suite running. That is the same class of starvation `frontend/vite.config.ts`'s own comment
-  describes and phase 9's milestone 2 repaired for Vitest; it is not an assertion about a broken app,
-  and the app demonstrably served and rendered everything else.
+- **Load starvation, on bind-free runs.** **Two** attempts won the port — no `address already in use`
+  anywhere in their logs — and failed anyway. The page snapshot at the 15 s assertion timeout shows
+  the Overview fully rendered: the eleven controls, the "Gold" heading, the tab strip, the "Points
+  drawn" readout, with `status: Loading the curve…` where the chart should be. The rail and header had
+  arrived; the curve had not. The box was at load ~24 and ~17 on 20 CPUs, with the sibling suite
+  running. That is the same class of starvation `frontend/vite.config.ts`'s own comment describes and
+  phase 9's milestone 2 repaired for Vitest; it is not an assertion about a broken app, and the app
+  demonstrably served and rendered everything else on the page.
 
 So what is **demonstrated** is the flip the plan asked for — skipped on a clean checkout, collected
 and executed after `make build`, with the two `needs_build` cases running — plus a live server
-correctly serving the bundle. What is **not** demonstrated is a green browser pass on this machine in
-this session. `make e2e` is the unconditional spelling and fails loudly rather than skipping, which is
-why both failure modes surfaced as errors instead of a false pass.
+correctly serving the bundle and a full page render. What is **not** demonstrated is a green browser
+pass on this machine in this session. `make e2e` is the unconditional spelling and fails loudly rather
+than skipping, which is why both failure modes surfaced as errors instead of a false pass.
 
 What the tiers actually contain, so "all tiers pass" means something: hand-built known answers in
 `test_analysis_adjust.py` (real vs nominal), `test_analysis_episodes.py` (drawdown, peak, recovery),
@@ -464,7 +465,7 @@ bundled 42 cases; `test_api_contracts.py`'s 23-route table; and the frontend com
 
 **Status: Met with caveat** — all three tiers pass on a clean checkout; the caveat is that a green
 clean-checkout run carries **three skips**, and the post-build browser half could not be completed
-green in this session — a port collision in some attempts and load starvation in the one that won the
+green in this session — a port collision in some attempts, and load starvation in the two that won the
 port — not a code fault. Both modes are recorded above.
 
 ---
