@@ -17,6 +17,13 @@
 // The slowest part is honest: the `sp500` fixture is 24 833 points and each control change redraws
 // them. That is exactly what the phase acceptance run does by hand, so the cost is the point.
 //
+// **So every case here that mounts the chart carries an explicit budget of 20 000 ms** (a case with
+// no third argument runs at vitest's 5 s default). Alone the heaviest case measures ~1.3 s; on a
+// 20-CPU box carrying 20 busy loops this file was measured with cases past 5 s and timing out. The
+// budget is a deadline, not an assertion — no `expect` below changed — and it is the same 20_000
+// `ComparePage.test.tsx` and `PeaksTab.test.tsx` already use for chart-mounting cases. A file of
+// 24 833-point redraws is not a file whose timing a busy machine decides.
+//
 // Two behaviours pinned here that the plan's prose names but a casual reading might miss: a `tnx`
 // route requests **nothing at all** (a yield is refused by every analysis route, R5, so asking would
 // manufacture three 409s), and the 409 for an inverted window renders beside the pickers with the bar
@@ -188,7 +195,7 @@ describe('the tab reads the three analysis routes for the routed market', () => 
       ])
     })
     expect(urlsFor(requests, '/api/settings')).toEqual(['/api/settings?market=sp500'])
-  })
+  }, 20_000)
 
   it('seeds the view from the URL, so a deep link is the same request as a control change', async () => {
     const requests = stubApi()
@@ -205,7 +212,7 @@ describe('the tab reads the three analysis routes for the routed market', () => 
     expect(screen.getByLabelText('Moving average window')).toHaveValue(200)
     // Two lines: the curve and the overlay the view asked for.
     await expectSeriesCount(2)
-  })
+  }, 20_000)
 
   it('writes the view into the URL with replace, so a control change is not a history entry', async () => {
     stubApi()
@@ -222,7 +229,7 @@ describe('the tab reads the three analysis routes for the routed market', () => 
     })
     expect(window.location.pathname).toBe('/markets/sp500/overview')
     expect(window.history.length).toBe(entries)
-  })
+  }, 20_000)
 })
 
 describe('the pace read sits beside the chart with its why', () => {
@@ -240,7 +247,7 @@ describe('the pace read sits beside the chart with its why', () => {
         '/api/markets/sp500/pace?basis=total_return',
       )
     })
-  })
+  }, 20_000)
 
   it('renders both bands and every input row while the chart is live', async () => {
     stubApi()
@@ -259,7 +266,7 @@ describe('the pace read sits beside the chart with its why', () => {
       PACE.urgency.inputs.length + 1,
     )
     expect(screen.getByRole('img', { name: `${SP500.name} chart` })).toBeInTheDocument()
-  })
+  }, 20_000)
 
   it('carries the two framing sentences, so the read is never advice', async () => {
     stubApi()
@@ -268,7 +275,7 @@ describe('the pace read sits beside the chart with its why', () => {
 
     expect(await screen.findByText(FRAMING.NOT_ADVICE)).toBeInTheDocument()
     expect(screen.getByText(FRAMING.IN_SAMPLE)).toBeInTheDocument()
-  })
+  }, 20_000)
 
   it('renders a pace-only refusal as the server sentence and leaves the page intact', async () => {
     const detail = 'sp500: no rule thresholds are available for this view.'
@@ -284,7 +291,7 @@ describe('the pace read sits beside the chart with its why', () => {
     expect(within(screen.getByLabelText('What is drawn')).getByText('Points drawn'))
       .toBeInTheDocument()
     expect(screen.queryByRole('region', { name: 'Buy pace' })).not.toBeInTheDocument()
-  })
+  }, 20_000)
 })
 
 describe('the headline statistics', () => {
@@ -306,7 +313,7 @@ describe('the headline statistics', () => {
         }),
       ).toBeInTheDocument()
     }
-  })
+  }, 20_000)
 
   it('names the three questions rather than the statistics', () => {
     // Pure, so the "these three, in this unit" claim is asserted on the function and not on a DOM.
@@ -347,7 +354,7 @@ describe('every control changes what is asked for, drawn or read out', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Open in glossary' }))
     expect(onGlossary).toHaveBeenCalledTimes(1)
     expect(onGlossary).toHaveBeenCalledWith('stat:cagr')
-  })
+  }, 20_000)
 
   it('moves the window when a date picker does', async () => {
     const requests = stubApi()
@@ -361,7 +368,7 @@ describe('every control changes what is asked for, drawn or read out', () => {
         '/api/markets/sp500/stats?start=2015-01-02',
       )
     })
-  })
+  }, 20_000)
 
   it('draws a log axis on the same numbers when the axis changes', async () => {
     const requests = stubApi()
@@ -381,7 +388,7 @@ describe('every control changes what is asked for, drawn or read out', () => {
     expect(urlsFor(requests, '/api/markets/sp500/stats')).toContain(
       '/api/markets/sp500/stats?axis=log',
     )
-  })
+  }, 20_000)
 
   it('switches the crash definition and the shading without a second episodes request', async () => {
     const requests = stubApi()
@@ -407,7 +414,7 @@ describe('every control changes what is asked for, drawn or read out', () => {
     expect(urlsFor(requests, '/episodes')).toHaveLength(episodesRequestsBefore)
     // And the K input is the parameter now on screen.
     expect(screen.getByLabelText('Volatility multiple (K)')).toBeInTheDocument()
-  })
+  }, 20_000)
 
   it('re-requests when the threshold moves', async () => {
     const requests = stubApi()
@@ -423,7 +430,7 @@ describe('every control changes what is asked for, drawn or read out', () => {
         '/api/markets/sp500/episodes?crash_threshold=0.27&both=true',
       )
     })
-  })
+  }, 20_000)
 
   it('re-requests when K moves, under the volatility definition', async () => {
     const requests = stubApi()
@@ -439,7 +446,7 @@ describe('every control changes what is asked for, drawn or read out', () => {
         '/api/markets/sp500/stats?crash=volatility&volatility_k=2.5',
       )
     })
-  })
+  }, 20_000)
 
   it('adds the overlay line when a moving average is set, and removes it when cleared', async () => {
     const requests = stubApi()
@@ -460,7 +467,7 @@ describe('every control changes what is asked for, drawn or read out', () => {
 
     // The absence is the assertion that `notMerge` exists: a merge would leave the line drawn.
     await expectSeriesCount(1)
-  })
+  }, 20_000)
 
   it('relabels the curve when it is rebased, and asks for the anchor', async () => {
     const requests = stubApi()
@@ -474,7 +481,7 @@ describe('every control changes what is asked for, drawn or read out', () => {
     })
     expect(urlsFor(requests, '/api/markets/sp500/stats').some((url) => url.includes('rebase_at=')))
       .toBe(true)
-  })
+  }, 20_000)
 
   it('asks for real values, total return and dollars', async () => {
     const requests = stubApi()
@@ -503,7 +510,7 @@ describe('every control changes what is asked for, drawn or read out', () => {
         '/api/markets/sp500/series?basis=total_return&deflation=real&currency=usd',
       )
     })
-  })
+  }, 20_000)
 })
 
 describe('drag-to-zoom writes the picked window back into the pickers', () => {
@@ -530,7 +537,7 @@ describe('drag-to-zoom writes the picked window back into the pickers', () => {
     })
     // The URL is the shared state: the pickers and the address bar now describe the same window.
     expect(window.location.search).toBe('?start=1990-01-01&end=1999-12-31')
-  })
+  }, 20_000)
 })
 
 describe('refusals are rendered where they belong', () => {
@@ -597,7 +604,7 @@ describe('refusals are rendered where they belong', () => {
     expect(screen.queryByRole('img', { name: `${SP500.name} chart` })).not.toBeInTheDocument()
     expect(screen.getByRole('group', { name: 'Time window' })).toBeInTheDocument()
     expect(screen.getByLabelText('From')).toHaveValue('2015-01-02')
-  })
+  }, 20_000)
 })
 
 describe('a market with nothing to analyse says so and asks for nothing', () => {
@@ -726,7 +733,7 @@ describe('the page keeps one note and no phase-7 furniture', () => {
     // the tab never adds a second one, which is what keeps `Shell.test.tsx`'s single-note
     // assertion for `tnx` meaningful.
     expect(screen.queryByRole('note')).not.toBeInTheDocument()
-  })
+  }, 20_000)
 
   it('names the tabs the other numbers live on, rather than faking them', async () => {
     stubApi()
@@ -737,5 +744,5 @@ describe('the page keeps one note and no phase-7 furniture', () => {
     expect(screen.getByText(/episode table on Peaks & crashes/)).toBeInTheDocument()
     expect(screen.getByText(/backtest on Backtest/)).toBeInTheDocument()
     expect(within(screen.getByLabelText('What is drawn')).getByText('Points drawn')).toBeInTheDocument()
-  })
+  }, 20_000)
 })

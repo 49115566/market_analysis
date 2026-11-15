@@ -297,5 +297,5 @@ describe('every screen reaches the page', () => {
       await screen.findByRole('heading', { level: 2, name: GLOSSARY_HEADING }, { timeout: 15_000 }),
     ).toBeInTheDocument()
     expect(sectionFor('stat:cagr')).toHaveFocus()
-  })
+  }, 20_000)
 })
