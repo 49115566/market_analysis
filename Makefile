@@ -27,7 +27,7 @@ UV_STAMP := backend/.venv/pyvenv.cfg
 NPM_STAMP := frontend/node_modules/.package-lock.json
 ENV_STAMPS := $(UV_STAMP) $(NPM_STAMP)
 
-.PHONY: setup build run typecheck lint test ingest ingest-full health offline-ingest analysis rules
+.PHONY: setup build run typecheck lint test ingest ingest-full health offline-ingest analysis rules e2e e2e-db e2e-serve
 
 # Extra flags for the refresh targets, empty by default: `INGEST_FLAGS="--only gold" make
 # ingest`, or `make ingest INGEST_FLAGS="--db /tmp/scratch.db"`.
@@ -82,9 +82,12 @@ lint: | $(ENV_STAMPS)
 	$(UV_RUN) ruff check .
 	$(UV_RUN) ruff format --check .
 
-# The suite is offline; nothing in this phase touches the network.
+# The suite is offline; nothing in this phase touches the network. The browser suite runs third in
+# the frontend half — after `vitest run` and before the slower Python pass — and is skip-guarded by
+# its own preconditions, so on a clean checkout it starts no server and passes with one skip.
 test: | $(ENV_STAMPS)
 	$(FE_RUN) test
+	$(FE_RUN) test:e2e
 	$(UV_RUN) pytest -q
 
 # --- Operator commands: these reach the network, unless the target says otherwise. ---------
@@ -146,3 +149,40 @@ analysis: | $(ENV_STAMPS)
 #   make rules RULE_FLAGS="--reset --only sp500"    # forget one market, keep the global values
 rules: | $(ENV_STAMPS)
 	$(UV_RUN) python -m app.analysis.cli thresholds $(RULE_FLAGS)
+
+# --- The browser suite (`frontend/e2e/`): an operator target, not a tier. --------------------
+#
+# `make test` runs the spec too, but only when its prerequisites are present; it skips with a reason
+# otherwise, which is what keeps a clean checkout's tier green and offline. This target is the
+# *unconditional* spelling (plan D5): it sets E2E_REQUIRE=1, so a missing `dist` or browser fails
+# with the actionable sentence rather than reporting a skip as a pass.
+#
+# Prerequisites, once per machine: `make build` (Playwright serves the built bundle) and
+# `npx playwright install chromium`. Then, offline and with no flags: `make e2e`.
+#
+# The scratch database is `data/e2e.db` — gitignored, beside the real one, and deleted before each
+# run so a run never inherits a database an older bundle filled. Its `-wal`/`-shm` siblings go with
+# it: SQLite recreates them, and a leftover WAL from a killed run would be read as part of the new
+# database.
+#
+# The path is **absolute**, and that is load-bearing rather than tidiness: `UV_RUN` is
+# `uv run --directory backend`, so a relative `--db` would land at `backend/data/e2e.db`, while the
+# server resolves a relative `DB_PATH` against the repository root (`config.py`'s `_env_path`) and
+# would open `<repo>/data/e2e.db`. Two halves of one run reading two different databases is a smoke
+# test against an empty store, which is how this was found.
+E2E_DB := $(CURDIR)/data/e2e.db
+E2E_PORT ?= 4399
+
+e2e-db: | $(ENV_STAMPS)
+	rm -f $(E2E_DB) $(E2E_DB)-wal $(E2E_DB)-shm
+	$(UV_RUN) python -m app.ingest.cli refresh --offline --db $(E2E_DB)
+
+# Serve the built bundle over that database, offline. Deliberately **not** `make run`: that target is
+# `run: build`, and rebuilding on every browser run would both slow it and make the "frontend/dist
+# exists" precondition circular. `PORT` comes from `playwright.config.ts`, so this file never has to
+# know which port the browser is pointed at.
+e2e-serve: e2e-db
+	DB_PATH=$(E2E_DB) OFFLINE=1 PORT=$(E2E_PORT) $(UV_RUN) uvicorn app.main:app --host 127.0.0.1 --port $(E2E_PORT)
+
+e2e: | $(ENV_STAMPS)
+	E2E_REQUIRE=1 $(FE_RUN) test:e2e

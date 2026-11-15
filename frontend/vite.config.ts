@@ -13,6 +13,13 @@ export default defineConfig({
   test: {
     environment: 'jsdom',
     setupFiles: ['./src/test-setup.ts'],
+    // The browser suite is `e2e/`, driven by Playwright, and Vitest must not collect it. Its default
+    // `include` is `**/*.{test,spec}.?(c|m)[jt]s?(x)`, which matches `e2e/smoke.spec.ts` — and
+    // importing `@playwright/test` inside jsdom throws when `test()` is called outside the Playwright
+    // runner, so the failure would land at collection, on every machine, before the skip guard in
+    // that file could decline to run. Narrowing to `src/` is the whole fix and costs nothing: every
+    // one of the 30 Vitest files lives under `src/`.
+    include: ['src/**/*.{test,spec}.{ts,tsx}'],
     // Vitest's default is one isolated worker **per test file**, which by the end of phase 8 meant 26
     // workers on a 20-CPU machine: deliberate oversubscription, and the reason this line exists.
     //

@@ -201,9 +201,30 @@ def connect(db_path: Path) -> sqlite3.Connection:
     explicit (see :func:`transaction`). Every pragma here is per connection and none of
     them are stored in the file, so a connection opened any other way — for example by a
     future CLI — must come through this function or lose them.
+
+    ``check_same_thread=False`` is load-bearing, not a shortcut. ``sqlite3``'s default guard ties a
+    connection to the thread that created it, and an async framework does not honour that: FastAPI
+    runs a sync generator dependency's ``next()``, the endpoint body and its ``finally`` on
+    whichever anyio worker thread happens to be free, so one request's connection can be *created*,
+    *read* and *closed* on three different threads. Measured against the e2e database, the guard
+    turned 54 of 60 concurrent reads into ``500``s with ``ProgrammingError: SQLite objects created
+    in a thread can only be used in that same thread`` — the failure phase 9's browser suite found
+    first, because the Overview tab asks for ~21 sparklines at once.
+
+    Lifting it removes no protection this code relies on: every request opens its **own**
+    connection, nothing ever hands one to a second thread while it is in use (the handoffs are
+    strictly sequential: setup, then the body, then teardown), and this build's ``sqlite3`` is
+    compiled serialised (``sqlite3.threadsafety == 3``), so even a concurrent touch would be
+    serialised internally. ``test_db.py`` pins the handoff with a real thread so this cannot
+    silently return.
     """
     db_path.parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(str(db_path), isolation_level=None, timeout=BUSY_TIMEOUT_MS / 1000)
+    conn = sqlite3.connect(
+        str(db_path),
+        isolation_level=None,
+        timeout=BUSY_TIMEOUT_MS / 1000,
+        check_same_thread=False,
+    )
     conn.row_factory = sqlite3.Row
     # WAL survives in the file, unlike the pragmas below it; the rest are per connection.
     conn.execute("PRAGMA journal_mode = WAL")

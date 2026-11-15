@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import sqlite3
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
@@ -660,3 +661,33 @@ def test_wal_mode_is_on_for_a_file_database(conn: sqlite3.Connection) -> None:
 
     assert row is not None
     assert str(row[0]).lower() == "wal"
+
+
+def test_a_connection_may_be_touched_by_a_second_thread(db_path: Path) -> None:
+    """A connection opened here can be read and closed on another thread.
+
+    ``check_same_thread=False`` in :func:`connect` exists for a measured failure, not for
+    convenience: FastAPI runs a sync generator dependency's ``next()``, the endpoint body and its
+    ``finally`` on whichever anyio worker threads are free, so under load one request's connection
+    is created, read and closed on three different threads. With ``sqlite3``'s default guard that
+    produced 54 ``500``s out of 60 concurrent reads against the e2e database (phase 9's browser
+    suite was the first thing in the repository to ask for that many at once), each with
+    ``ProgrammingError: SQLite objects created in a thread can only be used in that same thread``.
+
+    The handoff is sequential rather than concurrent — that is the property this asserts, and it is
+    why lifting the guard takes nothing away.
+    """
+    connection = connect(db_path)
+    init_db(connection)
+
+    def read_and_close() -> tuple[str, ...]:
+        try:
+            rows = connection.execute("SELECT name FROM sqlite_master WHERE type = 'table'")
+            return tuple(str(row["name"]) for row in rows)
+        finally:
+            connection.close()
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        names = pool.submit(read_and_close).result()
+
+    assert "observations" in names
