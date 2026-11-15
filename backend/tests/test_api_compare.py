@@ -396,8 +396,8 @@ def test_the_matrix_is_the_analysis_layers_and_exactly_symmetric(
     assert expected.equals(expected.T)
 
     size = len(BUNDLE_MARKETS)
-    # ``to_numpy`` rather than ``iloc``: the frame is ``float64`` throughout, and the array's element
-    # type is a float, so the comparison needs no cast mypy would have to be persuaded of.
+    # ``to_numpy`` rather than ``iloc``: the frame is ``float64`` throughout, and the array's
+    # element type is a float, so the comparison needs no cast mypy would have to be persuaded of.
     cells = expected.to_numpy()
     assert len(observed["cells"]) == size
     for row in range(size):
