@@ -11,8 +11,9 @@ functions for inflation and USD adjustment, crash episodes under two definitions
 underwater statistics, and cross-market correlation — reachable from a browser screen and from a
 terminal through `make analysis`, which prints the statistics block and the episode table for one
 stored series. Every series carries a health record and a closed set of quality flags. The API is
-twenty-three routes. **Data freshness is reported, never maintained by the browser:** the panel says
-how old the stored data is, and [Data ingestion](#data-ingestion) is what makes it newer. See
+twenty-three routes. **Data freshness is reported, never recomputed from a clock:** the panel says
+how old the stored data is, the header's refresh control can ask for newer, and
+[Data ingestion](#data-ingestion) is what makes it newer from a shell. See
 [The interface](#the-interface), [The API](#the-api), [DATA.md](DATA.md) and
 [DEFINITION-OF-DONE.md](DEFINITION-OF-DONE.md).
 
@@ -59,12 +60,13 @@ shell, so an API typo cannot masquerade as a page. `/docs` is FastAPI's interact
 
 ## The interface
 
-Open **http://127.0.0.1:8000** and the app is one frame: a header with the title, the freshness panel
-and three page links; a left rail of markets; a main pane; and a footer that states what the app is
-not. The five per-market tabs live at `/markets/<id>/<tab>` — `overview`, `peaks`, `statistics`,
-`backtest`, `data-quality` — and the three standalone pages at `/settings`, `/glossary` and
-`/compare`. `/` is a redirect to the first market in registry order, written with `replace` so the
-back button does not bounce. **The view lives in the query string**, so a link reproduces a screen:
+Open **http://127.0.0.1:8000** and the app is one frame: a header with the title, the freshness
+panel, the refresh control and three page links; a left rail of markets; a main pane; and a footer
+that states what the app is not. The five per-market tabs live at `/markets/<id>/<tab>` —
+`overview`, `peaks`, `statistics`, `backtest`, `data-quality` — and the three standalone pages at
+`/settings`, `/glossary` and `/compare`. `/` is a redirect to the first market in registry order,
+written with `replace` so the back button does not bounce. **The view lives in the query string**,
+so a link reproduces a screen:
 change the window, the crash definition or the axis on Overview and the address bar gains those
 parameters, and pasting that URL into a fresh tab shows the same chart. Switching tabs keeps them,
 which is why `/compare?...` is a documentable link rather than a transient state.
@@ -97,10 +99,36 @@ does not have: `Data as of —` and the sentence "No observation has ever been s
 data date to report." A failure here is a passive paragraph carrying the API's own message, not an
 alarm — the markets read failing is the alarm.
 
-**It reports freshness; it does not create it.** The panel never recomputes staleness from a clock
-and never triggers a fetch. What makes the data fresh is `make ingest` — TTL-respecting, 90-second
-budget — or a `POST /api/refresh` issued from `/docs`. Reload the page afterwards and the date
-moves.
+The panel reports the server's verdict and never invents one: it never recomputes staleness from a
+clock, rendering `GET /api/health`'s `stale` and its counts as they arrive. What it reports changes
+when something fetches, and the [refresh control](#the-refresh-control) beside it is the header's
+way to ask for that.
+
+### The refresh control
+
+Beside the freshness panel, and like it on every route rather than inside a tab: one region in the
+shell header, because a run started while reading Peaks has to be visible after a click on another
+tab, and a control that existed on one screen would be a second, divergent progress view. It has two
+triggers. `Refresh` respects the one-day TTL, so a series fetched inside it is skipped rather than
+asked for again; `Force refresh` says what it overrides, in the panel's own caption: "Force
+re-fetches every series, including the ones the one-day threshold would leave alone."
+
+While a run is open the panel shows one row per series as it arrives, each ending `ok`, `skipped` or
+`failed`, with the rows it landed and any flags it earned — graded in words rather than by colour
+alone, and each flag with a `?` into the glossary. **A failed series is not a failed run:** the run
+finished, one series did not, and the row names it and carries its message. The panel polls the
+snapshot once a second for up to two minutes; a run still open when that budget runs out is reported
+as the panel having stopped asking, which is not the same thing as the run failing.
+
+When a run closes, the shell re-reads the market list and the freshness report, so the rail's dots
+and the `Data as of` date move with **no page reload**. A refusal is the server's own sentence,
+rendered verbatim, because which refusal it was is what decides what to do next; and a header that
+loads while a run is already in flight can adopt it through `GET /api/refresh/latest`, which is why
+reloading mid-run does not lose the progress view.
+
+The framing rule holds here too: the control **asks** for fresh data, it does not promise the data
+is current. What landed is what the panel then reports, and staleness stays the ingest layer's
+verdict against its own clock.
 
 ### Overview
 
@@ -366,11 +394,23 @@ make e2e
 Then, offline and with no flags, it: ingests the committed bundle into a scratch database at
 `data/e2e.db` (gitignored, beside the real one, and deleted before each run so a run never inherits
 an older bundle's rows); starts the real `uvicorn` process over that database with `OFFLINE=1` on
-port 4399; and runs one spec — `frontend/e2e/smoke.spec.ts` — whose four steps are load the shell,
-pick a market that is not the first rail row, change the **From** window, and watch the chart follow
-(the URL gains the new `start`, and the readout reports fewer points drawn).
+port 4399; and runs **two specs, which own different claims**:
 
-It serves the **built** bundle rather than the Vite dev server, so the spec exercises what ships.
+- `frontend/e2e/smoke.spec.ts` is the **session**: load the shell, pick a market that is not the
+  first rail row, change the **From** window, and watch the chart follow — the URL gains the new
+  `start`, and the readout reports fewer points drawn. One flow, shared by one page, because that is
+  what it describes.
+- `frontend/e2e/offline.spec.ts` is the **per-screen sweep**: one test per screen, with the page's
+  own network blocked by a hostname predicate that aborts anything which is not the server this
+  suite started. The block is proved *installed* before any content is asserted — the app's own page
+  fetches an external probe, and the test requires both that the fetch rejected and that this spec's
+  handler saw it — so a green run cannot come from a browser that was never blocked. Every assertion
+  is content, never a status code.
+
+`docs/offline-verification.md` records that pass, screen by screen, and — in its own section — what
+it does not prove.
+
+It serves the **built** bundle rather than the Vite dev server, so both specs exercise what ships.
 `make e2e-db` and `make e2e-serve` are the two halves, exposed separately so either can be driven by
 hand; `frontend/playwright.config.ts`'s `webServer` runs `make e2e-serve`, which depends on `e2e-db`.
 
@@ -919,6 +959,8 @@ Makefile                     # setup, build, run, typecheck, lint, test, e2e + t
 README.md                    # this file: setup, the interface, the API, ingestion, analysis
 DATA.md                      # sources, provenance, licensing, limitations, adding a market
 DEFINITION-OF-DONE.md        # the written pass over the project description's twelve items
+docs/
+  offline-verification.md    # the record of the offline pass, screen by screen, and its limits
 .nvmrc                       # Node 24.18.0
 backend/
   pyproject.toml             # runtime deps, dev group, ruff/mypy/pytest config
@@ -993,6 +1035,7 @@ frontend/
   e2e/
     preconditions.ts         # the one predicate behind both the skip and `make e2e`'s refusal
     smoke.spec.ts            # load → pick a market → change the window → the chart follows
+    offline.spec.ts          # the per-screen offline sweep, with the page's network blocked
   index.html
   src/
     main.tsx                 # the one mount
