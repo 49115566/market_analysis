@@ -13,11 +13,19 @@ Two rules govern what follows, and they are the reason it is worth reading:
 
 - **A status is not a courtesy.** The vocabulary is closed — **Met**, **Met with caveat**, **Not
   met** — and a row may say *Met* only when it names a command that was run or a file symbol that
-  exists. Three items are *Met with caveat*, and the caveat is named rather than folded into a
-  compliment.
+  exists. The vocabulary has not changed, and **no item now uses its middle word**: three did, and
+  each caveat is closed in the section that raised it rather than papered over.
 - **Every number here was printed by a run.** Where a count is quoted, the section says which run
   printed it. A number copied from a plan is a rumour; the plan's own prose was written at
   `8c61bb6` and has been overtaken by the milestones since.
+
+**An amended record, not a re-measurement.** Everything above and the body of every item records what
+was observed at `71215cb`. Items 3, 11 and 12 were *Met with caveat* at that commit and are *Met* now;
+each of the three carries an amendment paragraph, immediately below its status line, naming the
+command and quoting the summary line that answered it. Those later numbers come from
+[`docs/phase-10-verification.md`](docs/phase-10-verification.md), the log of the phase-10
+re-measurement taken at `9a7d23b`. The historical bodies are left as they were written — a document
+that quietly corrects its own past is a document whose past cannot be trusted.
 
 ## Status at a glance
 
@@ -25,7 +33,7 @@ Two rules govern what follows, and they are the reason it is worth reading:
 | --- | --- | --- |
 | 1 | Clean checkout, documented setup and run, keyless sources only | **Met** |
 | 2 | ≥20 curated markets, each loaded or flagged with a reason, no silent gaps | **Met** |
-| 3 | Offline mode runs every screen from bundled fixtures, network disabled | **Met with caveat** |
+| 3 | Offline mode runs every screen from bundled fixtures, network disabled | **Met** |
 | 4 | Every control honoured, and changing one changes the statistics | **Met** |
 | 5 | Episodes: both definitions, all fields, rows zoom the chart | **Met** |
 | 6 | Pace and urgency with a complete "why", editable, persistent, resettable | **Met** |
@@ -33,15 +41,18 @@ Two rules govern what follows, and they are the reason it is worth reading:
 | 8 | Keys end to end, masked, never returned by an endpoint or a log line | **Met** |
 | 9 | Every statistic explained, all in the glossary, Overview readable unaided | **Met** |
 | 10 | Incremental refresh, per-series progress, freshness, staleness, failures flagged | **Met** |
-| 11 | All test tiers pass, with one Playwright smoke test | **Met with caveat** |
-| 12 | `README.md` and `DATA.md` exist and are accurate | **Met with caveat** |
+| 11 | All test tiers pass, with one Playwright smoke test | **Met** |
+| 12 | `README.md` and `DATA.md` exist and are accurate | **Met** |
 
-The three caveats, in one line each: the offline pass has no **per-screen** browser sweep (item 3);
-a green run on a clean checkout carries **three skips**, and the post-build browser half could not be
-finished green in the session that wrote this (item 11); and `README.md`'s freshness paragraph is
-**stale after milestone 4** — it still says the header never triggers a fetch, which stopped being
-true when the Refresh control landed (item 12). Each is expanded in its own section and collected
-again in *Known gaps*.
+**The three caveats, in one line each, all three now resolved.** The offline pass had no
+**per-screen** browser sweep (item 3) — `46b74e1` added one, nine screen tests with the network
+blocked, and it ran green at `9a7d23b`. A green run on a clean checkout was caveated for its skip
+count, and the post-build browser half could not be finished green in the session that wrote this
+(item 11) — the count is **twelve** for the reason given there, and the browser half has since
+finished green twice. `README.md`'s freshness paragraph was **stale after milestone 4**, still saying
+the header never triggers a fetch (item 12) — `e171324` rewrote it and added the section the plan
+asked for. Each is expanded in its own section and collected again in *Known gaps*, where the entries
+are kept and marked resolved rather than deleted.
 
 ---
 
@@ -139,6 +150,9 @@ the server reports `stale`.
 - `backend/tests/test_no_network.py` — the socket block and the ingest that runs under it.
 - `Makefile` — `offline-ingest`, and `e2e-db`/`e2e-serve` (which serve with `OFFLINE=1`).
 - `frontend/e2e/smoke.spec.ts` — a browser run against the built bundle over an offline database.
+- `frontend/e2e/offline.spec.ts` — nine tests, one per screen, each installing a route abort for every
+  host except the suite's own server and asserting real content behind it.
+- `docs/offline-verification.md` — what the pass does and does not prove.
 
 **Observed.** The ingest layer is offline and *proven* offline: the committed bundle resolves all 21
 registry series with no HTTP client constructed, and `test_no_network.py` makes any real socket raise
@@ -159,8 +173,30 @@ does and does not prove — **was never built**. `git log --all --diff-filter=A 
 directory. So *"runs every screen from bundled fixtures"* is met for the ingest layer and for one
 browser path, and is **not** demonstrated screen by screen.
 
-**Status: Met with caveat** — the caveat is the absent per-screen sweep (plan milestone 6), recorded
-as a **missing milestone**, not as a defect in what was built. The gap is named again in *Known gaps*.
+**Status: Met.**
+
+**Amended after `9a7d23b`:** the caveat above is closed, and the paragraph that states it stays as
+written because it is the history of a missing milestone. `46b74e1` added both files it says do not
+exist — `frontend/e2e/offline.spec.ts`, a spec asking the question the smoke spec does not ("does it
+work with **no network at all**, on every route, and does it say so?"), and
+`docs/offline-verification.md`, the record of what that pass does and does not prove. Both are tracked
+at `9a7d23b`, the commit this amendment's numbers were taken at.
+
+The sweep is **nine** screen tests, one per screen rather than one nine-screen walk: the rail and
+Overview, Peaks & crashes, Statistics, Backtest, Data & quality, Compare, Settings, a glossary entry
+reached from an Overview headline, and the header's offline statement on every route. Each test aborts
+every host except the suite's own server and then requires **two** facts before it believes anything —
+that a fetch of an external URL rejected, and that this spec's own route handler saw that URL and
+aborted it. The second half is the load-bearing one: without it, a network-less machine's DNS failure
+would satisfy the first and prove nothing about the block.
+
+So this row rests on the sweep **passing**, not on its existence. At `9a7d23b` it ran green twice, in
+two separate runs: inside `make test`, Playwright **`10 passed (2.0m)`** — the nine plus the four-step
+smoke spec — and again in `make e2e`, **`10 passed (2.1m)`**. Both summary lines are quoted verbatim in
+[`docs/phase-10-verification.md`](docs/phase-10-verification.md)'s step 2. The rest of that document's
+honest limits apply to this row too: the box was quiet (load 1.6–10.3), so green here is a property of
+the machine, not a fix for the load sensitivity item 11 and gap 9 still record. The amendment itself
+landed in the phase-10 milestone-4 commit.
 
 ---
 
@@ -463,10 +499,50 @@ both backtests in `test_analysis_backtest.py` (71 cases), pace-rule boundaries i
 `test_analysis_rules.py`; adapters against fixtures — Yahoo 23, Stooq 22, CoinGecko 26, FRED 33,
 bundled 42 cases; `test_api_contracts.py`'s 23-route table; and the frontend component suites above.
 
-**Status: Met with caveat** — all three tiers pass on a clean checkout; the caveat is that a green
-clean-checkout run carries **three skips**, and the post-build browser half could not be completed
-green in this session — a port collision in some attempts, and load starvation in the two that won the
-port — not a code fault. Both modes are recorded above.
+**Status: Met.**
+
+**Amended after `9a7d23b`:** all three tiers are green, and the browser half is green with them. The
+load caveat is restated below rather than dropped. The clean-checkout tiers, taken with
+`frontend/dist` absent, each exited 0:
+
+| Command | Result |
+| --- | --- |
+| `make typecheck` | **exit 0** — `Success: no issues found in 91 source files` |
+| `make lint` | **exit 0** — `Found 0 warnings and 0 errors.` / `All checks passed!` |
+| `make test` | **exit 0** — Vitest `899 passed (899)`, Playwright `10 skipped`, pytest `1656 passed, 2 skipped` |
+
+**The clean-run skip count is twelve, not three, and the difference is chronology, not error.** The
+run printed Playwright **`10 skipped`** and pytest **`2 skipped`** — a total of **12**. The old figure
+was right for the commit it was written at: `71215cb`'s `frontend/e2e/` held only `smoke.spec.ts`, and
+that file had **one** test. The guard is still one `test.skip(!e2eReady(), E2E_SKIP_REASON)` per file,
+but `46b74e1` added `offline.spec.ts` with **nine** tests, and Playwright reports a file-level skip as
+every test in the file being skipped. So the same guard, unchanged, now prints **ten** browser skip
+lines where it used to print **one**, and **twelve** skips in total where it used to print **three**.
+The shape — two `test_static.py` `needs_build` cases plus the whole browser suite — has not moved. The
+observation is only available **before** a build: `dist` now exists in a working tree that has been
+built once, and `git clean -xdf frontend/dist` is the way back.
+
+**The post-build browser half did finish green, twice, in two separate runs.** After `make build`,
+`pytest tests/test_static.py` printed **`9 passed`** — the two `needs_build` cases running, which is
+the guard flipping independently of the full tier — and `make test` printed Vitest `899 passed (899)`,
+Playwright **`10 passed (2.0m)`**, pytest **`1658 passed`** with zero skips. `make e2e` then ran the
+browser suite a second time, **`10 passed (2.1m)`**. Two runs of the same claim observed twice rather
+than one reused. Note that **`1658` is the built count and `1656` the clean one**: the phase plan's
+`1658 passed, 2 skipped` pairs a built count with a clean skip count, and is not one achievable pair.
+
+**The port half of the caveat is closed by a run, not by a constant.** `make e2e E2E_PORT=4501` printed
+`Uvicorn running on http://127.0.0.1:4501` and then **`10 passed (1.9m)`**, so the config's `baseURL`,
+the `webServer`'s `PORT` and `e2e-serve`'s `--port` move together. The honest limit: that proves the
+plumbing, not that two checkouts ran concurrently — a two-process condition nothing here can test.
+
+**The load-sensitivity half of the caveat is not fixed, and nothing here raised a timeout.** These runs
+were green on a quiet box, load **1.6–10.3** on 20 CPUs, where the failure recorded above happened at
+load ~24 with a sibling suite running. Green here is a property of the machine, not a repair of the
+15 s assertion timeout against a starved one. A reader who needs that number still does not have it.
+
+Both summary lines and the port run are quoted verbatim in
+[`docs/phase-10-verification.md`](docs/phase-10-verification.md), whose per-row load averages are what
+make the last paragraph checkable. The amendment itself landed in the phase-10 milestone-4 commit.
 
 ---
 
@@ -521,8 +597,31 @@ fixed, because fixing it is a `README.md` edit that belongs to milestone 9's fil
 written pass. The recommended fix is one paragraph: a `### The refresh control` section, and the
 deletion of the two sentences above that milestone 4 falsified.
 
-**Status: Met with caveat** — both documents exist, both are accurate on every count and command
-checked, and one README paragraph predates the milestone that falsified it.
+**Status: Met.**
+
+**Amended after `9a7d23b`:** `e171324` fixed the README paragraph, point by point against the
+recommended fix above. The quoted paragraph and the "false in three ways" analysis stay as the record
+of what was wrong. What the file says now:
+
+- **A `### The refresh control` section exists**, at `README.md:107` — the section the plan's
+  milestone 9 required and that was missing.
+- **The two falsified sentences are gone.** `grep -ic 'never triggers a fetch' README.md` → **0**, and
+  `grep -ic 'Reload the page afterwards' README.md` → **0**.
+- **The control is named instead.** `grep -ic 'refresh control' README.md` → **4**, where it was 0.
+- **The frame sentence no longer claims report-only.** `README.md:14` now reads *"**Data freshness is
+  reported, never recomputed from a clock:** the panel says how old the stored data is, the header's
+  refresh control can ask for newer…"* — the clause the old paragraph broke, kept, without the fetch
+  claim attached to it.
+- **The browser suite is described as two specs.** `grep -ic 'offline.spec.ts' README.md` → **2**, so
+  the per-screen sweep is visible to a reader of the README rather than only to a reader of this file.
+- **The directory layout has a `docs/` entry.** `grep -ic 'docs/' README.md` → **2**.
+
+`DATA.md` is still unaffected: it describes the ingest CLI and the data, neither of which changed, so
+the resolution reaches one README section and no other document. The line count at the top of this
+item, 1 085, is the dated measurement taken at `71215cb` and is left as measured rather than restated:
+the claim it supports is "the two documents exist and every count they state holds", not the file's
+size, and correcting the count would need its own run and its own attribution. The amendment itself
+landed in the phase-10 milestone-4 commit.
 
 ---
 
@@ -537,9 +636,12 @@ item it sits nearest — so nothing is discovered twice and nothing is quietly s
 2. **A user-added market cannot be deleted** (item 2). Phase 8 deferred it; `DATA.md`'s *Known gaps*
    records it rather than leaving the absence to be discovered.
 3. **There is no symbol search** (item 2). A ticker can be pasted; a search endpoint does not exist.
-4. **No per-screen offline sweep** (item 3). Plan milestone 6 was never built: there is no
-   `frontend/e2e/offline.spec.ts` and no `docs/offline-verification.md`. The ingest layer is proven
-   offline; the browser path is one four-step smoke spec.
+4. **No per-screen offline sweep** (item 3) — **resolved by `46b74e1`.** Plan milestone 6 was
+   missing when this document was written: there was no `frontend/e2e/offline.spec.ts` and no
+   `docs/offline-verification.md`. Both now exist and are tracked, the sweep is nine screen tests with
+   the network blocked, and it passed at `9a7d23b` in both `make test` and `make e2e`. The entry is
+   kept rather than deleted because a gap that vanished silently is exactly what this document exists
+   to prevent.
 5. **`tnx` refuses analysis, and that is correct** (items 2, 5, 9). A yield has no drawdown in the
    price sense, so `/stats`, `/peaks` and the backtest answer a 409 naming the reason, and the UI
    shows a yield panel instead of a chart. This is a refusal working as designed, not a gap.
@@ -551,30 +653,51 @@ item it sits nearest — so nothing is discovered twice and nothing is quietly s
    staleness report and reads it nowhere, so the "within 1 day" goal is met by the **offers** half —
    the freshness panel plus the Refresh control — rather than automatically. A daemon-less
    auto-refresh would need a `Settings` key no milestone here owns.
-8. **A green `make test` on a clean checkout carries three skips** (item 11): the two
-   `test_static.py` `needs_build` cases and the browser spec. Building first is what turns them into
-   assertions; a green first run does not prove the shell is served.
-9. **The browser spec's port is a constant, and the spec is load-sensitive** (item 11).
-   `frontend/playwright.config.ts` pins `E2E_PORT = 4399` with no environment override, so two
-   checkouts running the suite at the same time collide; it failed loudly as a bind error, which is
-   the intended behaviour, but an override would let two sessions share a machine. Separately, the one
-   attempt that won the port still timed out at step 2 with `Loading the curve…` on screen while the
-   box sat at load ~24 — the 15 s assertion timeout is generous against a quiet box but not against a
-   starved one.
-10. **README's freshness paragraph is stale after milestone 4** (item 12). It says the header never
-    triggers a fetch, and it needs a `### The refresh control` section. A one-paragraph fix, owed to
-    milestone 9's file.
+8. **A green `make test` on a clean checkout carries twelve skips, and that is the guard working**
+   (item 11). Listed as 2 + 10: the two `test_static.py` `needs_build` cases, plus the ten browser
+   tests — `smoke.spec.ts`'s one and `offline.spec.ts`'s nine, each file-level `test.skip` printing one
+   line per test. The figure was three when this document was written, because only `smoke.spec.ts`
+   existed; the count moved with `46b74e1`, not with a defect. Building first is what turns all twelve
+   into assertions, so a green first run still does not prove the shell is served or that the browser
+   suite executes — and the observation is only available before a build.
+9. **The browser spec is load-sensitive; its port is no longer a constant** (item 11). *Resolved half:*
+   `frontend/playwright.config.ts` now reads `E2E_PORT` from the environment through `resolveE2EPort()`,
+   with `DEFAULT_E2E_PORT` (4399) used only when the variable is unset, and the Makefile passes
+   `E2E_PORT` to both `e2e-serve` and `test:e2e`. Proven by a run rather than by the config:
+   `make e2e E2E_PORT=4501` reported `Uvicorn running on http://127.0.0.1:4501` and
+   `10 passed (1.9m)`. *What that does not prove:* that two checkouts ran concurrently — one run on
+   4501 is plumbing, not a shared machine. *Standing half:* the spec is load-sensitive and this is
+   unchanged. It failed at step 2 with `Loading the curve…` on screen while the box sat at load ~24 on
+   20 CPUs; the later green runs were on a quiet box at load 1.6–10.3, which is a property of the
+   machine rather than a fix. No timeout was raised. *A third limit, from the re-measurement:* a
+   malformed override still **fails fast** rather than falling back — `E2E_PORT=45o1` exits **2** in
+   2.30 s, because `playwright.config.ts` rejects it and prints its `e2e: ignoring E2E_PORT=…` line
+   while the `e2e` recipe passes the raw value to `e2e-serve`, where uvicorn refuses it. The override
+   is therefore proven for **valid** ports only, and
+   [`docs/offline-verification.md`](docs/offline-verification.md)'s "How a half-landed override looks"
+   paragraph still states the opposite ("the run proceeds on 4399"); that sentence is falsified by the
+   measurement above, recorded here rather than edited, and owed a one-line correction in that file.
+10. **README's freshness paragraph was stale after milestone 4** (item 12) — **resolved by
+    `e171324`.** It said the header never triggers a fetch and it needed a `### The refresh control`
+    section; the section now exists at `README.md:107`, the two falsified sentences are gone, and
+    `refresh control` appears four times where it appeared none. `DATA.md` was not affected.
 
 ## Appendix: how the numbers in this document were obtained
 
-Every count quoted above came from a command run at `71215cb`, not from the phase plan. Two runs
-matter, and the order they were taken in is load-bearing.
+Every count quoted in the body of this document came from a command run at `71215cb`, not from the
+phase plan. Two runs matter, and the order they were taken in is load-bearing. (The three amendment
+paragraphs in items 3, 11 and 12 are the exception: they quote the phase-10 re-measurement taken at
+`9a7d23b`, and that document is cited below.)
 
 **The clean-checkout run** was taken **before any build**, while `frontend/dist` did not exist. That
-is the only state in which the three skips are observable, and building first would have destroyed
-the observation. It produced: `make typecheck` exit 0 (91 source files), `make lint` exit 0,
+is the only state in which the skips are observable, and building first would have destroyed the
+observation. It produced: `make typecheck` exit 0 (91 source files), `make lint` exit 0,
 `make test` exit 0 with Vitest `899 passed`, Playwright `1 skipped`, and pytest
-`1656 passed, 2 skipped`.
+`1656 passed, 2 skipped`. The skip count was later re-measured at **12** — Playwright `10 skipped` plus
+pytest `2 skipped` — and the difference is chronology rather than error: `71215cb`'s
+`frontend/e2e/` held one spec with one test, `offline.spec.ts` added nine more in `46b74e1`, and a
+file-level `test.skip` prints one line per test. Same guard, more tests behind it. The figure above
+stays as the observation it was.
 
 **The post-build run** was taken after `make build` made `frontend/dist` exist. It produced: the two
 `needs_build` cases running (`pytest tests/test_static.py` → `9 passed`), Vitest unchanged at
@@ -583,11 +706,13 @@ not finish green: some attempts lost port 4399 to a concurrent worktree session,
 that won the port timed out at step 2 with the Overview still reporting `Loading the curve…` on a box
 at load ~24. Both are recorded under item 11.
 
-A note on what could not be measured here: the browser spec's own green run is the one number in this
-document that is **asserted by the repository rather than observed in this session**. Its four steps
-are pinned by `frontend/e2e/smoke.spec.ts` and it reports green on an idle machine; this session
-could not reproduce that on a shared, loaded box. The honest status above follows from that, and a
-reader re-running `make e2e` alone on an idle machine is the check that settles it.
+**The green browser run is now observed, not asserted.** This paragraph used to say the browser suite's
+own green run was asserted by the repository rather than seen. It has since been seen, at `9a7d23b`,
+twice in two separate runs: `make test` → Playwright **`10 passed (2.0m)`** and `make e2e` →
+**`10 passed (2.1m)`**, with the nine-screen offline sweep among them. The load caveat is restated
+rather than dropped: those runs were on a quiet box at load 1.6–10.3 on 20 CPUs, and the failure above
+was at load ~24. Green there is a property of the machine, not a fix, and **no timeout was raised** in
+arriving at it.
 
 **The runtime observations** were taken from `DB_PATH=/tmp/dod-scratch/market.db PORT=8321 make run`
 against a scratch file, never against `data/market.db`, followed by
@@ -599,3 +724,10 @@ backend/app/data/registry.yaml`; `DECLARED_ROUTE_COUNT = 23` from
 `backend/tests/test_api_contracts.py`; the 13 names of `FLAGS` from `backend/app/ingest/health.py`;
 and `GLOSSARY_IDS` at 70 from the `18 + 13 + 5 + 4 + 6 + 11 + 13` assertion in
 `frontend/src/glossary/model.test.ts`.
+
+**Where the later numbers live.** Every figure the amendment paragraphs quote — `10 skipped`,
+`2 skipped`, `10 passed (2.0m)`, `10 passed (2.1m)`, `9 passed`, `1656`, `1658`, `91 source files`,
+`4501` — is recorded verbatim, with its command's exit status and wall time, in
+[`docs/phase-10-verification.md`](docs/phase-10-verification.md), which also carries the per-row load
+averages that make the load caveat checkable and names the one number it cannot supply: a green browser
+run taken on a loaded box.
