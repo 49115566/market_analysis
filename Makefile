@@ -170,8 +170,22 @@ rules: | $(ENV_STAMPS)
 # server resolves a relative `DB_PATH` against the repository root (`config.py`'s `_env_path`) and
 # would open `<repo>/data/e2e.db`. Two halves of one run reading two different databases is a smoke
 # test against an empty store, which is how this was found.
+#
+# **The port is overridable, and that is what lets two checkouts share a machine.** The database path
+# is per-worktree by construction (`$(CURDIR)`), so the port is the one resource two concurrent runs
+# would fight over: the second one fails to bind 4399. `make e2e E2E_PORT=4501` (or
+# `E2E_PORT=4501 make e2e`) moves all three halves of the run together — `playwright.config.ts` reads
+# the variable for its `baseURL` and the `webServer`'s `PORT`, and `e2e-serve` passes it to uvicorn.
+# All three, or none: a run where only some of them moved points the browser at an origin nothing
+# answers on, which reads as a `webServer` timeout rather than as a port mistake.
 E2E_DB := $(CURDIR)/data/e2e.db
 E2E_PORT ?= 4399
+# `?=` yields an empty value for an empty override (`E2E_PORT= make e2e`), which would hand
+# `e2e-serve` a `--port ` with no number while the config fell back to 4399 — the same split-brain.
+# `override` so this wins over a command-line assignment too, not just an environment one.
+ifeq ($(strip $(E2E_PORT)),)
+override E2E_PORT := 4399
+endif
 
 e2e-db: | $(ENV_STAMPS)
 	rm -f $(E2E_DB) $(E2E_DB)-wal $(E2E_DB)-shm
@@ -179,10 +193,16 @@ e2e-db: | $(ENV_STAMPS)
 
 # Serve the built bundle over that database, offline. Deliberately **not** `make run`: that target is
 # `run: build`, and rebuilding on every browser run would both slow it and make the "frontend/dist
-# exists" precondition circular. `PORT` comes from `playwright.config.ts`, so this file never has to
-# know which port the browser is pointed at.
+# exists" precondition circular. Both `PORT` (what `config.py` reads) and `--port` (what uvicorn binds)
+# come from `$(E2E_PORT)`, which is the same variable `playwright.config.ts` reads for its `baseURL`,
+# so the whole run lands on one port.
 e2e-serve: e2e-db
 	DB_PATH=$(E2E_DB) OFFLINE=1 PORT=$(E2E_PORT) $(UV_RUN) uvicorn app.main:app --host 127.0.0.1 --port $(E2E_PORT)
 
+# `E2E_PORT` is passed explicitly rather than left to make's own export rule. make does export a
+# variable that came from the environment or the command line, so this line is redundant for those
+# two spellings — but not for the default, and not for a reader. Spelled here, the variables a run
+# needs are visible in one recipe, and a makefile whose export policy changed would not silently
+# point the browser at a port the server is not on.
 e2e: | $(ENV_STAMPS)
-	E2E_REQUIRE=1 $(FE_RUN) test:e2e
+	E2E_REQUIRE=1 E2E_PORT=$(E2E_PORT) $(FE_RUN) test:e2e
