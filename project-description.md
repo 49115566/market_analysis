@@ -169,6 +169,10 @@ Compare view with overlay, correlation table and crash timeline; the settings sc
 ### 9. Hardening, end-to-end verification and docs
 Playwright smoke test (load → pick market → change window → chart updates), offline verification pass, refresh-failure handling, performance check on full histories, and completion of `README.md` and `DATA.md`. Ends with a written pass over every item in "Definition of done" below.
 
+### 10. Caveat Resolution
+
+The caveats marked in the Definition of Done
+
 ## Verification and definition of done
 
 This repo declares **no check tiers**, so `.agent/checks.json` is created in Phase 1 with at least `typecheck`, `lint` and `test` tiers, each a single documented command. Tests must run **without network access**, against committed fixtures.
