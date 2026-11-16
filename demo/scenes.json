@@ -1,0 +1,280 @@
+{
+ "_comment": [
+  "The shot list \u2014 the single source of truth for what the demo says and shows.",
+  "",
+  "**The unit of narration is the frame, not the scene.** A scene is one page load; a frame is one",
+  "still taken from it, and each frame carries its own sentence. The frame is on screen for exactly",
+  "as long as its sentence takes to say. That is what makes audio alignment structural rather than",
+  "estimated: segment i of the video has the duration of segment i of the audio, by construction.",
+  "",
+  "**`clip`** crops a frame to one region and pads it back to 16:9, so a close-up (the freshness",
+  "panel, the yield row) is visibly a different shot from the full frame rather than a duplicate of",
+  "it. The first draft of this file had two scenes shooting `/` at scroll 0 and the two PNGs came",
+  "out byte-identical \u2014 a duplication that reads as a mistake, because it is one.",
+  "",
+  "**Every `narration` sentence must name something that is on screen in its own frame.** Two",
+  "claims were cut during capture because the pixels did not support them: that Statistics shows an",
+  "em-dash on the full history (it shows all eighteen values \u2014 the dash needs a narrow window, so",
+  "the scene now narrows one), and that Refresh produces a refusal offline (it does not: `OFFLINE=1`",
+  "re-reads the bundle and skips each series inside the 24 h TTL, so the outcome depends on when the",
+  "database was filled). Neither claim survives contact with the running app, which is the point of",
+  "asserting against it.",
+  "",
+  "`ocr` is a token tesseract must find in the written PNG: pixel-level proof that the frame shows",
+  "what its narration describes. `null` means the frame is checked for settlement and non-blankness",
+  "but carries no OCR token."
+ ],
+ "meta": {
+  "port": 4511,
+  "fps": 30,
+  "audio": {
+   "voice": "en_US-amy-medium",
+   "sample_rate": 22050,
+   "lead_in_s": 0.7,
+   "frame_tail_s": 0.6,
+   "min_frame_s": 6.0
+  },
+  "viewport": {
+   "width": 1920,
+   "height": 1080,
+   "deviceScaleFactor": 2
+  }
+ },
+ "scenes": [
+  {
+   "id": "overview",
+   "title": "The whole app, from one local process",
+   "route": "/",
+   "frames": [
+    {
+     "name": "shell",
+     "scroll": {
+      "y": 0
+     },
+     "ocr": "Analysis",
+     "reveals": "header, rail, chart and footer in one frame",
+     "narration": "The whole application runs in one local process: a single-page interface over a JSON API, backed by a SQLite file. This is the frame a reader lands on \u2014 the market list on the left, the chart in the middle, and a footer that says what the app is not."
+    },
+    {
+     "name": "readout",
+     "scroll": {
+      "selector": "dl[aria-label=\"What is drawn\"]",
+      "offset": -430
+     },
+     "ocr": "Points",
+     "reveals": "the chart's own readout of what it drew",
+     "narration": "Under the chart, the app reports what it actually drew. Twenty-four thousand, eight hundred and thirty-three points: the row count of the stored series, read out of the payload rather than guessed at."
+    }
+   ]
+  },
+  {
+   "id": "freshness",
+   "title": "Freshness is reported, never invented",
+   "route": "/markets/sp500/overview",
+   "frames": [
+    {
+     "name": "panel",
+     "clip": {
+      "selector": "header",
+      "pad": 12
+     },
+     "ocr": "Data as of",
+     "reveals": "the storage date, the staleness verdict and the Offline badge, close up",
+     "narration": "The freshness panel reports the ingest layer's verdict; it never recomputes staleness from a clock. It states the date of the stored data, and it marks this process Offline, because it fetches nothing at all."
+    }
+   ]
+  },
+  {
+   "id": "rail",
+   "title": "Health in words, and one honest refusal",
+   "route": "/markets/sp500/overview",
+   "frames": [
+    {
+     "name": "groups",
+     "scroll": {
+      "y": 0
+     },
+     "ocr": "Market",
+     "reveals": "seven asset-class groups, each a heading and a list",
+     "narration": "The rail is the registry, grouped by asset class: twenty markets, plus the ten-year Treasury yield as a context series. Each row is four things \u2014 a name that is a real link, a health grade, a pace badge, and a one-year sparkline."
+    },
+    {
+     "name": "yield",
+     "ocr": "yield",
+     "reveals": "the graded health dots and the yield row, close up",
+     "narration": "The health grade is never colour alone: its accessible name spells the flags out. And the yield row is the honest exception \u2014 no pace badge at all, and the reason in words, because a drawdown on a rate would be an invented insight.",
+     "clip": {
+      "selector": "nav[aria-label=\"Markets\"] section:last-of-type",
+      "pad": 18,
+      "minWidth": 1100
+     }
+    }
+   ]
+  },
+  {
+   "id": "window",
+   "title": "The view lives in the query string",
+   "route": "/markets/sp500/overview",
+   "frames": [
+    {
+     "name": "before",
+     "scroll": {
+      "selector": "dl[aria-label=\"What is drawn\"]",
+      "offset": -430
+     },
+     "ocr": "Points",
+     "reveals": "the full stored history, before the window moves",
+     "narration": "The eleven controls above this chart are not client-side filters. This is the chart over the full stored history, before I touch anything. The lower third carries this screen's own URL."
+    },
+    {
+     "name": "after",
+     "scroll": {
+      "selector": "dl[aria-label=\"What is drawn\"]",
+      "offset": -430
+     },
+     "ocr": "Points",
+     "reveals": "the same screen after the window narrowed, with the new URL",
+     "narration": "Now I set the window to start in twenty-ten. The app re-requests the series and the readout follows, with strictly fewer points drawn. The URL in the lower third has changed with it: the whole view is in that address, so it is a link that reproduces this exact screen."
+    }
+   ]
+  },
+  {
+   "id": "peaks",
+   "title": "Crash episodes, under a stated definition",
+   "route": "/markets/sp500/peaks",
+   "frames": [
+    {
+     "name": "episodes",
+     "scroll": {
+      "heading": "Crash episodes",
+      "offset": -400
+     },
+     "ocr": "Crash",
+     "reveals": "the episode table beside the shaded chart",
+     "narration": "Peaks lists crash episodes under a definition you choose, and shades them on that same chart. The worst of them runs from September nineteen twenty-nine to June nineteen thirty-two: down eighty-six percent, and underwater for nine thousand, one hundred and thirty-seven days."
+    }
+   ]
+  },
+  {
+   "id": "statistics",
+   "title": "Eighteen statistics, and an honest dash",
+   "route": "/markets/sp500/statistics",
+   "frames": [
+    {
+     "name": "full",
+     "scroll": {
+      "selector": "table[aria-label=\"The eighteen statistics\"]",
+      "offset": -170
+     },
+     "ocr": "Statistic",
+     "reveals": "all eighteen rows with values, on the full history",
+     "narration": "Statistics lists eighteen measures in the backend's own declaration order, each with its unit. Over the full stored history, every one of them is measurable."
+    },
+    {
+     "name": "windowed",
+     "scroll": {
+      "selector": "table[aria-label=\"The eighteen statistics\"]",
+      "offset": -170
+     },
+     "ocr": "measurable",
+     "reveals": "the same table after the window narrowed: em-dashes, not zeros",
+     "narration": "Narrow the window to the last ten months and the same table tells the truth about what it can no longer measure: an em-dash, with the words not measurable on this history, rather than a confident zero."
+    }
+   ]
+  },
+  {
+   "id": "backtest",
+   "title": "In-sample, said in a heading",
+   "route": "/markets/sp500/backtest",
+   "frames": [
+    {
+     "name": "result",
+     "scroll": {
+      "selector": "#backtest-in-sample-heading",
+      "offset": -200
+     },
+     "ocr": "sample",
+     "reveals": "the in-sample heading over the result and its curve",
+     "narration": "The backtest runs the buy-pace rule against a baseline given the same money. Above every result sits its own heading, not a footnote: this result is in-sample, because the rule's thresholds were fitted to the very history they are now measured against."
+    }
+   ]
+  },
+  {
+   "id": "compare",
+   "title": "One selection, three answers",
+   "route": "/compare?markets=sp500,gold",
+   "frames": [
+    {
+     "name": "overlay",
+     "scroll": {
+      "selector": "#compare-overlay-heading",
+      "offset": -110
+     },
+     "ocr": "Correlation",
+     "reveals": "the overlay, its key and the correlation matrix",
+     "narration": "Compare answers one selection three ways: an overlay with a key beside it, because the chart carries no legend of its own; a pairwise correlation matrix with each pair's shared count; and a crash timeline on one shared axis."
+    }
+   ]
+  },
+  {
+   "id": "data-quality",
+   "title": "The stored record itself, with no request",
+   "route": "/markets/sp500/data-quality",
+   "frames": [
+    {
+     "name": "record",
+     "scroll": {
+      "y": 0
+     },
+     "ocr": "stored",
+     "reveals": "the record and the flag table",
+     "narration": "Data and quality is the stored record itself: the source, the date range, the row count, the gaps, and every flag the series earned, each graded in words. This tab issues no request at all \u2014 every fact on it travels on the payload the rail already fetched."
+    }
+   ]
+  },
+  {
+   "id": "glossary",
+   "title": "The popover and the page cannot disagree",
+   "route": "/markets/sp500/overview",
+   "frames": [
+    {
+     "name": "entry",
+     "scroll": {
+      "focused": true,
+      "offset": -180
+     },
+     "ocr": "unannualised",
+     "reveals": "the glossary entry the popover pointed at, focused",
+     "narration": "Every headline number carries a question mark. It opens the glossary's own prose, and its link lands on that entry, focused, so the page and the popovers are one text and cannot drift apart."
+    }
+   ]
+  },
+  {
+   "id": "settings",
+   "title": "Three writable sections, three that name their file",
+   "route": "/settings",
+   "frames": [
+    {
+     "name": "read-only",
+     "scroll": {
+      "selector": "[data-section=\"refresh\"]",
+      "offset": -130
+     },
+     "ocr": "Refresh policy",
+     "reveals": "a read-only section naming its owning file",
+     "narration": "Settings splits six sections by whether you can change them. Three are read-only, and each names the file that owns its values. Re-prioritising a source is an edit to the registry file, not a control on this screen."
+    },
+    {
+     "name": "thresholds",
+     "scroll": {
+      "selector": "[data-section=\"thresholds\"]",
+      "offset": -110
+     },
+     "ocr": "threshold",
+     "reveals": "the 21 rule thresholds, each with the value in force",
+     "narration": "The other three are writable. Twenty-one rule thresholds, each showing the value in force and whether it came from a default, a global override, or one market's own setting."
+    }
+   ]
+  }
+ ]
+}

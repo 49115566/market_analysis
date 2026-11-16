@@ -18,3 +18,11 @@ frontend/dist/
 # Playwright's failure artifacts and its HTML report
 frontend/test-results/
 frontend/playwright-report/
+
+# The demo's generated artefacts: captured frames, narration WAVs, rendered clips and the video
+# itself. `demo/scenes.json`, the scripts and the committed stills in `docs/media/demo/` are the
+# sources; everything here is rebuilt by `make -C demo demo`.
+demo/build/
+demo/.server.pid
+# The piper voice weights (63 MB): a download, not a source. `demo/narrate.py` names the command.
+demo/voices/
