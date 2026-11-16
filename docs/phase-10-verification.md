@@ -115,6 +115,11 @@ The built `make test` ran the browser suite once (its own `test:e2e` step, 2.0 m
 again (2.1 m). Two separate browser runs, both green, which is two observations of the same claim
 rather than one reused twice.
 
+**One more, taken at this document's own commit.** This file's commit (`a93ec69`) was re-verified with
+the declared `test` tier on the built tree: exit **0**, Vitest `899 passed (899)`, Playwright
+`10 passed (2.6m)`, pytest `1658 passed, 1 warning in 278.90s (0:04:38)`, on port 4399. So the numbers
+above are not the only green run at the commit that publishes them.
+
 ## Step 3 — the port override, milestone 1's evidence
 
 | Command | Exit | Summary line, verbatim | Wall |
