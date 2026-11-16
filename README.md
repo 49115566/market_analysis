@@ -75,6 +75,11 @@ Everything below describes what is on screen, from a reader's side: one paragrap
 order a reader meets them. Where a screen deliberately does less than you might expect, the paragraph
 says so and says why, because a silent absence reads as an oversight.
 
+**There is a recorded walkthrough:** [`docs/media/demo/visual-demo.mp4`](docs/media/demo/visual-demo.mp4)
+is a 4-minute narrated tour of the screens below, driven in a real browser against the committed
+offline bundle, with a still of every screen in `docs/media/demo/stills/`. It is scripted and
+self-verifying rather than hand-recorded — `docs/visual-demo.md` says how, and what it does not prove.
+
 ### The left rail
 
 Markets in **registry order, grouped by asset class** — seven groups, each a heading and a list. A
@@ -961,6 +966,17 @@ DATA.md                      # sources, provenance, licensing, limitations, addi
 DEFINITION-OF-DONE.md        # the written pass over the project description's twelve items
 docs/
   offline-verification.md    # the record of the offline pass, screen by screen, and its limits
+  visual-demo.md             # the recorded walkthrough: how it is made, how it is checked, its limits
+  media/demo/                # the video and its stills (committed, so a reader can watch it)
+demo/
+  Makefile                   # db, load, capture, check-frames, narrate, video, verify, publish
+  scenes.json                # the shot list: one route, frame and sentence per shot
+  capture.mjs                # Playwright driver: the five settlement guards and their assertions
+  check_frames.py            # OCR every written frame: no pending text, nothing blank
+  narrate.py                 # piper, one WAV per frame + the timing manifest
+  music.py                   # the synthesized bed (numpy) — no licensed asset
+  assemble.py                # ffmpeg: clips, mix, mux, and the container assertions
+  verify_video.py            # the finished file: picture, offset and loudness per segment
 .nvmrc                       # Node 24.18.0
 backend/
   pyproject.toml             # runtime deps, dev group, ruff/mypy/pytest config
