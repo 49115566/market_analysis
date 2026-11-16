@@ -29,9 +29,22 @@ npx --prefix frontend playwright install chromium   # once per machine
 make e2e                                    # E2E_REQUIRE=1: fails rather than skipping
 ```
 
+**If `4399` is already taken** — by a second checkout of this repository, or by anything else — run the
+same target with a free port: `make e2e E2E_PORT=4501` (or `E2E_PORT=4501 make e2e`). The override is
+one value read in three places, so it moves the config's `baseURL`, the `webServer`'s `PORT` and
+uvicorn's `--port` together. The database needs no equivalent: `data/e2e.db` is per-worktree (the
+Makefile builds the path from `$(CURDIR)`), so the port is the only resource two concurrent runs share.
+
+**How a half-landed override looks**, because it is worth recognising rather than debugging: the run
+hangs and then fails with the `webServer` timing out after 120 s, while the server itself is up. That is
+a browser polling an origin nothing answers on — one of the three places moved and the others did not.
+An override that is not a port number at all (`E2E_PORT=45o1`) is the different, better case: the config
+prints one `e2e: ignoring E2E_PORT=…` line and the run proceeds on 4399.
+
 `make e2e` runs the whole browser suite (this spec and milestone 5's smoke test) against a server it
 starts itself: `make e2e-serve` deletes `data/e2e.db`, ingests the committed bundle into it with no
-HTTP client constructed at all (`--offline`), and then runs uvicorn with `OFFLINE=1` on port 4399. The
+HTTP client constructed at all (`--offline`), and then runs uvicorn with `OFFLINE=1` on port 4399 — the
+default, overridable with `E2E_PORT`, which moves the server, the browser and the base URL together. The
 database is a scratch file, gitignored, rebuilt every run.
 
 **The order in `make e2e` matters.** `make test` also runs this spec, but only when `frontend/dist`

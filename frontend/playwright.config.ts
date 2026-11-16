@@ -44,10 +44,51 @@ import { defineConfig, devices } from '@playwright/test'
 import { assertE2EReady, e2eReady, E2E_SKIP_REASON, FRONTEND_DIR } from './e2e/preconditions'
 
 /**
- * The port the suite's own server listens on: fixed and uncommon, so it does not collide with
- * `make run`'s default 8000 or with a second checkout's `PORT=8001`.
+ * The port the suite's own server listens on when nothing overrides it: uncommon, so it does not
+ * collide with `make run`'s default 8000 or with a second checkout's `PORT=8001`.
  */
-export const E2E_PORT = 4399
+const DEFAULT_E2E_PORT = 4399
+
+/**
+ * The port to run on, from `E2E_PORT` in the environment, falling back to `DEFAULT_E2E_PORT`.
+ *
+ * This is overridable because two checkouts of this repository can share one machine, and the port
+ * is the only resource the two runs would fight over: `data/e2e.db` is per-worktree (`$(CURDIR)` in
+ * the Makefile), the browser build is per-checkout, and everything else the suite touches is a
+ * file. Without this, the second run fails to bind 4399 while the first holds it — the failure
+ * `DEFINITION-OF-DONE.md` gap 9 recorded.
+ *
+ * The value is validated rather than parsed loosely, because every rejected shape has a way to
+ * look like it worked. `parseInt('4501abc')` is 4501, `Number('4501.5')` is 4501.5 (which would
+ * interpolate a `:4501.5` origin), `Number('  ')` is 0 (which a bare `Number.isInteger` check would
+ * accept), and `Number('')` is 0 too. A wrong guess here is not a crash but a base URL nothing
+ * answers on, so anything that is not a whole decimal port in 1–65535 falls back **and says so on
+ * the console**, for the same reason the skip message below does: a silent fallback would make
+ * `E2E_PORT=45o1 make e2e` look like a working override that hangs on 120 s of `webServer` timeout.
+ */
+function resolveE2EPort(): number {
+  const raw = process.env.E2E_PORT
+  if (raw === undefined) return DEFAULT_E2E_PORT
+  // `/^\d+$/` on the trimmed value rejects every shape above at once: `''`, `'  '`, `'-1'`,
+  // `'4501.5'`, `'4501abc'` and `'4 501'`. `Number()` after it is exact, unlike `parseInt()`'s
+  // silent prefix read.
+  const digits = raw.trim()
+  const port = /^\d+$/.test(digits) ? Number(digits) : Number.NaN
+  if (!Number.isInteger(port) || port < 1 || port > 65_535) {
+    console.log(
+      `e2e: ignoring E2E_PORT=${JSON.stringify(raw)} — not a port number in 1–65535; ` +
+        `using ${DEFAULT_E2E_PORT}`,
+    )
+    return DEFAULT_E2E_PORT
+  }
+  return port
+}
+
+/**
+ * The port the suite's own server listens on, and the one the browser is pointed at. One value
+ * feeds `E2E_BASE_URL` below and the `webServer`'s `PORT`, so the two cannot disagree.
+ */
+export const E2E_PORT = resolveE2EPort()
 
 /** The one origin every request goes to, and where `webServer` waits for readiness. */
 export const E2E_BASE_URL = `http://127.0.0.1:${E2E_PORT}`
