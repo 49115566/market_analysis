@@ -78,7 +78,7 @@ asserts **content**, never a status code: a 200 passes for an empty page.
 | `/compare?markets=sp500,gold` | The `Compare` heading; the `Selected markets chart`; a `Correlation` table whose `sp500:gold` cell is a signed two-decimal number | pass |
 | `/settings` | The `Settings` heading; **six** `data-section` blocks; the three read-only sections each naming their owner (`backend/app/config.py`, `backend/app/analysis/episodes.py`, `backend/app/data/registry.yaml`); **21** `tr[data-threshold]` rows | pass |
 | `/` → a headline's `?` → `Open in glossary` | The URL gains `/glossary#<id>`; `[data-glossary-id="<id>"]` exists; the page **focused** that entry (its `document.activeElement` carries the id) | pass |
-| `/` and `/settings`, `/glossary`, `/compare` | `section[aria-label="Data freshness"]` contains a `Data as of <date>` line and the **Offline** marker, on all four | pass |
+| `/`, then `/settings`, `/glossary`, `/compare` via the shell's own `nav[aria-label="Pages"]` | `section[aria-label="Data freshness"]` contains a `Data as of <date>` line and the **Offline** marker on all four; the route changes are **clicks within one session**, not reloads | pass |
 
 Two details in that table are worth naming because they are the ones a later reader would otherwise
 misread:
@@ -161,8 +161,9 @@ measurement) rather than the config's 15 s default, which sits *below* the worst
 the server is still working. The chart and caption assertions after them keep the default, because
 they read a page that has already answered. The same reasoning applies to the mount preconditions in
 `gotoOffline` (`MOUNT_TIMEOUT_MS`, 60 s): they cost a page load plus 21 rendered rows, not a claim
-about content, and the 15 s default expired there on a box at load ~10 — failing a test whose screen
-then rendered correctly.
+about content. Measured, the nine screens' tests run 5.8–34.3 s end to end with the mount included, so
+the config's 15 s ceiling on the *mount alone* sits inside the real range rather than comfortably
+above it — close enough to fail on a busy box without meaning anything.
 
 **`playwright.config.ts` is unchanged by this milestone**, which is what the plan asked for. It needed
 no edit at all: `testDir: './e2e'` already collects this spec alongside the smoke test, and per-screen
@@ -172,17 +173,53 @@ was not needed.
 
 ### One measurement worth a warning
 
-Timings taken while the machine is busy are misleading, and this milestone was written under exactly
-that condition: an earlier draft of the spec carried 60 s and 300 s timeout overrides, a two-test
-split for the Backtest screen, and a document claiming the backtest took 20 s. All of it was measured
-while the box sat at load ~19 from another session, and all of it was wrong — on an idle box the same
-route answers in 2.7 s and the whole spec fits the config's own budgets. The overrides were removed
-rather than kept "for safety", because a timeout that is 10× the real cost is a test that hides a hang.
+Timings taken while the machine is busy are misleading, and this milestone's first draft was measured
+under exactly that condition: 60 s and 300 s timeout overrides, a two-test split for the Backtest
+screen, and a document claiming the backtest took 20 s. All of it came from a box held at load ~19 by
+another session. On an idle box the two backtest modes answer in 2.1 s and 21.9 s, so most of that was
+wrong and was cut back to the two constants whose comments carry the numbers.
 
-The one real bug those runs did surface is worth recording as a lesson: `BacktestTab` wraps each
-control in a `<label>`, so the mode picker's computed accessible name includes its option text
-(`"Mode Monthly contributions Lump sum"`). A `getByLabel('Mode', { exact: true })` therefore matches
-**nothing**, and the failure reads as a 300 s timeout rather than as a bad selector. The spec locates
+The lesson worth keeping is narrower than "the box was busy": **two of the failures this milestone
+chased were caused by this spec, not by the machine.** The next subsection is the important one.
+
+### The bug this milestone caused in the suite next door
+
+An earlier version of the last test ("the header says the process is offline, on every route") walked
+its four routes with a helper that navigated, proved the block, and asserted the marker — without
+waiting for the mount burst to drain. That looked free, because the freshness panel rides the first
+`/api/health` request, which is issued before the rail's sparklines begin. It was not free:
+
+- Every route mounts the rail, which asks for one sparkline per market: 21 full-history analyses that
+  the **server** has already started.
+- A full page load abandons the responses, but nothing cancels the work. The server keeps computing,
+  and the requests stay in its queue.
+- `smoke.spec.ts` runs *after* this spec and issues `/api/markets` — itself 21 more analyses — then
+  waits for the rail behind that backlog inside a 15 s poll.
+
+Measured on an otherwise idle box: `smoke.spec.ts` failed with its rail count stuck at 0 while
+`/api/health` answered in 47 ms, and passed in 18 s when run alone. Isolated with `--grep` to just the
+marker test and the smoke test, the failure reproduced every run. With the marker test's navigations
+replaced by clicks in the shell's own `nav[aria-label="Pages"]` — one session, one mount, no abandoned
+work — that pair passes in 48 s and the full suite in 2.0 min.
+
+Two things follow, and both belong here rather than in a quiet fix:
+
+1. **A spec that walks routes must not abandon work it started.** Playwright hands each test a fresh
+   browser context, but not a fresh server, so a navigation that leaves 21 analyses running spends the
+   *next* test's budget. Client-side navigation is the right fix where the claim allows it — it is
+   also the truer test of a header that must survive route changes within a session — and draining is
+   the right fix where it does not.
+2. **An earlier draft of this document called that failure "pre-existing in milestone 5's spec", and
+   that was wrong.** Moving this spec's two files out of the tree made the failure disappear, which is
+   the definition of *not* pre-existing. The observation (the failure is real, and it only happens
+   in-suite) was correct; the attribution was not, and it was made without the isolation step that
+   would have settled it in one run. "The other test is flaky" is exactly the conclusion to check by
+   isolation before writing it down.
+
+The selector bug those runs also surfaced is a separate lesson, and unrelated to load: `BacktestTab`
+wraps each control in a `<label>`, so the mode picker's computed accessible name includes its option
+text (`"Mode Monthly contributions Lump sum"`). A `getByLabel('Mode', { exact: true })` therefore
+matches **nothing**, and the failure reads as a timeout rather than as a bad selector. The spec locates
 the control by `getByRole('combobox', { name: 'Mode', exact: true })` instead — which is also what a
 screen reader announces.
 
@@ -197,6 +234,10 @@ The spec is built so a red run names its cause rather than its line:
   completes is a real fault, not a slow assertion.
 - Every content assertion names the screen, the selector and the expected value, because there is one
   test per screen.
+- **A red `smoke.spec.ts` after a green `offline.spec.ts` is not smoke's fault until isolation says
+  so.** Run smoke alone (`--grep "load, pick a market"`); if it passes alone and fails in-suite, look
+  for this spec leaving analyses queued rather than for a flake in the older test. That is the exact
+  mistake recorded above.
 
 If a screen ever fails here for a reason that looks like the block, **stop**: either the block is
 wrong, or the app has acquired a hidden dependency on a third-party host. That is a finding to report,

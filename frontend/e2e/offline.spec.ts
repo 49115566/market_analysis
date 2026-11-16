@@ -211,18 +211,6 @@ function apiQuiet(page: Page, timeoutMs = 60_000): (quietMs?: number) => Promise
 }
 
 /**
- * Navigate and prove the block is installed, without waiting for the mount burst to drain.
- *
- * For assertions about the shell's own frame — the freshness panel rides the first `/api/health`
- * request, which is issued before the rail's sparkline burst begins — the wait below is time spent
- * for nothing, and a test that walks four routes would spend it four times.
- */
-async function visit(page: Page, path: string): Promise<void> {
-  await page.goto(path)
-  await proveBlocked(page)
-}
-
-/**
  * Navigate, prove the block is installed, then wait for the mount burst to finish.
  *
  * The order matters: the route is installed in `beforeEach`, *before* the navigation, so the load
@@ -535,12 +523,22 @@ test('the header says the process is offline, on every route', async ({ page }) 
   // three page routes as well as the market ones. `/settings` matters most: it is where a reader goes
   // when the markets read itself failed.
   //
-  // `visit` rather than `gotoOffline`: this test asserts only the frame, and the frame's payload is
-  // the first `/api/health` request, issued before the rail's sparkline burst begins — so waiting for
-  // that burst to drain on each of three routes would be time spent for nothing. The locator
-  // assertion below still auto-waits for the panel to render.
-  for (const path of ['/settings', '/glossary', '/compare']) {
-    await visit(page, path)
+  // **The route changes are clicks in the app's own `nav[aria-label="Pages"]`, not fresh page loads,
+  // and that is a correctness requirement rather than thrift.** A fresh load mounts the rail, which
+  // asks for one sparkline per market — 21 full-history analyses the *server* has already started and
+  // cannot cancel. Abandoning them by navigating away leaves them computing in the server's queue,
+  // and the next test's `/api/markets` (21 more analyses) then queues behind that backlog and
+  // overruns its own budget. Measured: an earlier version of this test did four full loads, and
+  // `smoke.spec.ts` — which runs after it — failed its 15 s rail poll with the count at 0 while
+  // `/api/health` answered in 47 ms, then passed in 18 s when run alone. The abandoned work was the
+  // difference, and this test also overran its own 90 s budget paying for four bursts.
+  //
+  // Clicking is also the truer test of the claim: the marker must survive *route changes* within one
+  // session, which is what the shell promises, rather than being re-established by a reload.
+  const pages = page.locator('nav[aria-label="Pages"]')
+  for (const name of ['Settings', 'Glossary', 'Compare']) {
+    await pages.getByRole('link', { name, exact: true }).click()
+    await expect(page).toHaveURL(new RegExp(`/${name.toLowerCase()}$`))
     await expect(page.locator(HEALTH_PANEL)).toContainText(OFFLINE_MARKER)
   }
 })
