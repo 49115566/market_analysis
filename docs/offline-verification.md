@@ -152,11 +152,17 @@ Recording these because they are the numbers the spec's structure was checked ag
 
 **The two backtest modes are an order of magnitude apart**, and the plan's single 4 346 ms figure
 describes neither. The contribution plan banks a fixed monthly amount; the lump-sum rule has to decide
-a sale every month against a single purchase across 24 833 rows, and pays for it. So the spec waits on
-the lump-sum run with an explicit 90 s bound (`LUMP_SUM_TIMEOUT_MS`, ~4× the measured cost) — with the
-config's 15 s default it would have failed *while the server was still working*, which is the one case
-worth naming rather than raising globally: every other screen, and the contributions run, fit the
-default comfortably.
+a sale every month against a single purchase across 24 833 rows, and pays for it.
+
+Load moves that number too, and by more than it moves anything else in the app: on the same scratch
+database, `contributions` measured **2 115 ms** idle and **over 20 s** while another session held this
+box at load ~19. So the spec gives the two result waits 90 s (`BACKTEST_TIMEOUT_MS`, ~4× the slowest
+measurement) rather than the config's 15 s default, which sits *below* the worst case and expires while
+the server is still working. The chart and caption assertions after them keep the default, because
+they read a page that has already answered. The same reasoning applies to the mount preconditions in
+`gotoOffline` (`MOUNT_TIMEOUT_MS`, 60 s): they cost a page load plus 21 rendered rows, not a claim
+about content, and the 15 s default expired there on a box at load ~10 — failing a test whose screen
+then rendered correctly.
 
 **`playwright.config.ts` is unchanged by this milestone**, which is what the plan asked for. It needed
 no edit at all: `testDir: './e2e'` already collects this spec alongside the smoke test, and per-screen
